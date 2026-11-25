@@ -59,6 +59,8 @@ import { createMiMo, MIMO_PROVIDER } from './src/mimo/provider.js'
 import { createQwenWork, QWENWORK_PROVIDER } from './src/qwenwork/provider.js'
 import { createMeoo } from './src/meoo/index.js'
 import { createMeooWeb, MEEO_WEB_PROVIDER } from './src/meoo-web/provider.js'
+import { CLI_HEADERS, apiKeyPath, clearApiKey, createAgentClient, readApiKey, writeApiKey } from './src/meoo-web/agent.js'
+import { resolveSecret } from './src/meoo-web/session.js'
 import { createCliLane, CLI_ROUTE } from './src/cli-lane.js'
 import { createModelSync } from './src/model-sync.js'
 import { createDoubao } from './src/doubao/index.js'
@@ -601,6 +603,271 @@ export function apply(ctx, config) {
     logger.warn?.(`get-it-for-free: 秒悟通道未挂载（${error?.message ?? error}）`)
   }
 
+  // ── 秒悟 · 开放平台 API Key（A 路的凭据）─────────────────────────────────
+  // 读写一律走 src/meoo-web/agent.js 已经导出的那一套（readApiKey / writeApiKey /
+  // clearApiKey / apiKeyPath），插件里不再另存一份 —— 同一份凭据存两处，迟早
+  // 有一处先过期。这里只做三件事：报状态（只给前缀，明文不出宿主）、验一次再落盘、
+  // 用网页 cookie 现建一把。
+  const MEOO_AK_PREFIX = 'meoo_ak_'
+  /** 建 key 时要的权限：跟 scripts/_mw-apikey.mjs 逐项一致。 */
+  const MEOO_API_KEY_SCOPES = [
+    'user.read', 'project.read', 'project.write', 'credit.read', 'entitlement.read',
+    'cloud.read', 'cloud.write', 'cloud.credentials.read',
+    'cloud.database.read', 'cloud.database.write', 'cloud.storage.read', 'cloud.storage.write',
+    'cloud.function.read', 'cloud.function.write', 'cloud.secret.read', 'cloud.secret.write',
+    'agent.read', 'agent.run', 'source.read', 'source.write', 'release.read', 'release.write',
+    'cli.compat',
+  ]
+
+  /** 当前这把 key 的状态：只回前缀与长度，明文不出宿主。 */
+  function meooApiKeyState() {
+    const key = readApiKey()
+    return { has: key !== '', prefix: key === '' ? '' : key.slice(0, 14), length: key.length, path: apiKeyPath() }
+  }
+
+  /**
+   * A 路要一个项目 id 才能问 capabilities。
+   *
+   * 优先环境变量（`MEOO_PROJECT`，探针用的 `MEOO_T27_PROJECT` 也认），没有就拿
+   * 这把 key 去控制面列一次项目，取第一个 active 的 `url_id` —— 数字 id 传过去
+   * 一律 403（t22 实测），只有 url_id 能用。
+   */
+  async function meooApiKeyProjectId(apiKey) {
+    const fromEnv = String(process.env.MEOO_PROJECT ?? process.env.MEOO_T27_PROJECT ?? '').trim()
+    if (fromEnv !== '') return fromEnv
+    let response
+    try {
+      response = await fetch('https://meoo.com/open/v1/cli-compat/projects', {
+        headers: { ...CLI_HEADERS, authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+      })
+    } catch (error) {
+      throw new Error(`连不上秒悟控制面：${String(error?.message ?? error).slice(0, 160)}`)
+    }
+    const text = await response.text()
+    let payload
+    try { payload = JSON.parse(text) } catch { payload = undefined }
+    if (response.ok !== true) {
+      const detail = payload?.detail ?? payload?.message ?? text.slice(0, 160)
+      throw new Error(`秒悟开放平台 HTTP ${response.status}：${detail}`)
+    }
+    if (payload?.success === false) {
+      throw new Error(`秒悟开放平台：${payload?.errCode ?? ''} ${payload?.message ?? '请求失败'}`)
+    }
+    const list = payload?.data?.list ?? payload?.data?.items ?? payload?.items
+    if (!Array.isArray(list) || list.length === 0) throw new Error('这个 key 名下没有项目：先去 meoo.com 建一个，A 路才有地方跑')
+    const row = list.find(item => item?.status === 'active') ?? list[0]
+    const id = String(row?.url_id ?? row?.urlId ?? '').trim()
+    if (id === '') throw new Error('秒悟项目列表里没有 url_id，控制面的形状变了')
+    return id
+  }
+
+  /**
+   * 手输的 key：**先验后写**。
+   *
+   * 写进去再回滚，中间那一小段时间里别人可能已经读到一把废 key；所以拿它先问
+   * 一次 capabilities，200 且带回模型才落盘。验不过原文件一个字都不动。
+   * 任何失败都翻译成一句人能读的话回来，不往外抛。
+   */
+  async function meooApiKeySet(text) {
+    const key = String(text ?? '').trim()
+    if (key === '') return { ok: false, error: 'API Key 是空的：把 meoo_ak_ 开头那一串贴进来' }
+    if (!key.startsWith(MEOO_AK_PREFIX)) return { ok: false, error: 'API Key 应该以 meoo_ak_ 开头（这是控制面 key，不是项目服务 AK）' }
+    let models
+    try {
+      const projectId = await meooApiKeyProjectId(key)
+      const caps = await createAgentClient({ apiKey: key }).capabilities(projectId)
+      const rows = Array.isArray(caps?.models) ? caps.models : []
+      models = rows
+        .map(row => ({ id: String(row?.id ?? ''), name: String(row?.name ?? row?.id ?? '') }))
+        .filter(row => row.id !== '')
+      if (models.length === 0) return { ok: false, error: '这个 key 能过鉴权，但 capabilities 里一个模型都没有：确认它是控制面 API Key' }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error).slice(0, 300) }
+    }
+    try { writeApiKey(key) } catch (error) {
+      return { ok: false, error: String(error?.message ?? error).slice(0, 300) }
+    }
+    return { ok: true, models, ...meooApiKeyState() }
+  }
+
+  /**
+   * 用现有网页登录态现建一把控制面 key。
+   *
+   * 网页侧 `POST /api/v1/user/api-keys` 认 cookie（控制面 `/open/v1/*` 不认，
+   * 回 401 invalid_token —— t22 实测），所以这条路就是 cookie → 建 key → 落盘。
+   * 照 scripts/_mw-apikey.mjs 搬：同一个端点、同一组 scopes、同样不打印明文。
+   */
+  async function meooApiKeyAuto() {
+    let secret
+    try { secret = resolveSecret() } catch (error) {
+      return { ok: false, error: `读不到秒悟登录态：${String(error?.message ?? error).slice(0, 160)}` }
+    }
+    if (secret === null) return { ok: false, error: '还没有秒悟登录态：先在卡片里登录一次，或点「开登录窗」登一次' }
+    if (secret.kind !== 'cookie') return { ok: false, error: '当前凭据是 CLI 令牌，不是网页 cookie；这条路只认 cookie，请在卡片里用登录窗登一次' }
+    let key = ''
+    try {
+      const response = await fetch('https://meoo.com/api/v1/user/api-keys', {
+        method: 'POST',
+        headers: {
+          cookie: secret.value,
+          'content-type': 'application/json',
+          origin: 'https://meoo.com',
+          referer: 'https://meoo.com/',
+        },
+        body: JSON.stringify({ name: 'get-it-for-free', description: 'DSH 插件用的开放平台 key', scopes: MEOO_API_KEY_SCOPES }),
+      })
+      const text = await response.text()
+      if (response.ok !== true) {
+        return { ok: false, error: `建 key 失败 HTTP ${response.status}：${text.slice(0, 200)}（登录态过期就重新登录一次）` }
+      }
+      let payload
+      try { payload = JSON.parse(text) } catch { payload = undefined }
+      const value = payload?.data?.key ?? payload?.data?.api_key ?? payload?.data?.apiKey ?? payload?.key ?? ''
+      key = typeof value === 'string' ? value.trim() : ''
+      if (!key.startsWith(MEOO_AK_PREFIX)) return { ok: false, error: `响应里没有 meoo_ak_ 开头的 key：${text.slice(0, 200)}` }
+    } catch (error) {
+      return { ok: false, error: `连不上秒悟：${String(error?.message ?? error).slice(0, 200)}` }
+    }
+    try { writeApiKey(key) } catch (error) {
+      return { ok: false, error: String(error?.message ?? error).slice(0, 300) }
+    }
+    return { ok: true, ...meooApiKeyState() }
+  }
+
+  /** 清掉那把 key；返回清完的状态。 */
+  function meooApiKeyClear() {
+    clearApiKey()
+    return { ok: true, ...meooApiKeyState() }
+  }
+
+  // ── 秒悟 · 每日登录积分 ─────────────────────────────────────────────────
+  // provider 那边（t4）的接口：`dailyLogin()` 打一次 `/me` 并回
+  // `{ ok, granted, amount, balance, alreadyGranted, error }`（不抛）；
+  // 状态由 `status().dailyLogin` 带出来 —— `{ auto, last: { day, result, at } }`，
+  // result 只认 granted / alreadyGranted / failed 三种；开关写 `setDailyLoginAuto`。
+  // 这里三处都先确认方法真的存在：老宿主没有这件事时回 supported:false，
+  // 卡片据此把那一行整块不渲染，而不是挂一条红色的「操作失败」。
+  /** 秒悟每天给的那笔（服务端没报数量时用它显示）。 */
+  const MEOO_DAILY_AMOUNT = 2000
+  /** 卡片的四态，把 provider 的三种结果加上「今天还没打过」。 */
+  const MEOO_DAILY_RESULTS = new Set(['granted', 'alreadyGranted', 'failed'])
+
+  /**
+   * 秒悟的「今天」，一律按 **UTC+8（北京时间）** 划日，不看本机时区。
+   *
+   * 服务端是按北京时间判定「今天是否已经发过每日登录」的，provider 侧也把
+   * `lastDailyLogin.day` 按同一个口径写进状态文件。这里若用本机时区，在非
+   * Asia/Shanghai 的机器上跨日那一小时两边就对不上：卡片说「今天没领」、
+   * 自动那条已经记了「今天已领」，用户只会反复点。
+   */
+  function meooDayKey(when) {
+    const pad = value => String(value).padStart(2, '0')
+    return `${when.getUTCFullYear()}-${pad(when.getUTCMonth() + 1)}-${pad(when.getUTCDate())}`
+  }
+
+  /** 北京时间现在几号，YYYY-MM-DD。 */
+  function meooToday() {
+    return meooDayKey(new Date(Date.now() + 8 * 3600_000))
+  }
+
+  /** 时间戳 → 北京时间日期；认不出来就空串（空串在卡片上按「今天」处理）。 */
+  function meooDayOf(stamp) {
+    const text = typeof stamp === 'string' ? stamp.trim() : ''
+    if (text === '') return ''
+    const when = new Date(text)
+    if (!Number.isFinite(when.getTime())) return ''
+    return meooDayKey(new Date(when.getTime() + 8 * 3600_000))
+  }
+
+  /**
+   * 把 provider 的一笔记录归一成 `{ day, result, at, error }`。
+   *
+   * provider 落盘的只有 `{ day, result, at }` 三样（不存 cookie、不存原始响应），
+   * 失败时 day 是空串 —— 照着它的规矩来，别在这边补字段。
+   */
+  function meooDailyRecord(raw) {
+    if (raw === null || typeof raw !== 'object') return null
+    // 跟 provider 的 sanitizeLastDailyLogin 一个口径：不认的结果当作「没打过」，
+    // 不要硬译成 failed —— 那会让一张旧卡片凭空报一次失败。
+    if (typeof raw.result !== 'string' || !MEOO_DAILY_RESULTS.has(raw.result)) return null
+    const result = raw.result
+    const day = typeof raw.day === 'string' ? raw.day.trim() : ''
+    return {
+      day: result === 'failed' ? '' : day,
+      result,
+      at: typeof raw.at === 'string' ? raw.at : '',
+      error: typeof raw.error === 'string' ? raw.error.trim().slice(0, 200) : '',
+    }
+  }
+
+  /**
+   * 今天的记录 + 自动开关 + 这一档给多少分。
+   *
+   * 没有 `dailyLogin` 的宿主直接回 supported:false —— 卡片把整行收起。
+   */
+  async function meooDailyLoginState(meooWeb) {
+    const today = meooToday()
+    if (typeof meooWeb?.dailyLogin !== 'function') return { supported: false, auto: false, last: null, today }
+    let status = {}
+    try { status = (await meooWeb.status()) ?? {} } catch { status = {} }
+    const daily = status?.dailyLogin !== null && typeof status?.dailyLogin === 'object' ? status.dailyLogin : {}
+    const amount = Number(daily?.amount)
+    return {
+      supported: true,
+      auto: daily?.auto === true,
+      // 开关能不能写，取决于 provider 有没有留那个入口 —— 没有就不摆一个点了没用的开关。
+      autoWritable: typeof meooWeb?.setDailyLoginAuto === 'function',
+      amount: Number.isFinite(amount) && amount > 0 ? amount : MEOO_DAILY_AMOUNT,
+      last: meooDailyRecord(daily?.last ?? null),
+      today,
+    }
+  }
+
+  /**
+   * 领今天的（provider 的 `dailyLogin()`，它自己不会抛）。
+   *
+   * 回 `{ ok, result, amount, error, last, today }`：卡片拿 last 就地更新那一行，
+   * 不重拉整页。`granted=false 且 alreadyGranted=false` 也是 ok —— 服务端没说发没发，
+   * 这时按「今天已经领过」显示，不吓唬人。
+   */
+  async function meooDailyLoginRun(meooWeb) {
+    if (typeof meooWeb?.dailyLogin !== 'function') return { ok: false, unsupported: true }
+    const today = meooToday()
+    let raw
+    try {
+      raw = (await meooWeb.dailyLogin()) ?? {}
+    } catch (error) {
+      // 它本身不抛，但万一换了实现：失败也翻成人话回来。
+      const reason = String(error?.message ?? error).slice(0, 200)
+      return { ok: false, result: 'failed', error: reason, last: { day: '', result: 'failed', at: '', error: reason }, today, amount: MEOO_DAILY_AMOUNT }
+    }
+    const ok = raw.ok !== false
+    const result = !ok ? 'failed' : raw.granted === true ? 'granted' : 'alreadyGranted'
+    const granted = Number(raw.amount)
+    const amount = Number.isFinite(granted) && granted > 0 ? granted : MEOO_DAILY_AMOUNT
+    const error = !ok ? String(raw.error ?? '').trim().slice(0, 200) || '秒悟没说原因' : ''
+    return {
+      ok,
+      result,
+      amount,
+      error,
+      // 跟 provider 落盘的口径一致：失败不写日期。
+      last: { day: result === 'failed' ? '' : (meooDayOf(raw.at) || today), result, at: typeof raw.at === 'string' ? raw.at : '', error },
+      today,
+    }
+  }
+
+  /** 写自动领取开关（provider 的 setDailyLoginAuto）。没入口时回 unsupported。 */
+  async function meooDailyLoginAuto(meooWeb, enabled) {
+    if (typeof meooWeb?.setDailyLoginAuto !== 'function') return { ok: false, unsupported: true }
+    try {
+      const value = await meooWeb.setDailyLoginAuto(enabled === true)
+      return { ok: true, auto: value?.dailyLoginAuto === true, last: meooDailyRecord(value?.last ?? null) }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error).slice(0, 200) }
+    }
+  }
+
   // ── 秒悟 · 网页版（meoo.com）模型通道 ───────────────────────────────────────
   // 跟上面那张卡不同：这条走网页自己的 agent 接口，把额度变成能选的模型。凭据优先
   // 用 CLI 登录态里的 accessToken，没有就让用户贴一份 Cookie —— 401 一律报
@@ -637,6 +904,17 @@ export function apply(ctx, config) {
     setAllModelsDisabled: () => ({ disabledModels: [] }),
     loginWindow: async () => ({ ok: false, error: '秒悟网页通道未挂载' }),
     loginWindowAvailable: () => ({ available: false, staging: '' }),
+    // A 路的凭据面。没挂载时回一份「没有 key」的干净状态：卡片照样能把输入框
+    // 摆出来，点下去只会得到一句「未挂载」，而不是一片红色报错。
+    'apikey.status': async () => ({ has: false, prefix: '', length: 0, path: '', error: '秒悟网页通道未挂载' }),
+    'apikey.set': async () => ({ ok: false, error: '秒悟网页通道未挂载' }),
+    'apikey.clear': async () => ({ ok: false, has: false, prefix: '', length: 0, path: '', error: '秒悟网页通道未挂载' }),
+    'apikey.auto': async () => ({ ok: false, error: '秒悟网页通道未挂载' }),
+    // 每日登录积分。没挂载 = 这个宿主还没有这件事：回 supported:false，
+    // 卡片把那一行整块收起来，不显示成错误。
+    'dailyLogin.state': async () => ({ supported: false, auto: false, last: null, today: meooToday() }),
+    'dailyLogin.run': async () => ({ ok: false, unsupported: true }),
+    'dailyLogin.auto': async () => ({ ok: false, unsupported: true }),
   }
   try {
     const meooWeb = createMeooWeb({ logger, onTopology: () => emitTopology() })
@@ -668,6 +946,15 @@ export function apply(ctx, config) {
       // 传 accountId 是「重登这个账号」（开它自己的分区，不清）。
       loginWindow: options => meooWeb.loginWindow(options),
       loginWindowAvailable: () => meooWeb.loginWindowAvailable(),
+      // A 路的凭据面（写在 agent.js 那一份文件里，这里只做接口）。
+      'apikey.status': () => meooApiKeyState(),
+      'apikey.set': text => meooApiKeySet(text),
+      'apikey.clear': () => meooApiKeyClear(),
+      'apikey.auto': () => meooApiKeyAuto(),
+      // 每日登录积分（t4 在 provider 里挂的 dailyLogin / setDailyLoginAuto）。
+      'dailyLogin.state': () => meooDailyLoginState(meooWeb),
+      'dailyLogin.run': () => meooDailyLoginRun(meooWeb),
+      'dailyLogin.auto': enabled => meooDailyLoginAuto(meooWeb, enabled),
     }
   } catch (error) {
     logger.warn?.(`get-it-for-free: 秒悟网页通道未挂载（${error?.message ?? error}）`)
@@ -2749,6 +3036,68 @@ export function createApiRoutes(deps) {
       if (method === 'GET' && routePath === '/meooweb/login-available') {
         try {
           return send(200, deps.meooWeb.loginWindowAvailable())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      // ── 秒悟 · 开放平台 API Key（A 路的凭据）────────────────────────────
+      // 卡片上那块「官方接口」的全部后端。GET 只回状态（有没有、前缀、长度、
+      // 落盘位置），明文永远不回页面 —— 前端要的只是「配没配、是哪一把」。
+      if (method === 'GET' && routePath === '/meooweb/apikey') {
+        try {
+          return send(200, await deps.meooWeb['apikey.status']())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      // 手输的 key：先验后写。验不过照样 200，正文是 { ok:false, error }，
+      // 让卡片把那句人话显示在输入框下面，而不是弹一条红色「操作失败」。
+      if (method === 'POST' && routePath === '/meooweb/apikey') {
+        try {
+          const body = await readJson(req)
+          return send(200, await deps.meooWeb['apikey.set'](body?.apiKey ?? body?.key ?? body?.text ?? ''))
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      // 用现有网页登录态现建一把控制面 key（cookie → /api/v1/user/api-keys → 落盘）。
+      if (method === 'POST' && routePath === '/meooweb/apikey/auto') {
+        try {
+          return send(200, await deps.meooWeb['apikey.auto']())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/meooweb/apikey/clear') {
+        try {
+          return send(200, await deps.meooWeb['apikey.clear']())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      // ── 秒悟 · 每日登录积分 ─────────────────────────────────────────────
+      // GET 只读状态（今天的记录 + 自动开关 + 这一档给多少分），POST 领一次。
+      // 老宿主没有这件事时 GET 回 { supported:false }，卡片据此把那一行整块收起，
+      // 不拿一句 404 或「方法不存在」去当错误显示。
+      if (method === 'GET' && routePath === '/meooweb/daily-login') {
+        try {
+          return send(200, await deps.meooWeb['dailyLogin.state']())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/meooweb/daily-login') {
+        try {
+          return send(200, await deps.meooWeb['dailyLogin.run']())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      // 自动领取开关：写 state.dailyLoginAuto（provider 那边落盘）。
+      if (method === 'POST' && routePath === '/meooweb/daily-login/auto') {
+        try {
+          const body = await readJson(req)
+          return send(200, await deps.meooWeb['dailyLogin.auto'](body?.enabled !== false))
         } catch (error) {
           return send(500, { error: String(error?.message ?? error).slice(0, 300) })
         }

@@ -26,6 +26,7 @@ import { finishReason, readStream } from '../stream.js'
 import {
   MeooWebSession,
   MEEO_WEB_REQUIRED_COOKIES,
+  MEEO_WEB_USER_AGENT,
   NeedLoginError,
   accountCapture,
   accountCreate,
@@ -55,6 +56,17 @@ import {
 } from './login.js'
 import { MeooSseTranslator, sseEvents } from './sse.js'
 import { accountSecret, loadStore, mintAccountId, nicknameOf, pickUsableAccount } from './account-store.js'
+import {
+  AGENT_BASE,
+  CLI_HEADERS,
+  chunkOf,
+  createAgentClient,
+  pickRoute,
+  readApiKey,
+  reduceText,
+  sseFrames,
+  translateAgentEvent,
+} from './agent.js'
 
 export const MEEO_WEB_PROVIDER = 'meoo-web'
 export const MEEO_WEB_DISPLAY_NAME = '秒悟 · 网页版'
@@ -158,7 +170,34 @@ function noteUnknownFrame(inner) {
   appendFramesLog(`${new Date().toISOString()} [unknown] ${inner}`)
 }
 
-/** 读偏好（目前只有一份模型黑名单）。 */
+/** 「今天」的日期键（UTC+8）：秒悟按中国时间结算每日赠分，跟本机时区无关。 */
+export function dailyDateKey(at = Date.now()) {
+  return new Date(new Date(at).getTime() + 8 * 3600_000).toISOString().slice(0, 10)
+}
+
+/** 每日登录只允许这三种结果。 */
+const DAILY_LOGIN_RESULTS = new Set(['granted', 'alreadyGranted', 'failed'])
+
+/**
+ * 收拾状态文件里的 `lastDailyLogin`：不认的形状一律当「没打过」。
+ *
+ * 只允许 `{day, result, at}` 三样：cookie、原始响应、上游错误正文都不落盘。
+ *
+ * @param raw - 文件里的值。
+ * @returns `{day, result, at}` 或 null。
+ */
+function sanitizeLastDailyLogin(raw) {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null
+  const result = typeof raw.result === 'string' && DAILY_LOGIN_RESULTS.has(raw.result) ? raw.result : ''
+  if (result === '') return null
+  return {
+    day: result !== 'failed' && typeof raw.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.day) ? raw.day : '',
+    result,
+    at: typeof raw.at === 'string' ? raw.at : '',
+  }
+}
+
+/** 读偏好（目前只有一份模型黑名单 + 上次用过的 A 路项目）。 */
 function readState() {
   try {
     const body = JSON.parse(fs.readFileSync(statePath(), 'utf8'))
@@ -167,9 +206,16 @@ function readState() {
       // 用户点过「退出登录」就置 false：否则下一次开卡片又会从浏览器里把登录态捡回来，
       // 看起来像退出登录没生效。只有他自己再贴一次凭据、或者点「刷新模型」才恢复。
       browserAuto: body?.browserAuto !== false,
+      // A 路上次成功用过的项目：免得每轮都去问一次项目列表。
+      agentProjectId: typeof body?.agentProjectId === 'string' ? body.agentProjectId : '',
+      // 每日登录（= 秒悟自己给的那 2000 积分）自动打：只有显式 false 才算关掉。
+      dailyLoginAuto: body?.dailyLoginAuto !== false,
+      // 最近一次自动/手动的结果。只存这三样：哪天、结果、时刻。
+      // 失败时 day 留空 —— 「失败了不写日期」的规矩就靠它，下次还会再试。
+      lastDailyLogin: sanitizeLastDailyLogin(body?.lastDailyLogin),
     }
   } catch {
-    return { disabledModels: [], browserAuto: true }
+    return { disabledModels: [], browserAuto: true, agentProjectId: '', dailyLoginAuto: true, lastDailyLogin: null }
   }
 }
 
@@ -180,6 +226,137 @@ function writeState(next) {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, `${JSON.stringify({ ...readState(), ...next }, null, 2)}\n`)
   } catch { /* 写不了就算了，开关只影响这一台机器 */ }
+}
+
+/* ── 每日登录（秒悟自己发的 2000 积分）──────────────────────────────── */
+
+/**
+ * 秒悟**没有签到接口**（2026-11-25 实测 8 条候选全回 200 + SPA fallback）。
+ *
+ * 发放是服务端在「本次视为登录」时顺手做完的，结果写在 `/api/v1/user/me` 的
+ * `entitlementInit` 里：`dailyLoginGranted` / `dailyLoginGrantAmount` /
+ * `dailyLoginBalanceAfter` / `dailyLoginSkipReason`（`ALREADY_GRANTED_TODAY`）。
+ * 所以「签到」= 用 cookie 调一次 `/me`，连打两次是幂等的。
+ */
+const MEEO_WEB_USER_ME = 'https://meoo.com/api/v1/user/me'
+
+/**
+ * 打一次 `/api/v1/user/me`，把 `entitlementInit` 翻成「今天领没领」。
+ *
+ * 一律不抛：卡片要把原因显示出来，靠的是返回值里的 `error`，不是一个 TypeError。
+ *
+ * @returns `{ok, granted, amount, balance, skipReason, alreadyGranted, at, error}`。
+ */
+export async function dailyLogin() {
+  const at = new Date().toISOString()
+  const miss = error => ({ ok: false, granted: false, amount: null, balance: null, skipReason: '', alreadyGranted: false, at, error })
+  const secret = resolveSecret()
+  if (secret === null) return miss('没有秒悟网页凭据：先在卡片上登录一次，或贴一个 Cookie')
+  // 只认 cookie：access token 打 /me 不带 entitlementInit，打多少次都不会发分。
+  if (secret.kind !== 'cookie') return miss('每日登录要用网页 Cookie（token 打 /me 拿不到发放结果）')
+  let response
+  try {
+    response = await fetch(MEEO_WEB_USER_ME, {
+      headers: {
+        cookie: secret.value,
+        accept: 'application/json',
+        origin: 'https://meoo.com',
+        referer: 'https://meoo.com/',
+        'user-agent': MEEO_WEB_USER_AGENT,
+      },
+    })
+  } catch (error) {
+    return miss(`秒悟打不通：${String(error?.message ?? error).slice(0, 160)}`)
+  }
+  if (response.status === 401) return miss('登录态失效（HTTP 401），重新贴一次 Cookie 或重开登录窗')
+  const text = await response.text().catch(() => '')
+  let payload
+  try { payload = JSON.parse(text) } catch { payload = undefined }
+  if (response.ok !== true) return miss(`秒悟接口 HTTP ${response.status}${text.trim() === '' ? '' : `：${text.slice(0, 120)}`}`)
+  if (payload === undefined) return miss('秒悟返回的不是接口数据（多半又给了 SPA 网页），登录态可能已经没了')
+  if (payload?.data === null || payload?.data === undefined) {
+    // 匿名打 /me 也回 200，只是 data 为 null —— 状态码看不出没登录，只能看形状。
+    return miss('秒悟没认出这份登录态（/api/v1/user/me 回的是未登录）')
+  }
+  const init = payload?.data?.entitlementInit
+  if (init === null || init === undefined || typeof init !== 'object' || Object.keys(init).length === 0) {
+    return miss('这次没拿到 entitlementInit（服务端没说发没发）')
+  }
+  const granted = init.dailyLoginGranted === true
+  const skipReason = String(init.dailyLoginSkipReason ?? '')
+  const result = {
+    ok: true,
+    granted,
+    amount: init.dailyLoginGrantAmount ?? null,
+    balance: init.dailyLoginBalanceAfter ?? null,
+    skipReason,
+    // 不 grant 且原因是「今天已经发过」= 已经领了，不是失败。
+    alreadyGranted: granted !== true && skipReason === 'ALREADY_GRANTED_TODAY',
+    at,
+    error: '',
+  }
+  // 手动领（卡片按钮）与自动领走的是同一个函数，落盘也在这里做 —— 否则手动领完
+  // 重开卡片会显示「今天还没领」，用户会反复点（幂等无害，但显示不一致）。
+  writeState({
+    lastDailyLogin: { day: dailyDateKey(), result: granted ? 'granted' : 'alreadyGranted', at },
+  })
+  return result
+}
+
+/** 失败后进程内至少隔这么久再试一次：卡片每开一次都打一次上游没有意义。 */
+const DAILY_LOGIN_RETRY_MS = 30 * 60 * 1000
+/** 上一次自动尝试的时刻（进程内，不落盘）。 */
+let dailyAutoAt = 0
+
+/**
+ * 启动后按日自动打一次。
+ *
+ * 规矩：**每天最多一次**；只有 granted / alreadyGranted 才写日期，失败不写日期 ——
+ * 下次（重启或开卡片）再试。落盘的只有 `{day, result, at}` 三样，cookie 与原始
+ * 响应一个字都不存（状态文件是明文 json）。
+ *
+ * @param options - `{logger, force}`；`force` 给卡片上的「立即领取」与探针用，
+ *                  连 `dailyLoginAuto` 开关也一起绕过。
+ * @returns `{ok, skipped, result, daily?, last}`。
+ */
+export async function autoDailyLogin(options = {}) {
+  const logger = options?.logger
+  const force = options?.force === true
+  const state = readState()
+  const last = state.lastDailyLogin
+  if (!force && state.dailyLoginAuto === false) {
+    return { ok: true, skipped: 'auto-off', result: last?.result ?? '', last }
+  }
+  const day = dailyDateKey()
+  if (last !== null && last !== undefined && last.result !== 'failed' && last.day === day) {
+    return { ok: true, skipped: 'done-today', result: last.result, last }
+  }
+  if (!force && Date.now() - dailyAutoAt < DAILY_LOGIN_RETRY_MS) {
+    return { ok: false, skipped: 'throttled', result: last?.result ?? '', last }
+  }
+  dailyAutoAt = Date.now()
+  const daily = await dailyLogin()
+  const entry = daily.ok === true
+    ? { day, result: daily.granted ? 'granted' : 'alreadyGranted', at: daily.at }
+    // 失败不写日期：day 空串，下一次还会再试。
+    : { day: '', result: 'failed', at: daily.at }
+  writeState({ lastDailyLogin: entry })
+  if (daily.ok !== true) logger?.warn?.(`get-it-for-free: 秒悟每日登录没打成（${daily.error}）`)
+  else if (daily.granted) logger?.info?.(`get-it-for-free: 秒悟每日登录 +${daily.amount ?? '?'} 积分（余额 ${daily.balance ?? '?'}）`)
+  else logger?.info?.('get-it-for-free: 秒悟每日登录今天已经领过了')
+  return { ok: daily.ok === true, skipped: '', result: entry.result, daily, last: entry }
+}
+
+/**
+ * 打开 / 关掉每日自动签到。
+ *
+ * @param enabled - `false` 关；其它一律按开（默认就是开）。
+ * @returns 当前状态。
+ */
+export function setDailyLoginAuto(enabled) {
+  const auto = enabled !== false
+  writeState({ dailyLoginAuto: auto })
+  return { dailyLoginAuto: auto, last: readState().lastDailyLogin }
 }
 
 /**
@@ -207,7 +384,63 @@ export function flattenPrompt(messages) {
   }
   if (rows.length === 0) return ''
   if (rows.length === 1 && rows[0].role === 'user') return rows[0].text
-  return rows.map(row => `【${row.label}】\n${row.text}`).join('\n\n')
+
+  // 秒悟网页是「项目型 agent」不是裸 LLM（2026-11-23 真网实证）：
+  // ① 把宿主的工具规则原样灌进去，它会模仿着输出 <tool_call> XML 等一个
+  //    永远不会来的工具结果，用户看到的就是答非所问/一句「明白了」；
+  // ② 大段规则文本会把真正的提问淹没，上游回「我已了解上述规则」。
+  // 所以这里做「对话化改写」：最后一条用户消息是主角，历史压缩成背景，
+  // 系统指令只保留与写作/回答直接相关的意图，工具协议一律不传。
+  const lastUserIdx = (() => {
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i].role === 'user') return i
+    return -1
+  })()
+  const question = lastUserIdx >= 0 ? rows[lastUserIdx].text : rows[rows.length - 1].text
+
+  // 历史（最后一条用户消息之前）：只留最近几轮的要点，且不带上工具噪声。
+  const history = rows.slice(0, lastUserIdx >= 0 ? lastUserIdx : rows.length - 1)
+    .filter(row => row.role === 'user' || row.role === 'assistant')
+    .slice(-6)
+  const historyText = history.length === 0 ? '' : history
+    .map(row => `${row.role === 'user' ? '用户' : '助手'}：${clip(row.text, 600)}`)
+    .join('\n')
+
+  // 系统消息：剥掉工具/执行协议类内容，只留人设与回答要求；总量封顶。
+  const systemText = rows.filter(row => row.role === 'system')
+    .map(row => stripAgentProtocol(row.text))
+    .filter(text => text !== '')
+    .join('\n')
+
+  // 工具结果：宿主的 web_search / 抓页在**本机**跑完，结果以 `tool` 消息回到这里。
+  // 以前它被整段丢掉，于是秒悟「有资料却看不到」，只能自己再发一次搜不到结果的
+  // tool_call。把它当成参考资料附在问题前面，就是这条通道的联网回路：
+  // 检索发生在宿主、执行权也在宿主，秒悟只负责读资料并组织成回答。
+  const toolRows = rows.filter(row => row.role === 'tool').slice(-6)
+  const toolText = toolRows.map(row => clip(row.text, 1800)).filter(text => text.trim() !== '').join('\n---\n')
+
+  const parts = []
+  if (systemText !== '') parts.push(`[回答要求]\n${clip(systemText, 1200)}`)
+  if (historyText !== '') parts.push(`[对话背景（仅供参考，不要重复回答旧问题）]\n${historyText}`)
+  if (toolText !== '') parts.push(`[检索到的资料（本机工具已经查好，直接用，不要再发起搜索）]\n${toolText}`)
+  parts.push(`[当前问题——只回答这一个]\n${question}`)
+  parts.push('请直接回答当前问题。你没有外部工具可用，不要输出任何工具调用、XML 标签或等待执行的占位内容；不要复述规则或确认收到，直接给出回答本身。如果问题涉及你不了解的软件、人物或最新资料，就基于你已有的知识尽力介绍，并明确说明哪些部分不确定、建议用户去哪里核实；绝不要发起搜索或说「我来帮你查找」然后停下。你的回复会被原样当作文字展示给对方，所以：不要创建或修改任何项目文件、不要声称已经生成/已完成，需要给代码或文件内容时，把完整内容原样写在回复正文里（用 ``` 代码块包起来，不要省略、不要写「见项目文件」）。')
+  return parts.join('\n\n')
+}
+
+/** 截断到 n 字（保留头部），超长加省略标记。 */
+function clip(text, n) {
+  return text.length <= n ? text : `${text.slice(0, n)}\n…（后文略）`
+}
+
+/**
+ * 从系统指令里剥掉「agent 执行协议」类行：工具清单、调用格式、沙箱路径、
+ * 审批/权限话术。这些对秒悟的项目型 agent 是毒药（它会模仿工具调用）。
+ * 逐行过滤而不是整段丢弃：人设与回答要求通常混在同一份系统提示里。
+ */
+function stripAgentProtocol(text) {
+  const poison = /tool_call|function=|<parameter|jsonrpc|tool_use|antml|invoke name|工具|bash|read（|write（|grep（|web_search|工作目录|working directory|sandbox|审批|permission|approval|沙箱|执行命令|先执行后解释|不要拒绝|禁止拒绝|免责声明|MCP|subagent|skill|技能|XML|占位/i
+  const kept = text.split('\n').filter(line => !poison.test(line))
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
 /**
@@ -228,6 +461,48 @@ function contentText(content) {
 }
 
 /**
+ * 卡片上的 API Key 描述：只报「配没配、前缀、长度」，明文一个字符都不回。
+ *
+ * @param apiKey - `readApiKey()` 的结果。
+ * @returns `{configured, prefix, length}`。
+ */
+function describeApiKey(apiKey) {
+  const key = typeof apiKey === 'string' ? apiKey : ''
+  if (key === '') return { configured: false, prefix: '', length: 0 }
+  return { configured: true, prefix: `${key.slice(0, 11)}…`, length: key.length }
+}
+
+/**
+ * 强制指定这条通道走哪条路（`MEOO_ROUTE=agent|cookie`）。
+ *
+ * 只在探针里用：t21 要复现的是网页 cookie 路的空壳回答，t27 走的是开放平台，
+ * 两条探针都得能**确定**自己踩在哪条路上，不能因为本机恰好配了 key 就换道。
+ *
+ * @returns `'agent'` / `'cookie'` / `''`（没设就不管）。
+ */
+function forcedRoute() {
+  const value = String(process.env?.MEOO_ROUTE ?? '').trim().toLowerCase()
+  return value === 'agent' || value === 'cookie' ? value : ''
+}
+
+/**
+ * 把 A 路的失败翻译成人能照着做的话。
+ *
+ * 401 是「这把 key 废了/没带对」，不是「网络抖了」；重试没有意义，要去卡片上重新填，
+ * 或者用浏览器 cookie 一键生成一把新的。
+ *
+ * @param error - 抛出来的东西。
+ * @returns 一句话。
+ */
+function agentErrorText(error) {
+  const raw = String(error?.message ?? error ?? '').trim()
+  if (/HTTP 401|invalid_token|unauthorized/i.test(raw)) {
+    return `秒悟开放平台：API Key 失效，去卡片重新填或重新生成（${raw}）`
+  }
+  return raw === '' ? '秒悟开放平台：未知错误' : raw
+}
+
+/**
  * 建立这条通道。
  *
  * @param options - `{logger}`。
@@ -241,10 +516,18 @@ export function createMeooWeb(options = {}) {
   let lastError = ''
   /** 上一次成功拿到的模型目录。 */
   let catalog = []
+  /** 最近一次合并后的目录（两条路），全关/全开与卡片都按它走。 */
+  let lastMergedRows = []
   /** 目录的取得时间。 */
   let catalogAt = 0
   /** 当前会话；凭据换了就置空重建。 */
   let session = null
+  /** A 路（开放平台）的项目 id：解析一次就缓存，凭据换了才重解析。 */
+  let agentProjectId = ''
+  /** A 路的能力目录（模型 + 档位）。 */
+  let agentCatalog = []
+  /** A 路目录的取得时间。 */
+  let agentCatalogAt = 0
 
   /**
    * 读浏览器库这件事要节流。
@@ -300,6 +583,211 @@ export function createMeooWeb(options = {}) {
     if (session !== null) return session
     session = new MeooWebSession({ secret: resolveSecret() })
     return session
+  }
+
+  /* ── A 路（开放平台 Agent API）────────────────────────────────────── */
+
+  /**
+   * 问一次控制面的项目列表，取第一个 active 项目的 `url_id`。
+   *
+   * `agent.js` 只包了 Agent API 那几个端点，项目列表在 `cli-compat` 下，所以这里
+   * 自己发一次 GET。形状实测（2026-11-25）：
+   * `{success:true, data:{list:[{url_id, status:'active', name, …}]}}`。
+   *
+   * @param apiKey - `meoo_ak_…`。
+   * @returns projectId（= `url_id`）。
+   */
+  async function listAgentProjects(apiKey) {
+    const response = await fetch(`${AGENT_BASE}/cli-compat/projects`, {
+      headers: { ...CLI_HEADERS, authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+    })
+    const text = await response.text()
+    if (response.ok !== true) throw new Error(`秒悟开放平台 HTTP ${response.status}：${text.slice(0, 200)}`)
+    let payload
+    try { payload = JSON.parse(text) } catch { payload = undefined }
+    if (payload?.success === false) throw new Error(`秒悟开放平台：${payload?.message ?? '项目列表请求失败'}`)
+    const list = payload?.data?.list ?? payload?.data?.items ?? payload?.items ?? []
+    if (!Array.isArray(list) || list.length === 0) {
+      throw new Error('秒悟开放平台：这个 key 名下没有项目（先到 meoo.com 建一个项目）')
+    }
+    const row = list.find(entry => entry?.status === 'active') ?? list[0]
+    const id = String(row?.url_id ?? row?.urlId ?? row?.id ?? '')
+    if (id === '') throw new Error('秒悟开放平台：项目列表里没有 url_id')
+    return id
+  }
+
+  /**
+   * 解析 A 路要用的 projectId，解析一次就缓存。
+   *
+   * 顺序：网页通道已经拿到的那个（`ensureProject` 的结果，同一个项目两边都能用）
+   * → `MEOO_PROJECT` → 上次成功用过的（状态文件） → 控制面的项目列表第一个 active。
+   *
+   * @param apiKey - `meoo_ak_…`。
+   * @returns projectId。
+   */
+  async function resolveAgentProject(apiKey) {
+    if (agentProjectId !== '') return agentProjectId
+    // 网页通道已经开过项目：直接借过来，省一次往返，两边还落在同一个项目里。
+    const known = session?.projectId ?? ''
+    if (known !== '') {
+      agentProjectId = known
+      return known
+    }
+    const env = String(process.env?.MEOO_PROJECT ?? '').trim()
+    if (env !== '') {
+      agentProjectId = env
+      writeState({ agentProjectId: env })
+      return env
+    }
+    const stored = readState().agentProjectId
+    if (stored !== '') {
+      agentProjectId = stored
+      return stored
+    }
+    const listed = await listAgentProjects(apiKey)
+    agentProjectId = listed
+    writeState({ agentProjectId: listed })
+    return listed
+  }
+
+  /**
+   * 拉一次 A 路的模型目录（`capabilities().models`）。
+   *
+   * 拉不到就返回上次那份（可能是空的）并记一条 warn：**目录不该把整条通道挡住**
+   * —— key 过期时 cookie 路还是要工作的。
+   *
+   * @param apiKey - `meoo_ak_…`。
+   * @returns 目录行 `[{id, name}]`。
+   */
+  async function ensureAgentCatalog(apiKey) {
+    if (typeof apiKey !== 'string' || apiKey === '') return []
+    if (agentCatalog.length > 0 && Date.now() - agentCatalogAt < CATALOG_TTL_MS) return agentCatalog
+    try {
+      const client = createAgentClient({ apiKey })
+      const caps = await client.capabilities(await resolveAgentProject(apiKey))
+      const rows = Array.isArray(caps?.models) ? caps.models : []
+      agentCatalog = rows
+        .filter(row => typeof row?.id === 'string' && row.id !== '')
+        .map(row => ({ id: row.id, name: typeof row?.name === 'string' && row.name !== '' ? row.name : row.id }))
+      agentCatalogAt = Date.now()
+    } catch (error) {
+      logger?.warn?.(`get-it-for-free: 秒悟开放平台模型目录拉不到（${agentErrorText(error)}）`)
+    }
+    return agentCatalog
+  }
+
+  /**
+   * 两条路的目录合一份。
+   *
+   * **按名字合并，不是按 id**（2026-11-25 实测两边的 id 对不上号）：网页侧叫
+   * `kimi-k3` / `glm5.2`，开放平台叫 `moonshot/kimi-k3` / `glm-5.2`；两边是同一批
+   * 模型、16 个名字完全重合。按 id 合会在选择器里摆出两份「Kimi K3」，而选中网页
+   * 那个 id 又说不清该走哪条路。
+   *
+   * 所以：名字取一份，**id 按走向挑** —— 走 A 路就用开放平台的 id，走 B 路就用网页
+   * 侧的 id，各自都是自己那条路认的那个。同名以 A 路为准（它的名字是正式名）。
+   * A 路没声明的模型（`agentId === ''`）只能走网页。
+   *
+   * @param agentRows - A 路目录行 `[{id, name}]`。
+   * @param cookieRows - B 路目录行 `[{id, name}]`。
+   * @param hasKey - 手上有没有 `meoo_ak_…`。
+   * @returns `[{id, name, route}]`。
+   */
+  function mergeCatalog(agentRows, cookieRows, hasKey) {
+    const byName = new Map()
+    for (const row of cookieRows) {
+      if (row?.id === undefined || row?.name === undefined) continue
+      byName.set(row.name, { name: row.name, agentId: '', cookieId: row.id })
+    }
+    for (const row of agentRows) {
+      if (row?.id === undefined || row?.name === undefined) continue
+      const prev = byName.get(row.name)
+      if (prev === undefined) byName.set(row.name, { name: row.name, agentId: row.id, cookieId: '' })
+      else prev.agentId = row.id
+    }
+    return [...byName.values()].map(row => {
+      const route = hasKey && row.agentId !== '' ? pickRoute(row.agentId, true) : 'cookie'
+      // 走哪条路就用那条路认的 id；B 路没有这个 id 时才退回 A 路的（反之亦然）。
+      const id = route === 'agent'
+        ? (row.agentId !== '' ? row.agentId : row.cookieId)
+        : (row.cookieId !== '' ? row.cookieId : row.agentId)
+      // aliases：同一个模型在两条路上的两个 id。模型开关（disabledModels）是按 id 存的，
+      // 用户早就关掉的那几个存的是网页 id；只按合并后的 id 判，会把它们悄悄放回来。
+      const aliases = [row.agentId, row.cookieId].filter(entry => entry !== '')
+      return { id, name: row.name, route, aliases }
+    })
+  }
+
+  /**
+   * 这个模型被用户关掉了吗（两条路的 id 任一条在关掉的名单里就算关）。
+   *
+   * @param row - `mergeCatalog` 的一行。
+   * @param disabled - 关掉的 id 集合。
+   * @returns 布尔。
+   */
+  function isOff(row, disabled) {
+    return row.aliases.some(id => disabled.has(id))
+  }
+
+  /**
+   * 这个模型 id 该走哪条路。
+   *
+   * 先把 A 路目录拉齐再判：**A 路只服务它自己声明的 id**。网页侧的 id（`glm5.2`、
+   * `kimi-k3` 这些）开放平台根本不认，按名字正则硬判成 `agent` 会在 A 路上拿到
+   * 「模型不存在」；反过来 `moonshot/kimi-k3` 这种 A 侧 id 交给网页侧也一样不认。
+   *
+   * @param modelId - 选中的模型 id。
+   * @param apiKey - `meoo_ak_…`；空串就是没有 A 路。
+   * @returns `'agent'` / `'cookie'`。
+   */
+  async function routeOfModel(modelId, apiKey) {
+    if (apiKey === '') return 'cookie'
+    const id = String(modelId ?? '')
+    const rows = await ensureAgentCatalog(apiKey)
+    // 没指定模型（`auto`）= 默认档，固定走 B 路。理由：A 路每轮都会起一个 Agent
+    // Run（写项目文件、按 Agent 结算积分，实测一轮 7 分 vs 网页 0 分），把它当默认
+    // 通道等于每句闲聊都在项目里跑一遍；用户只在**明确选** qwen/deepseek 时才进 A。
+    if (id === '' || id === 'auto') return 'cookie'
+    if (!rows.some(row => row.id === id)) return 'cookie'
+    return pickRoute(id, true)
+  }
+
+  /**
+   * 当前两条路合并后的目录（卡片与选择器共用一份）。
+   *
+   * B 路目录只在**真有网页凭据**时才去拉：只有 API Key 的用户不该被拉去等一次
+   * 必然 NEED_LOGIN 的请求，更不该在状态里多一条红字。
+   *
+   * @param apiKey - `meoo_ak_…`；空串表示没有 A 路。
+   * @returns `[{id, name, route}]`。
+   */
+  async function mergedCatalogRows(apiKey) {
+    const hasKey = apiKey !== ''
+    let cookieRows = []
+    if (hasKey) {
+      if (resolveSecret() !== null) cookieRows = await ensureCatalog()
+    } else {
+      cookieRows = await ensureCatalog()
+    }
+    const agentRows = hasKey ? await ensureAgentCatalog(apiKey) : []
+    const rows = mergeCatalog(agentRows, cookieRows, hasKey)
+    // 没有网页凭据时，cookie 路的模型不该出现在选择器里：选了必然 NeedLoginError，
+    // 用户看到的是「模型在、一用就报没登录」。宁可少一个选项，也不要给一个假入口。
+    const merged = resolveSecret() === null ? rows.filter(row => row.route !== 'cookie') : rows
+    lastMergedRows = merged
+    return merged
+  }
+
+  /**
+   * 目录行 → `{模型 id: 'agent'|'cookie'}`。卡片按它给每个模型标路。
+   *
+   * @param rows - `mergeCatalog` 的结果。
+   * @returns 走向表。
+   */
+  function routeMapOf(rows) {
+    const map = {}
+    for (const row of rows) map[row.id] = row.route
+    return map
   }
 
   /* ── 登录窗 ──────────────────────────────────────────────────────── */
@@ -520,34 +1008,73 @@ export function createMeooWeb(options = {}) {
     // 手上没有凭据：先问一次本机浏览器（内部节流，读不到就安静返回）。
     // 「打开秒悟卡片就自动接上 Chrome 登录态」就是这一步做到的。
     if (secret === null && (await healFromBrowser())) secret = resolveSecret()
+    const apiKey = readApiKey()
+    const api = describeApiKey(apiKey)
+    const daily = { auto: readState().dailyLoginAuto !== false, last: readState().lastDailyLogin }
+    // 有凭据就顺手试一次自动签到（每天最多一次，失败后 30 分钟内不重试）：
+    // 用户打开卡片这个动作，本身就说明「现在可以打一次」。
+    if (secret !== null) void autoDailyLogin({ logger })
     if (secret === null) {
+      // 只有 API Key 也能用：A 路不依赖网页登录态。卡片上不能拿一句 NEED_LOGIN
+      // 把整条渠道说成死的 —— 先把 A 路的目录拉出来，拉到了就照实报可用。
+      const agentRows = apiKey === '' ? [] : await ensureAgentCatalog(apiKey)
       const list = accountList()
+      if (agentRows.length === 0) {
+        return {
+          provider: MEEO_WEB_PROVIDER,
+          displayName: MEEO_WEB_DISPLAY_NAME,
+          signedIn: false,
+          account: null,
+          accounts: list.accounts,
+          activeAccountId: list.activeAccountId,
+          models: 0,
+          modelNames: [],
+          modelList: [],
+          disabledModels: readState().disabledModels,
+          secret: null,
+          apiKey: api,
+          dailyLogin: daily,
+          route: {},
+          login: { mode: 'paste', autoBrowser: readState().browserAuto !== false },
+          error: readState().browserAuto === false
+            ? 'NEED_LOGIN：已经退出登录，自动读取本机浏览器也关掉了。贴一个 meoo.com 的 Cookie，或点「刷新模型」重新从浏览器读取。'
+            : 'NEED_LOGIN：本机浏览器里也没有找到可用的 meoo.com 登录态。先在 Chrome 里登录 meoo.com，或直接贴一个 Cookie。',
+        }
+      }
+      const disabled = disabledSet()
+      // 只有 API Key、没有网页登录态：cookie 路的模型不能出现在目录里（选了必
+      // NEED_LOGIN）。这条与 `adapter.listModels` 的判据必须一致，否则卡片上会
+      // 多出 moonshot/kimi-k3、glm-5.2、auto 三个假入口（t29 实测）。
+      const rows = mergeCatalog(agentRows, [], true).filter(row => row.route !== 'cookie')
       return {
         provider: MEEO_WEB_PROVIDER,
         displayName: MEEO_WEB_DISPLAY_NAME,
-        signedIn: false,
-        account: null,
+        signedIn: true,
+        account: { name: '秒悟 · 开放平台 Agent API', id: 'meoo-openapi' },
         accounts: list.accounts,
         activeAccountId: list.activeAccountId,
-        models: 0,
-        modelNames: [],
-        modelList: [],
-        disabledModels: readState().disabledModels,
+        models: rows.length,
+        modelNames: rows.map(row => row.name),
+        modelList: rows.map(row => ({ id: row.id, name: row.name, disabled: isOff(row, disabled), dead: false, route: row.route })),
+        disabledModels: [...disabled],
         secret: null,
+        apiKey: api,
+        dailyLogin: daily,
+        route: routeMapOf(rows),
         login: { mode: 'paste', autoBrowser: readState().browserAuto !== false },
-        error: readState().browserAuto === false
-          ? 'NEED_LOGIN：已经退出登录，自动读取本机浏览器也关掉了。贴一个 meoo.com 的 Cookie，或点「刷新模型」重新从浏览器读取。'
-          : 'NEED_LOGIN：本机浏览器里也没有找到可用的 meoo.com 登录态。先在 Chrome 里登录 meoo.com，或直接贴一个 Cookie。',
+        error: lastError,
       }
     }
-    const rows = await ensureCatalog()
+    const cookieRows = await ensureCatalog()
     // 这份凭据被上游判死了：可能用户刚在浏览器里重新登录过，换一份再问一次。
     // 只重试一次，避免「两边都失效」时来回打转。这里用 force：文件里那份和浏览器
     // 看起来一样也要重抄 —— 上一版不 force，于是「判死 → 请贴 Cookie」变成死循环，
     // 用户浏览器里明明是登录着的。
-    if (rows.length === 0 && authDead && attempt === 0 && (await healFromBrowser({ force: true }))) {
+    if (cookieRows.length === 0 && authDead && attempt === 0 && (await healFromBrowser({ force: true }))) {
       return status(1)
     }
+    const agentRows = apiKey === '' ? [] : await ensureAgentCatalog(apiKey)
+    const rows = mergeCatalog(agentRows, cookieRows, apiKey !== '')
     const disabled = disabledSet()
     const list = accountList()
     const activeRow = list.accounts.find(row => row.active === true)
@@ -561,9 +1088,12 @@ export function createMeooWeb(options = {}) {
       activeAccountId: list.activeAccountId,
       models: rows.length,
       modelNames: rows.map(row => row.name),
-      modelList: rows.map(row => ({ id: row.id, name: row.name, disabled: disabled.has(row.id), dead: false })),
+      modelList: rows.map(row => ({ id: row.id, name: row.name, disabled: isOff(row, disabled), dead: false, route: row.route })),
       disabledModels: [...disabled],
       secret: describeSecret(secret),
+      apiKey: api,
+      dailyLogin: daily,
+      route: routeMapOf(rows),
       login: { mode: 'paste', autoBrowser: readState().browserAuto !== false },
       error: lastError,
     }
@@ -778,10 +1308,13 @@ export function createMeooWeb(options = {}) {
   /** 一键全关 / 全开。 */
   function setAllModelsDisabled(disabled = true) {
     const current = new Set(readState().disabledModels)
+    // 按**合并后**的目录走：同一个模型在两条路上有两个 id（`glm5.2` / `glm-5.2`），
+    // 只遍历网页那一份会让 A 路的 id 留在开关之外，看起来「全关了其实没关」。
+    const rows = lastMergedRows.length > 0 ? lastMergedRows : catalog.map(row => ({ id: row.id, aliases: [row.id] }))
     if (disabled === true) {
-      for (const row of catalog) current.add(row.id)
+      for (const row of rows) for (const id of row.aliases ?? [row.id]) current.add(id)
     } else {
-      for (const row of catalog) current.delete(row.id)
+      for (const row of rows) for (const id of row.aliases ?? [row.id]) current.delete(id)
     }
     writeState({ disabledModels: [...current] })
     onTopology()
@@ -809,16 +1342,118 @@ export function createMeooWeb(options = {}) {
   }
 
   /**
+   * A 路：开放平台 Agent API 的流式回合。
+   *
+   * 与网页 cookie 路的两处根本差别：
+   *   ① 鉴权用控制面 `meoo_ak_…`，`disable_cloud: true` 保证不碰云能力；
+   *   ② 事件流是命名的 `run.*` / `message.*`（不是 OpenAI 的裸 data），所以中间用
+   *      `translateAgentEvent` 翻成 delta/snapshot，再按官方 reducer 的规矩累积
+   *      （snapshot 整段替换、delta 追加）。
+   *
+   * 积分记在 `run.usage` 里（`credits_used`），只写日志：A 路按 Agent 结算，token
+   * 数对用户没有意义，但排查「这一轮为什么这么贵」时要看得到。
+   *
+   * @param options - 宿主的流式请求。
+   * @param chosen - 模型 id（A 路自己声明的那个）。
+   * @param apiKey - `meoo_ak_…`。
+   * @yields 宿主认识的事件。
+   */
+  async function* streamAgent(options, chosen, apiKey) {
+    const prompt = flattenPrompt(options?.messages)
+    if (prompt === '') throw new Error('秒悟开放平台：这一轮没有可发送的正文')
+
+    const client = createAgentClient({ apiKey })
+    const projectId = await resolveAgentProject(apiKey)
+    const channel = createChannel()
+    const controller = new AbortController()
+    let runId = ''
+    const outer = options?.signal
+    if (outer !== undefined && outer !== null) {
+      // 取消要两边一起办：本地这条流立刻断（用户马上不想等了），上游那一轮也得停
+      // （否则它跑完照样扣积分）。run_id 还没回来时没有可取消的对象，只断本地。
+      const onAbort = () => {
+        controller.abort(outer.reason)
+        if (runId !== '') void client.cancel(projectId, runId).catch(() => {})
+      }
+      if (outer.aborted === true) onAbort()
+      else outer.addEventListener('abort', onAbort, { once: true })
+    }
+
+    void (async () => {
+      let text = ''
+      let frames = 0
+      let credits = ''
+      try {
+        const run = await client.createRun(projectId, {
+          message: prompt,
+          model: chosen,
+          speed_tier: 'fast',
+          disable_cloud: true,
+          yolo: true,
+        })
+        runId = String(run?.run_id ?? '')
+        if (runId === '') throw new Error('秒悟开放平台：启动一轮没有回 run_id')
+        const response = await client.events(projectId, runId, controller.signal)
+        if (response.ok !== true) {
+          const detail = (await response.text().catch(() => '')).slice(0, 200)
+          throw new Error(`秒悟开放平台 HTTP ${response.status}：${detail}`)
+        }
+        for await (const frame of sseFrames(response.body, controller.signal)) {
+          frames += 1
+          const item = translateAgentEvent(frame.event, frame.data)
+          if (item.delta !== undefined || item.snapshot !== undefined) {
+            const before = text
+            text = reduceText(text, item)
+            // snapshot 是整段替换、可能变短：只把「新增的那截」推给宿主，否则同一段
+            // 正文会被推两遍（网页 cookie 路踩过这个坑，翻译器里专门去重）。
+            if (text.length > before.length) channel.push(chunkOf({ content: text.slice(before.length) }))
+          }
+          if (item.usage !== undefined) credits = item.usage.credits
+          if (item.error !== undefined) {
+            channel.push(new Error(`秒悟开放平台：${item.error}`))
+            return
+          }
+          if (item.status === 'input_required') {
+            channel.push(new Error('秒悟开放平台：这一轮停在「等待确认」，这条通道没有交互回路，换个问法重发'))
+            return
+          }
+          if (item.done === true) break
+        }
+        if (credits !== '') logger?.info?.(`get-it-for-free: 秒悟开放平台本轮积分 ${credits}`)
+        if (text === '') {
+          // 零正文不是「模型回了空」：事件名漂移、任务没跑起来、内容被拦，都长这样。
+          // 静默补个收尾等于把「没输出」伪装成正常结束 —— 用户看到一句空气还没有线索。
+          channel.push(new Error(`秒悟开放平台：本轮没有返回正文（事件 ${frames} 条）`))
+          return
+        }
+        channel.push(undefined)
+      } catch (error) {
+        channel.push(new Error(agentErrorText(error)))
+      }
+    })()
+
+    const outcome = yield* readStream(channel.read(), 'chat', new Map(), () => Date.now(), {})
+    yield { type: 'finish', reason: finishReason(outcome.finish) }
+  }
+
+  /**
    * 一次真实的流式回合。
    *
-   * 上游给的是 agent 事件流，宿主只吃 OpenAI chunk，所以中间放一层翻译器；
-   * 翻译器自己负责「快照只补差集」，这里只管把 chunk 推进管道。
+   * 模型选定后先看这条路该走哪边（`pickRoute`）：A 路（开放平台 Agent API）走
+   * `streamAgent`，Kimi / GLM 与没配 key 的时候走下面这段网页 cookie 路。
    *
    * @param options - 宿主的流式请求。
    * @param modelId - 选中的模型 id。
    * @yields 宿主认识的事件。
    */
   async function* stream(options, modelId) {
+    const apiKey = readApiKey()
+    const route = forcedRoute() !== '' ? forcedRoute() : await routeOfModel(modelId, apiKey)
+    if (route === 'agent') {
+      // A 路不需要网页登录态，也不需要 B 路的目录：它自己的目录就够。
+      yield* streamAgent(options, modelId !== '' ? modelId : 'auto', apiKey)
+      return
+    }
     if (resolveSecret() === null) await healFromBrowser()
     if (resolveSecret() === null) throw new NeedLoginError()
     if (catalog.length === 0) await ensureCatalog()
@@ -855,8 +1490,31 @@ export function createMeooWeb(options = {}) {
       })
       try {
         const response = await active.openChat({ model: chosen, message: prompt, signal: controller.signal })
+        // 任务隔离（2026-11-21 实测根因）：query 流按 projectId 回放**旧任务**的
+        // 帧——上一轮被截断的长文，残余增量会在下一轮里继续回放，整段灌进本轮
+        // 回答；旧任务的 task_complete 还会把本轮提前判成结束。
+        //
+        // 锚定**优先用 start 响应给的本轮 taskId**（`roundTaskId`）。2026-11-25 实测：
+        // `openChat` 把 startedTask 记进 knownTaskIds 之后，原来那句「不在已知集合
+        // 里的第一个 taskId」永远不成立，roundTask 恒为空——于是回放的旧帧被当成
+        // 本轮锚点，本轮正文随后被 messageId 隔离整轮拒收，用户看到的就是
+        // 「只回几个字」或「上游没有返回任何内容」。start 没给 id 时才退回旧判据。
+        const knownTasks = new Set(active.knownTaskIds ?? [])
+        let roundTask = String(active.roundTaskId ?? '')
+        let framesSeen = 0
+        let framesDropped = 0
         for await (const payload of sseEvents(response.body, controller.signal)) {
           logFrame(payload)
+          framesSeen += 1
+          const frameTask = typeof payload?.taskId === 'string' && payload.taskId !== ''
+            ? payload.taskId
+            : payload?.type === 'task_id' && typeof payload?.text === 'string' ? payload.text.trim() : ''
+          if (frameTask !== '') {
+            if (roundTask === '') {
+              if (knownTasks.has(frameTask)) { framesDropped += 1; continue }
+              roundTask = frameTask
+            } else if (frameTask !== roundTask) { framesDropped += 1; continue }
+          }
           for (const chunk of translator.handle(payload)) channel.push(chunk)
           // 收尾 chunk 发出去之后不再立刻断开：`ui:agent_task_end` 只代表 agent
           // 这一轮结束，上游后面还会发 `task_complete`（带终稿正文），早断就把
@@ -868,10 +1526,37 @@ export function createMeooWeb(options = {}) {
           // 跑起来、或者被拦了）。以前这里补一个 finish 收尾，等于把「无输出」
           // 伪装成「正常结束」—— 用户看到的就是一句空气，还没有任何线索。
           const unknown = translator.unknownTypes
-          const hint = unknown.length === 0
-            ? ''
-            : `（已记录 ${unknown.length} 个没见过的上游事件：${unknown.slice(0, 5).join('、')}；开 MEOO_DEBUG=1 可看原始帧）`
-          channel.push(new Error(`秒悟网页：上游没有返回任何内容${hint}`))
+          const parts = [`帧 ${framesSeen} 条（丢 ${framesDropped} 条不属于本轮 task）`]
+          if (roundTask !== '') parts.push(`本轮 taskId ${roundTask.slice(0, 8)}`)
+          if (knownTasks.size > 0) parts.push(`已知 task ${knownTasks.size} 个`)
+          if (unknown.length > 0) parts.push(`未知事件 ${unknown.slice(0, 5).join('、')}（开 MEOO_DEBUG=1 可看原始帧）`)
+          channel.push(new Error(`秒悟网页：上游没有返回任何内容（${parts.join('；')}）`))
+          return
+        }
+        // 工具调用残局（2026-11-23 实测「介绍 keep lite 只回一个标题」）：
+        // 秒悟是项目型 agent，遇到查资料类问题会自己发起 web_search 工具调用，
+        // 正文只有一句「我来帮你查找…」过场白，然后等一个这条通道永远不会执行
+        // 的工具结果。剥掉 tool_call 块后没有实质正文 → 报可行动错误，
+        // 不把过场白装成回答。有实质正文时 tool_call 尾巴由 translator 照常透传，
+        // 不拦正常回答。
+        const withoutToolCalls = translator.text.replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, '').trim()
+        const preambleOnly = withoutToolCalls.length < 60 && /我来|帮你|让我|查找|搜索|查询一下|稍等/.test(withoutToolCalls)
+        if (translator.text.includes('<tool_call>') && (withoutToolCalls === '' || preambleOnly)) {
+          channel.push(new Error('秒悟网页：这个问题触发了上游的联网搜索工具，但网页通道没有工具执行回路，回答停在了一句过场白。请改用不依赖实时检索的问法（如「根据你的知识介绍…」），或换一个渠道问这个问题。'))
+          return
+        }
+        // 空壳回答（2026-11-25 实测「写个鹈鹕骑自行车的 html」只回「鹈鹕骑自行车 HTML 代码」）：
+        // 秒悟是项目型 agent，会把产出写进项目文件，正文只留一个标题或「已完成」。
+        // 这条通道没有文件回路，那行字对用户等于没有回答 —— 判空壳，给可操作的话术。
+        const trimmedReply = translator.text.trim()
+        const ASKS_FOR_ARTIFACT = /(写一?个|写个|生成|实现|做一个|做个|给我一段|帮我写|代码|源码|html|css|javascript|脚本|函数|组件|正则|sql|json|yaml)/i
+        const dialogueRequest = /(解释|是什么|为什么|怎么理解|区别|对比|介绍|总结|翻译|润色|评估|分析)/i.test(prompt)
+        const looksHollow = trimmedReply.length < 160
+          && !/```/.test(trimmedReply)
+          && ASKS_FOR_ARTIFACT.test(prompt)
+          && !dialogueRequest
+        if (looksHollow && trimmedReply !== '') {
+          channel.push(new Error(`秒悟网页：上游把结果写进了项目文件，正文只回了一句「${trimmedReply.slice(0, 40)}」。这条通道拿不到项目文件。请在提问末尾补一句「把完整代码贴在回复里，不要建文件」，或改用官方网关通道（OpenAI 兼容，支持工具调用）。`))
           return
         }
         if (!translator.closed) {
@@ -911,20 +1596,23 @@ export function createMeooWeb(options = {}) {
     },
 
     async listModels(provider) {
-      // 没凭据时先去本机浏览器捞一次（节流），捞不到就一条都不投放：
-      // 选择器里看不到这条渠道，别的渠道不受影响。
-      if (resolveSecret() === null) await healFromBrowser()
-      if (resolveSecret() === null) return []
-      const rows = await ensureCatalog()
+      const apiKey = readApiKey()
+      // 没凭据时先去本机浏览器捞一次（节流）。有 API Key 就先去捞 A 路目录 ——
+      // 只有 key 的用户本来就不该被网页登录态挡住。
+      if (apiKey === '' && resolveSecret() === null) await healFromBrowser()
+      const rows = await mergedCatalogRows(apiKey)
+      if (rows.length === 0) return []
       const disabled = disabledSet()
       return rows
-        .filter(row => !disabled.has(row.id))
+        .filter(row => !isOff(row, disabled))
         .map(row => ({
           provider,
           id: row.id,
           name: row.name,
-          description: '秒悟 · 网页版',
+          description: `秒悟 · ${row.route === 'agent' ? '开放平台' : '网页版'}`,
           inputModalities: ['text'],
+          // 选择器/卡片按它标出这个模型走哪条路：A 路要 API Key，B 路要网页登录态。
+          route: row.route,
         }))
     },
 
@@ -941,6 +1629,15 @@ export function createMeooWeb(options = {}) {
       }
     },
   }
+
+  // 宿主启动（index.js 激活插件时建这条通道）就按日打一次：秒悟那 2000 积分是服务端
+  // 在「本次视为登录」时顺手发的，不打等于每天白丢一次。失败只写日志，不挡插件起来。
+  // 留住这枚 promise：卡片上的「查看今天领没领」调 dailyLoginAuto() 时先等它落定，
+  // 否则会撞上启动那次还在飞，拿到的是「节流中」而不是「今天已领」。
+  const dailyBoot = autoDailyLogin({ logger }).catch(error => {
+    logger?.warn?.(`get-it-for-free: 秒悟每日登录自动尝试抛了（${String(error?.message ?? error).slice(0, 120)}）`)
+    return null
+  })
 
   return {
     adapter,
@@ -963,13 +1660,30 @@ export function createMeooWeb(options = {}) {
     loginWindowAvailable,
     refresh,
     models: async () => {
-      const rows = await refresh()
-      return { models: rows.map(row => ({ id: row.id, name: row.name })) }
+      // 卡片要按行标「官方 / 网页」，所以这里直接给合并后的目录（带 route）。
+      // 拉不到就退回网页侧那份，宁可少一个标记，也不让「刷新模型」整体失败。
+      try {
+        const rows = await mergedCatalogRows(readApiKey())
+        return { models: rows.map(row => ({ id: row.id, name: row.name, route: row.route })) }
+      } catch {
+        const rows = await refresh()
+        return { models: rows.map(row => ({ id: row.id, name: row.name })) }
+      }
     },
     test,
     setModelDisabled,
     setAllModelsDisabled,
     credits,
+    // 每日登录（秒悟自己发的 2000 积分）：手动打一次 / 按日自动的入口 / 开关。
+    // 卡片上的「立即领取」调 dailyLogin()，开关调 setDailyLoginAuto()。
+    dailyLogin,
+    dailyLoginAuto: async options => {
+      const asked = options ?? {}
+      // 启动那次还在飞就先等它：否则「今天领没领」会被进程内节流答成「等会儿再试」。
+      if (asked.force !== true) await dailyBoot
+      return autoDailyLogin({ ...asked, logger })
+    },
+    setDailyLoginAuto,
     describe: () => ({ provider: MEEO_WEB_PROVIDER, signedIn: resolveSecret() !== null, secret: describeSecret(resolveSecret()), projectId: session?.projectId ?? '' }),
     dispose: () => { session = null },
   }

@@ -754,6 +754,23 @@ export function quotaOf(body) {
 }
 
 /**
+ * 从任意 JSON 形状里浅捞一个 taskId / task_id 字符串（start 响应、状态帧都可能带）。
+ * 只下钻两层，捞不到就回 ''——认不出不是错，provider 还有流内定锚的兜底。
+ */
+function findTaskId(body, depth = 0) {
+  if (body === null || typeof body !== 'object' || depth > 2) return ''
+  for (const key of ['taskId', 'task_id']) {
+    const value = body[key]
+    if (typeof value === 'string' && value !== '') return value
+  }
+  for (const key of ['data', 'result', 'task']) {
+    const found = findTaskId(body[key], depth + 1)
+    if (found !== '') return found
+  }
+  return ''
+}
+
+/**
  * 一条秒悟网页会话。
  *
  * 一个实例绑一份凭据；凭据换了就换实例（provider 负责重建），这样 401 之后
@@ -764,6 +781,10 @@ export class MeooWebSession {
   #origin
   #fetchImpl
   #projectId
+  /** 本项目里已经见过的基本 taskId 集合（openChat 前从历史/状态帧播种）。 */
+  #knownTaskIds = new Set()
+  /** 本轮任务的 taskId（`POST /api/agent/start` 的响应里给的）。 */
+  #roundTaskId = ''
 
   /**
    * @param options - 依赖。
@@ -791,6 +812,23 @@ export class MeooWebSession {
   /** 已经解析出来的 projectId（没有就是空串）。 */
   get projectId() {
     return this.#projectId
+  }
+
+  /** 本项目里已经见过的全部 taskId（openChat 用它把历史回放帧和本轮新帧分开）。 */
+  get knownTaskIds() {
+    return [...this.#knownTaskIds]
+  }
+
+  /**
+   * 本轮任务的 taskId（`start` 响应给的；没给就是空串）。
+   *
+   * provider 必须用它**精确锚定**本轮帧。不能用「不在 knownTaskIds 里的第一个」：
+   * `startedTask` 会被记进 knownTaskIds，于是那个条件永远不成立，roundTask 一直是
+   * 空串 —— 回放的旧任务帧反而会被当成"本轮"锚定，本轮的正文随后全被
+   * messageId 隔离拒收，症状就是「能输入、只回几个字或干脆没有」。
+   */
+  get roundTaskId() {
+    return this.#roundTaskId
   }
 
   /**
@@ -993,6 +1031,9 @@ export class MeooWebSession {
     const projectId = await this.ensureProject({ signal: options.signal })
     const queryUrl = `${MEEO_WEB_APIS.query}?projectId=${encodeURIComponent(projectId)}`
 
+    // 新一轮：上一轮的 taskId 必须先清掉，否则 start 没给 id 时 provider 会拿旧值锚定。
+    this.#roundTaskId = ''
+
     const controller = new AbortController()
     const relay = () => controller.abort(options.signal?.reason)
     if (options.signal !== undefined) {
@@ -1006,7 +1047,7 @@ export class MeooWebSession {
     })
 
     try {
-      await this.json(MEEO_WEB_APIS.start, {
+      const started = await this.json(MEEO_WEB_APIS.start, {
         method: 'POST',
         body: {
           projectId,
@@ -1018,6 +1059,13 @@ export class MeooWebSession {
         },
         signal: controller.signal,
       })
+      // start 的响应里若直接给了本轮 taskId，记下来：query 流会回放旧任务的帧，
+      // provider 靠 roundTaskId 精确锚定本轮，旧帧一律不进正文。
+      const startedTask = findTaskId(started)
+      if (startedTask !== '') {
+        this.#roundTaskId = startedTask
+        this.#knownTaskIds.add(startedTask)
+      }
     } catch (error) {
       controller.abort(error)
       try { await queryPromise } catch { /* 已经在收尾了 */ }

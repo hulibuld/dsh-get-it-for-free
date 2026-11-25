@@ -61,6 +61,35 @@ export const QUIET_EVENTS = new Set([
 ])
 
 /**
+ * 从事件对象里捞正文所在的嵌套层（`data.data`，带 messageId 的那层）。
+ *
+ * @param data - 上游事件对象。
+ * @returns 嵌套对象，或 null。
+ */
+function nestedOf(data) {
+  if (data === null || typeof data !== 'object') return null
+  const nested = data.data
+  return nested !== null && typeof nested === 'object' ? nested : null
+}
+
+/**
+ * 从事件对象里捞这段正文属于哪条消息（messageId）。
+ *
+ * 实测（2026-11-21）：query 流按 projectId 回放**旧任务**的帧，旧帧带旧 messageId。
+ * 不按消息隔离，上一轮没跑完的正文会整段灌进这一轮的回答里。
+ *
+ * @param data - 上游事件对象。
+ * @returns messageId，或 ''（这帧没带）。
+ */
+function messageIdOf(data) {
+  if (data === null || typeof data !== 'object') return ''
+  if (typeof data.messageId === 'string' && data.messageId !== '') return data.messageId
+  const nested = nestedOf(data)
+  if (nested !== null && typeof nested.messageId === 'string') return nested.messageId
+  return ''
+}
+
+/**
  * 从事件对象里捞一段正文。
  *
  * 上游同一个字段在不同版本里换过名字（`text` / `content` / `delta` /
@@ -120,7 +149,7 @@ export function translateEvent(payload, onUnknown) {
   }
   if (type === 'task_complete') {
     const final = textOf(payload) ?? textOf(payload.data)
-    return { ...(final === undefined ? {} : { final }), done: true }
+    return { ...(final === undefined ? {} : { final }), done: true, messageId: messageIdOf(payload) }
   }
   if (type === 'error' || type === 'server_error') {
     const detail = payload.data !== null && typeof payload.data === 'object' ? payload.data.message : undefined
@@ -134,19 +163,20 @@ export function translateEvent(payload, onUnknown) {
   const data = payload.data
   if (data === null || typeof data !== 'object') return {}
   const inner = typeof data.type === 'string' ? data.type : ''
+  const messageId = messageIdOf(data)
 
   if (inner === 'ui:agent_thinking') {
     const reasoning = textOf(data)
-    return reasoning === undefined ? {} : { reasoning }
+    return reasoning === undefined ? {} : { reasoning, messageId }
   }
-  if (TERMINAL_EVENTS.has(inner)) return { done: true }
+  if (TERMINAL_EVENTS.has(inner)) return { done: true, messageId }
   if (DELTA_EVENTS.has(inner)) {
     const text = textOf(data)
-    return text === undefined ? {} : { text }
+    return text === undefined ? {} : { text, messageId }
   }
   if (SNAPSHOT_EVENTS.has(inner)) {
     const snapshot = textOf(data)
-    return snapshot === undefined ? {} : { snapshot }
+    return snapshot === undefined ? {} : { snapshot, messageId }
   }
   // 走到这里就是这个版本没见过的子类型。上游加事件是常态（`ui:agent_chat_state`、
   // `ui:register_message_id` …），它们本来就不带正文，所以不能当错误；但也不能
@@ -182,6 +212,10 @@ export class MeooSseTranslator {
   #closed = false
   /** 上游给的任务 id（诊断用，不进正文）。 */
   #taskId = ''
+  /** 这一轮正文属于哪条消息：第一条带正文的帧定锚，之后别的 messageId 一律拒收。
+   *  query 流按 projectId 回放旧任务的帧（2026-11-21 实测：上一轮 300 字长文被
+   *  截断后，残余增量在下一轮「你好」里继续回放），不隔离就会串进本轮回答。 */
+  #messageId = ''
   /** 这个版本没见过的子类型（去重，诊断用）。 */
   #unknownTypes = []
   /** 外部给的认不出来回调。 */
@@ -197,6 +231,11 @@ export class MeooSseTranslator {
   /** 上游任务 id，收到 `task_id` 之后才有。 */
   get taskId() {
     return this.#taskId
+  }
+
+  /** 本轮正文锚定的 messageId（第一条带正文的帧定锚；'' = 还没收到正文）。 */
+  get messageId() {
+    return this.#messageId
   }
 
   /** 是否已经收尾。 */
@@ -229,6 +268,17 @@ export class MeooSseTranslator {
     const event = translateEvent(payload, inner => this.#noteUnknown(inner))
     const out = []
     if (event.taskId !== undefined) this.#taskId = event.taskId
+
+    // 消息隔离：第一条带正文/思考的帧定锚 messageId；之后凡是带了别的
+    // messageId 的帧（旧任务回放）整帧丢弃——正文、终稿、收尾都不认，
+    // 否则旧任务的 task_complete 会把本轮提前判成「正常结束」。
+    const mid = typeof event.messageId === 'string' ? event.messageId : ''
+    const carriesContent = event.text !== undefined || event.snapshot !== undefined
+      || event.final !== undefined || event.reasoning !== undefined
+    if (mid !== '') {
+      if (this.#messageId === '' && carriesContent) this.#messageId = mid
+      if (this.#messageId !== '' && mid !== this.#messageId) return out
+    }
 
     if (event.reasoning !== undefined) out.push(deltaChunk({ reasoning: event.reasoning }))
 

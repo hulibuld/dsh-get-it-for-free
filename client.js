@@ -396,6 +396,31 @@ window.__ModuleLoader__.load({
         'chan.sub': '把各家的免费额度接进来：登录一次，模型就出现在对话框的模型选择器里。凭据只写入本机凭据库，页面永远拿不到明文。',
         'chan.pack.failed': '渠道包未挂载：{reason}（免费车道与 EAC 不受影响）',
         'chan.pack.hint': '渠道包由本插件内置（vendor/channel-pack），随插件一起升级。',
+        'chan.meooweb.apikey.title': '官方接口',
+        'chan.meooweb.apikey.on': '已配置 {prefix}…',
+        'chan.meooweb.apikey.off': '未配置',
+        'chan.meooweb.apikey.hint': 'Kimi 与 GLM 走网页通道，其余模型走开放平台 Agent API：手输一把 meoo_ak_ 开头的控制面 API Key，或者用下面已登录的浏览器登录态现建一把。没配 Key 时所有模型都回落网页通道。',
+        'chan.meooweb.apikey.placeholder': '粘贴 meoo_ak_ 开头的 API Key',
+        'chan.meooweb.apikey.save': '保存',
+        'chan.meooweb.apikey.auto': '用登录态自动生成',
+        'chan.meooweb.apikey.autoHint': '拿卡片里已登录的网页 cookie 建一把新的 API Key 并保存（不显示明文）',
+        'chan.meooweb.apikey.clear': '清除',
+        'chan.meooweb.apikey.saved': '已保存，可用模型 {count} 个',
+        'chan.meooweb.apikey.failed': '没成：{reason}',
+        'chan.meooweb.apikey.empty': 'API Key 是空的',
+        'chan.meooweb.apikey.autoDone': '已生成并保存 {prefix}…',
+        'chan.meooweb.apikey.cleared': '已清除，全部模型回落网页通道',
+        'chan.meooweb.apikey.where': '落盘位置：{path}',
+        'chan.meooweb.route.web': '网页',
+        'chan.meooweb.route.api': '官方',
+        'chan.meooweb.daily.title': '每日登录积分 {amount}',
+        'chan.meooweb.daily.idle': '今天还没领',
+        'chan.meooweb.daily.granted': '已领 {amount} 积分',
+        'chan.meooweb.daily.already': '今天已经领过',
+        'chan.meooweb.daily.failed': '没领成：{reason}',
+        'chan.meooweb.daily.failedUnknown': '没领成（秒悟没说原因），可以再点一次',
+        'chan.meooweb.daily.run': '领取今天',
+        'chan.meooweb.daily.auto': '每天自动领',
         'chan.state.on': '已接入',
         'chan.state.off': '未接入',
         'chan.state.closed': '已关闭',
@@ -1129,6 +1154,31 @@ window.__ModuleLoader__.load({
         'chan.sub': 'Bring each vendor\'s free quota in: sign in once and its models appear in the composer\'s model picker. Credentials are written to the local credential store only — this page never sees them.',
         'chan.pack.failed': 'Channel pack not mounted: {reason} (the free and EAC lanes are unaffected)',
         'chan.pack.hint': 'The pack ships inside this plugin (vendor/channel-pack) and upgrades with it.',
+        'chan.meooweb.apikey.title': 'Official API',
+        'chan.meooweb.apikey.on': 'Configured {prefix}…',
+        'chan.meooweb.apikey.off': 'Not configured',
+        'chan.meooweb.apikey.hint': 'Kimi and GLM keep using the web session; every other model goes through the official Agent API. Paste a control-plane API key starting with meoo_ak_, or mint one from the web session the card is already signed in with. Without a key every model falls back to the web channel.',
+        'chan.meooweb.apikey.placeholder': 'Paste an API key starting with meoo_ak_',
+        'chan.meooweb.apikey.save': 'Save',
+        'chan.meooweb.apikey.auto': 'Mint from web session',
+        'chan.meooweb.apikey.autoHint': 'Create a fresh API key with the signed-in web cookie and save it (the plaintext is never shown)',
+        'chan.meooweb.apikey.clear': 'Clear',
+        'chan.meooweb.apikey.saved': 'Saved: {count} models available',
+        'chan.meooweb.apikey.failed': 'Failed: {reason}',
+        'chan.meooweb.apikey.empty': 'The API key is empty',
+        'chan.meooweb.apikey.autoDone': 'Minted and saved {prefix}…',
+        'chan.meooweb.apikey.cleared': 'Cleared: every model falls back to the web channel',
+        'chan.meooweb.apikey.where': 'Stored at: {path}',
+        'chan.meooweb.route.web': 'Web',
+        'chan.meooweb.route.api': 'Official',
+        'chan.meooweb.daily.title': 'Daily login credit {amount}',
+        'chan.meooweb.daily.idle': 'Not claimed today',
+        'chan.meooweb.daily.granted': 'Claimed {amount} credits',
+        'chan.meooweb.daily.already': 'Already claimed today',
+        'chan.meooweb.daily.failed': 'Not claimed: {reason}',
+        'chan.meooweb.daily.failedUnknown': 'Not claimed (meoo gave no reason) — try again',
+        'chan.meooweb.daily.run': 'Claim today',
+        'chan.meooweb.daily.auto': 'Auto-claim daily',
         'chan.state.on': 'Connected',
         'chan.state.off': 'Not connected',
         'chan.state.closed': 'Turned off',
@@ -1855,6 +1905,22 @@ window.__ModuleLoader__.load({
 .ofm_chanmeta{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
 .ofm_chanmeta b{color:var(--dsw-alias-label-secondary);font-weight:650;font-variant-numeric:tabular-nums}
 .ofm_chanacts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+/* 秒悟「官方接口」那块：一条 1px 分隔线把它跟上面的账号/模型动作分开，
+   里面本身还是一张圆角小卡（跟渠道卡同一套边框与底色变量）。 */
+.ofm_apikey{margin-top:2px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l1)}
+.ofm_apikeybox{display:flex;flex-direction:column;gap:8px;padding:11px 12px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 60%,transparent)}
+.ofm_apikeyhead{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.ofm_apikeyhead b{color:var(--dsw-alias-label-primary);font-weight:700}
+.ofm_apikeyhint{margin:0}
+.ofm_apikeyrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ofm_apikeyrow .ofm_input{flex:1 1 190px;min-width:150px}
+/* 每日登录积分那一行：跟「官方接口」同一套外壳（1px 分隔线 + 圆角小卡）。 */
+.ofm_daily{margin-top:2px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l1)}
+.ofm_dailybox{display:flex;flex-direction:column;gap:8px;padding:11px 12px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 60%,transparent)}
+.ofm_dailyhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.ofm_dailyhead b{color:var(--dsw-alias-label-primary);font-weight:700}
+.ofm_dailystate{font-variant-numeric:tabular-nums}
+.ofm_dailyrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 /* 卡片右上角的「×」：把这张卡收起来。页面底部的「＋」负责加回来，
    两处都只动这一页的排列，不动账号与模型。 */
 .ofm_chanclose{flex:none;width:24px;height:24px;display:grid;place-items:center;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-tertiary);font-size:15px;line-height:1;cursor:pointer;transition:background .15s ease,color .15s ease,border-color .15s ease}
@@ -3848,6 +3914,76 @@ function sameChannelTransport(left, right) {
     const MEOOWEB_TRANSPORT = { name: 'meoo-web-rest' }
 
     /**
+     * 秒悟模型行的路标记：Kimi / GLM 走网页 cookie 通道，其余走开放平台。
+     *
+     * 跟宿主 `src/meoo-web/agent.js` 的 `pickRoute` 是同一条规则
+     * （`(^|[/\-])(kimi|moonshot|glm|bigmodel|minimax)([/\-]|$)`）。页面里再判一次
+     * 不是重复实现：卡片要的只是「这一行将来走哪条路」的静态标注，为一个标记
+     * 多打一次宿主 RPC 不值得，而规则本身很短、改一处两句就同步。
+     */
+    const MEOO_COOKIE_ROUTE_RE = /(^|[/\-])(kimi|moonshot|glm|bigmodel|minimax)([/\-]|$)/i
+    // auto 是默认档占位符，实际固定走网页侧；宿主没给 route 时这里也要一致，
+    // 否则老宿主上 Auto 会标成「官方」而实际跑的是网页路。
+    const meooRouteOf = id => {
+      const value = String(id ?? '').trim()
+      if (value === '' || value === 'auto') return 'cookie'
+      return MEOO_COOKIE_ROUTE_RE.test(value) ? 'cookie' : 'agent'
+    }
+
+    /**
+     * 秒悟「每日登录积分」那一行。
+     *
+     * 纯展示：状态、按钮、开关都由卡片传进来，自己只负责把「今天领没领」说清楚。
+     * `state.supported !== true` 时整块返回 null —— 老宿主根本没有这件事，显示成
+     * 错误只会让人去找一个不存在的按钮。
+     *
+     * 四态：没领成（failed）> 已领（granted）> 今天已领过（alreadyGranted）> 还没领。
+     * 顺序有讲究：「已领」与「已领过」都可能带 already 标记，先报「领到了多少」
+     * 才是用户关心的那句。失败按 provider 的规矩不写日期（day 空串），所以它永远
+     * 算「最近一次」的结论，不按天失效。
+     */
+    function DailyLoginRow(props) {
+      const { t, state, busy, running, onRun, onAuto } = props
+      if (state?.supported !== true) return null
+      const amount = Number.isFinite(Number(state.amount)) && Number(state.amount) > 0 ? Number(state.amount) : 2000
+      const last = state.last !== null && typeof state.last === 'object' ? state.last : null
+      const today = typeof state.today === 'string' ? state.today : ''
+      const result = last === null ? '' : String(last.result ?? '')
+      const isToday = result === 'failed' || last === null || String(last.day ?? '') === '' || String(last.day) === today
+      const reason = String(last?.error ?? '').trim()
+      const line = result === 'failed'
+        ? (reason === ''
+          ? t('chan.meooweb.daily.failedUnknown')
+          : t('chan.meooweb.daily.failed').replace('{reason}', reason))
+        : result === 'granted'
+          ? t('chan.meooweb.daily.granted').replace('{amount}', String(amount))
+          : result === 'alreadyGranted' && isToday
+            ? t('chan.meooweb.daily.already')
+            : t('chan.meooweb.daily.idle')
+      const tone = result === 'failed' ? 'err' : result === 'granted' ? 'ok' : ''
+      return h('div', { className: 'ofm_daily' },
+        h('div', { className: 'ofm_dailybox' },
+          h('div', { className: 'ofm_dailyhead' },
+            h('b', null, t('chan.meooweb.daily.title').replace('{amount}', String(amount))),
+            h('span', { className: `ofm_dot ${tone}` }),
+            h('span', { className: 'ofm_dailystate', role: 'status' }, line)),
+          h('div', { className: 'ofm_dailyrow' },
+            h('button', {
+              type: 'button', className: 'ofm_btn', disabled: busy === true,
+              'aria-busy': running === true ? 'true' : undefined,
+              onClick: () => { if (typeof onRun === 'function') onRun() },
+            }, running === true ? '…' : t('chan.meooweb.daily.run')),
+            state.autoWritable === true
+              ? h(Switch, {
+                checked: state.auto === true,
+                label: t('chan.meooweb.daily.auto'),
+                disabled: busy === true,
+                onChange: () => { if (typeof onAuto === 'function') onAuto(state.auto !== true) },
+              })
+              : null)))
+    }
+
+    /**
      * 秒悟 · 网页版：把 ChannelCard 的方法名翻成 /meooweb/* 的 REST。
      *
      * 只有一份隐式凭据（Cookie 或 accessToken），所以账号面永远最多一行；
@@ -3878,7 +4014,13 @@ function sameChannelTransport(left, right) {
           case 'model.list': {
             const data = await api('/meooweb/status', { timeout: readStatus })
             // 形状和千问办公一样（modelList 优先、modelNames 兜底），直接复用。
-            return { models: qwenworkModelsOf(data) }
+            // 再补一个 route：模型行上要标「网页 / 官方」，宿主给过就用宿主的。
+            return {
+              models: qwenworkModelsOf(data).map(row => ({
+                ...row,
+                route: row.route === 'cookie' || row.route === 'agent' ? row.route : meooRouteOf(row.id),
+              })),
+            }
           }
           case 'model.refresh': {
             // 老宿主 404 当「没得刷」；没凭据/过期/上游 500 必须冒上去，
@@ -4047,6 +4189,66 @@ function sameChannelTransport(left, right) {
               return { available: data?.available === true, staging: typeof data?.staging === 'string' ? data.staging : '' }
             } catch (error) {
               if (isMissingRoute(error)) return { available: false, staging: '' }
+              throw error
+            }
+          }
+          // A 路的凭据面（官方接口那块）。四条都很轻：status 只读文件，
+          // set 会真问一次 capabilities（验过才写），auto 用网页 cookie 现建一把。
+          case 'apikey.status': {
+            try {
+              return await api('/meooweb/apikey', { timeout: 20_000 })
+            } catch (error) {
+              // 老宿主没这条路由：当作「这把 key 不存在」，卡片照样能用输入框，
+              // 只是保存会失败并给出原因，而不是整块区域消失。
+              if (isMissingRoute(error)) return { has: false, prefix: '', length: 0, path: '', unsupported: 'apikey.status' }
+              throw error
+            }
+          }
+          case 'apikey.set': {
+            const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+            if (apiKey === '') return { ok: false, needsText: true }
+            return post('/meooweb/apikey', { apiKey }, 90_000)
+          }
+          case 'apikey.clear': {
+            try {
+              return await post('/meooweb/apikey/clear', {}, 30_000)
+            } catch (error) {
+              if (isMissingRoute(error)) return { ok: false, unsupported: 'apikey.clear' }
+              throw error
+            }
+          }
+          case 'apikey.auto': {
+            try {
+              return await post('/meooweb/apikey/auto', {}, 120_000)
+            } catch (error) {
+              if (isMissingRoute(error)) return { ok: false, error: '这个宿主版本还没有这条路由，请更新插件后重启 DSH' }
+              throw error
+            }
+          }
+          // 每日登录积分（秒悟每天那 2000 分）。老宿主没有这三条路由：state 回
+          // supported:false（卡片整块不渲染），run 回 unsupported（不会被当成错误）。
+          case 'dailyLogin.state': {
+            try {
+              return await api('/meooweb/daily-login', { timeout: 20_000 })
+            } catch (error) {
+              if (isMissingRoute(error)) return { supported: false, auto: false, last: null }
+              throw error
+            }
+          }
+          case 'dailyLogin.run': {
+            try {
+              return await post('/meooweb/daily-login', {}, 120_000)
+            } catch (error) {
+              if (isMissingRoute(error)) return { ok: false, unsupported: true }
+              throw error
+            }
+          }
+          case 'dailyLogin.auto': {
+            const enabled = body.enabled !== false
+            try {
+              return await post('/meooweb/daily-login/auto', { enabled }, 30_000)
+            } catch (error) {
+              if (isMissingRoute(error)) return { ok: false, unsupported: true }
               throw error
             }
           }
@@ -4233,6 +4435,92 @@ function sameChannelTransport(left, right) {
         if (noticeTimer.current !== null) { clearTimeout(noticeTimer.current); noticeTimer.current = null }
       }, [])
       const [login, setLogin] = useState(null)
+      // 秒悟「官方接口」那块的状态（A 路的 API Key）。只在 meoo-web 那张卡上渲染，
+      // 但 hooks 不能写在条件里，所以状态挂在这张卡上，拉取按 channel.id 自己收手。
+      const [apiKeyState, setApiKeyState] = useState(undefined)
+      const [apiKeyText, setApiKeyText] = useState('')
+      const [apiKeyNote, setApiKeyNote] = useState('')
+      const [apiKeyBusy, setApiKeyBusy] = useState('')
+      useEffect(() => {
+        if (channel.id !== 'meoo-web' || typeof rpc !== 'function') return undefined
+        let alive = true
+        Promise.resolve()
+          .then(() => rpc('apikey.status', { provider: channel.id }))
+          .then(value => { if (alive) setApiKeyState(value) })
+          .catch(() => { if (alive) setApiKeyState({ has: false, prefix: '', length: 0, path: '', error: '' }) })
+        return () => { alive = false }
+      }, [channel.id, rpc])
+      // 三条动作共用一条通道：保存 / 用登录态自动生成 / 清除。失败一律落在输入框
+      // 下面那句人话里（宿主已经翻好了），不弹「操作失败」把理由吞掉。
+      const runApiKeyAction = useCallback(async (action, payload) => {
+        if (apiKeyBusy !== '') return
+        setApiKeyBusy(action); setApiKeyNote('')
+        try {
+          const value = await rpc(action, { provider: channel.id, ...(payload ?? {}) }, action === 'apikey.auto' ? 120_000 : 90_000)
+          if (value?.ok === false || value?.needsText === true) {
+            const reason = typeof value?.error === 'string' && value.error !== ''
+              ? value.error
+              : value?.needsText === true ? t('chan.meooweb.apikey.empty') : '—'
+            setApiKeyNote(t('chan.meooweb.apikey.failed').replace('{reason}', reason))
+            return
+          }
+          setApiKeyState(value)
+          setApiKeyText('')
+          if (action === 'apikey.auto') setApiKeyNote(t('chan.meooweb.apikey.autoDone').replace('{prefix}', String(value?.prefix ?? '')))
+          else if (action === 'apikey.clear') setApiKeyNote(t('chan.meooweb.apikey.cleared'))
+          else setApiKeyNote(t('chan.meooweb.apikey.saved').replace('{count}', String(Array.isArray(value?.models) ? value.models.length : 0)))
+          onChanged()
+        } catch (error) {
+          setApiKeyNote(t('chan.meooweb.apikey.failed').replace('{reason}', String(error?.message ?? error).slice(0, 160)))
+        } finally { setApiKeyBusy('') }
+      }, [apiKeyBusy, rpc, channel.id, t, onChanged])
+      // 每日登录积分那一行：只在 meoo-web 上取状态。宿主没有这件事时 supported:false，
+      // 那一行由 DailyLoginRow 自己返回 null（整块不渲染），这里不做任何报错。
+      const [daily, setDaily] = useState(undefined)
+      const [dailyBusy, setDailyBusy] = useState('')
+      useEffect(() => {
+        if (channel.id !== 'meoo-web' || typeof rpc !== 'function') return undefined
+        let alive = true
+        Promise.resolve()
+          .then(() => rpc('dailyLogin.state', { provider: channel.id }))
+          .then(value => { if (alive) setDaily(value) })
+          .catch(() => { if (alive) setDaily({ supported: false, auto: false, last: null }) })
+        return () => { alive = false }
+      }, [channel.id, rpc])
+      // 领完就地改那一行：不重拉整页、也不触发全局刷新 —— 变的只有 last 与 today，
+      // 卡片上别的一句话都不该跟着动。
+      const runDailyLogin = useCallback(async () => {
+        if (dailyBusy !== '') return
+        setDailyBusy('run')
+        try {
+          const value = await rpc('dailyLogin.run', { provider: channel.id }, 120_000)
+          // 老宿主：方法缺失。整行收起，不留一句「操作失败」。
+          if (value?.unsupported === true) { setDaily({ supported: false, auto: false, last: null }); return }
+          setDaily(current => ({
+            ...(current ?? { supported: true, auto: false, amount: 2000 }),
+            ...(Number.isFinite(Number(value?.amount)) ? { amount: Number(value.amount) } : {}),
+            last: value?.last ?? current?.last ?? null,
+            today: typeof value?.today === 'string' ? value.today : current?.today,
+          }))
+        } catch (error) {
+          setDaily(current => ({
+            ...(current ?? { supported: true, auto: false, amount: 2000 }),
+            last: { day: '', result: 'failed', at: '', error: String(error?.message ?? error).slice(0, 160) },
+          }))
+        } finally { setDailyBusy('') }
+      }, [dailyBusy, rpc, channel.id])
+      // 自动领取开关：写 state.dailyLoginAuto（provider 落盘）。成功就地改开关与那一行；
+      // 只有真写失败才冒到卡片顶上的错误条 —— 老宿主缺方法算 unsupported，不算失败。
+      const toggleDailyAuto = useCallback(async enabled => {
+        if (dailyBusy !== '') return
+        setDailyBusy('auto')
+        try {
+          const value = await rpc('dailyLogin.auto', { provider: channel.id, enabled }, 30_000)
+          if (value?.unsupported === true) setDaily(current => ({ ...(current ?? {}), autoWritable: false }))
+          else if (value?.ok === false) onError(channel, new Error(String(value?.error ?? '自动领取开关没写进去')))
+          else setDaily(current => ({ ...(current ?? {}), auto: value?.auto === true }))
+        } catch (error) { onError(channel, error) } finally { setDailyBusy('') }
+      }, [dailyBusy, rpc, channel.id, channel, onError])
       // 降智测试：让这个模型在极简模式（不调任何工具）下用 ASCII 画「测试」两个字。
       // 不看它嘴上说自己是什么，看它到底能不能照着简单指令动手。
       const [degrade, setDegrade] = useState(null)
@@ -4707,6 +4995,54 @@ function sameChannelTransport(left, right) {
           h('button', { type: 'button', className: 'ofm_foldtoggle', 'data-open': open === 'models' ? 'true' : 'false', onClick: () => void toggle('models') },
             h('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' }, h('path', { d: 'M3 1.5l6 4.5-6 4.5z' })),
             t('chan.fold.models'), models === undefined ? null : ` (${models.length})`)),
+        channel.id === 'meoo-web' ? h('div', { className: 'ofm_apikey' },
+          h('div', { className: 'ofm_apikeybox' },
+            h('div', { className: 'ofm_apikeyhead' },
+              h('b', null, t('chan.meooweb.apikey.title')),
+              h('span', { className: `ofm_dot ${apiKeyState?.has === true ? 'ok' : ''}` }),
+              h('span', null, apiKeyState === undefined ? '…' : apiKeyState?.has === true
+                ? t('chan.meooweb.apikey.on').replace('{prefix}', String(apiKeyState?.prefix ?? ''))
+                : t('chan.meooweb.apikey.off'))),
+            h('p', { className: 'ofm_note ofm_apikeyhint' }, t('chan.meooweb.apikey.hint')),
+            h('div', { className: 'ofm_apikeyrow' },
+              h('input', {
+                type: 'password',
+                className: 'ofm_input',
+                value: apiKeyText,
+                placeholder: t('chan.meooweb.apikey.placeholder'),
+                spellCheck: false,
+                autoComplete: 'off',
+                'aria-label': t('chan.meooweb.apikey.placeholder'),
+                onChange: event => setApiKeyText(String(event.target.value ?? '')),
+              }),
+              h('button', {
+                type: 'button', className: 'ofm_btn', disabled: apiKeyBusy !== '' || apiKeyText.trim() === '',
+                'aria-busy': apiKeyBusy === 'apikey.set' ? 'true' : undefined,
+                onClick: () => { void runApiKeyAction('apikey.set', { apiKey: apiKeyText.trim() }) },
+              }, apiKeyBusy === 'apikey.set' ? '…' : t('chan.meooweb.apikey.save')),
+              h('button', {
+                type: 'button', className: 'ofm_btn ghost', disabled: apiKeyBusy !== '' || !rpc,
+                'aria-busy': apiKeyBusy === 'apikey.auto' ? 'true' : undefined,
+                title: t('chan.meooweb.apikey.autoHint'),
+                onClick: () => { void runApiKeyAction('apikey.auto') },
+              }, apiKeyBusy === 'apikey.auto' ? '…' : t('chan.meooweb.apikey.auto')),
+              apiKeyState?.has === true ? h('button', {
+                type: 'button', className: 'ofm_btn ghost', disabled: apiKeyBusy !== '' || !rpc,
+                onClick: () => { void runApiKeyAction('apikey.clear') },
+              }, t('chan.meooweb.apikey.clear')) : null),
+            apiKeyNote !== '' ? h('p', { className: 'ofm_note', role: 'status' }, apiKeyNote) : null,
+            typeof apiKeyState?.path === 'string' && apiKeyState.path !== ''
+              ? h('p', { className: 'ofm_note ofm_mono' }, t('chan.meooweb.apikey.where').replace('{path}', apiKeyState.path))
+              : null))
+          : null,
+        channel.id === 'meoo-web' ? h(DailyLoginRow, {
+          t,
+          state: daily,
+          busy: dailyBusy !== '',
+          running: dailyBusy === 'run',
+          onRun: () => { void runDailyLogin() },
+          onAuto: enabled => { void toggleDailyAuto(enabled) },
+        }) : null,
         typeof channel.noteKey === 'string' ? h('p', { className: 'ofm_note ofm_channote' }, t(channel.noteKey)) : null,
         notice !== '' ? h('p', { className: 'ofm_note' }, notice) : null,
         balanceError !== '' ? h('p', { className: 'ofm_balanceerror', role: 'alert' },
@@ -4833,6 +5169,10 @@ function sameChannelTransport(left, right) {
               },
                 h('span', { className: 'ofm_id', title: model.id }, model.name ?? model.id),
                 model.isFree === true ? h('span', { className: 'ofm_tagpill free' }, t('chan.model.free')) : null,
+                // 路标记：Kimi / GLM 走网页 cookie 通道，其余走开放平台 Agent API。
+                // 只有秒悟的目录行带 route，别的渠道不会凭空多出一个标记。
+                model.route === 'cookie' ? h('span', { className: 'ofm_tagpill' }, t('chan.meooweb.route.web'))
+                  : model.route === 'agent' ? h('span', { className: 'ofm_tagpill' }, t('chan.meooweb.route.api')) : null,
                 model.dead === true ? h('span', { className: 'ofm_tagpill dead' }, t('chan.model.dead')) : null,
                 model.disabled === true ? h('span', { className: 'ofm_tagpill' }, t('chan.model.hidden')) : null,
                 h('button', {
@@ -6191,6 +6531,8 @@ function sameChannelTransport(left, right) {
     exports.inject = inject
     exports.name = 'get-it-for-free'
     // Headless test seams use the same stub React as scripts/client-lint.mjs.
+    // DailyLoginRow 是纯展示组件（不碰 useState / rpc），探针直接拿它渲染四态文案。
+    exports.__test = { DailyLoginRow }
 
     return module.exports
   },

@@ -30835,6 +30835,23 @@ var AccountPool = class {
    * 在池这一层排除（而非让调用方自己跳过）是必要的：调用方只能拿到
    * 「池认为最优的一个」，无法枚举候选自己去重。
    */
+  /**
+   * 该 provider+model 下「因限流冷却而暂不可用」的账号里，最早的恢复时间戳。
+   * 没有任何冷却中的账号返回 0。用途：全部账号都在冷却时，把误导性的
+   * 「no usable credential; log in first」换成带恢复时间的限流文案
+   * （2026-11-22 用户报障：TRAE 唯一账号被限流 1 小时，报错却让人去重新登录）。
+   */
+  rateLimitedUntilFor(provider, modelId) {
+    if (modelId.length === 0) return 0;
+    let earliest = 0;
+    for (const a of this.readAccounts()) {
+      if (a.provider !== provider || !a.enabled) continue;
+      const resetAt = a.modelRateLimits?.[modelId];
+      if (resetAt === void 0 || resetAt === 0 || Date.now() >= resetAt) continue;
+      if (earliest === 0 || resetAt < earliest) earliest = resetAt;
+    }
+    return earliest;
+  }
   async getAvailableAccount(provider, modelId, excludeAccountIds) {
     const candidates = this.readAccounts().filter((a) => a.provider === provider && a.enabled).filter((a) => excludeAccountIds === void 0 || !excludeAccountIds.has(a.id)).filter((a) => {
       if (modelId.length === 0) return true;
@@ -34050,13 +34067,18 @@ var CodeArtsAdapter = class extends LlmAdapter {
    */
   async ensureRemoteModels() {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
-    await this.catalogGate.run(async () => {
+    // catalogStale：refreshModelCatalog() 打的失效标记（每日 12:00 / 手动刷新）。
+    // 旧数据在重拉期间保持可读，读者永远不会见到 undefined 字段。
+    if ((this.catalogStale !== true && this.remoteModels !== void 0) || fetchRemote === void 0) return;
+    const outcome = await this.catalogGate.run(async () => {
       const models = await fetchRemote();
       if (models.length === 0) return false;
       this.remoteModels = models;
+      this.catalogStale = false;
       return true;
     });
+    // 重拉失败（空目录/冷却）也摘标记：旧数据继续可读，避免每次调用都空转重拉。
+    if (outcome === false) this.catalogStale = false;
   }
   /**
    * 完整模型目录（**不应用用户黑名单**）。
@@ -34107,6 +34129,17 @@ var CodeArtsAdapter = class extends LlmAdapter {
       credential = await this.options.resolveCredential();
     }
     if (credential === void 0 || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
+      // 账号还在、但该模型上全部冷却时，「去登录」是误导：登录解不了限流。
+      // 判据只看 enabled 账号里这条 model 的 modelRateLimits 有没有全部过期，
+      // 有任何一个可用账号时这段根本走不到（上面的 resolveCredential 就会给出凭据）。
+      const coolingUntil = this.options.accountPool?.rateLimitedUntilFor?.("codearts", options.model) ?? 0;
+      if (coolingUntil > Date.now()) {
+        const mins = Math.max(1, Math.ceil((coolingUntil - Date.now()) / 6e4));
+        throw new LlmError2(
+          `codearts: 模型 ${options.model} 的账号全在限流冷却中，最早约 ${mins} 分钟后恢复。这是上游免费额度限制，不是插件故障；可换一个模型或渠道，或稍后再试（无需重新登录）。`,
+          "RATE_LIMIT"
+        );
+      }
       throw new LlmError2("codearts: no usable credential; log in first", "MISSING_CREDENTIAL");
     }
     let currentAccountId = "";
@@ -36448,8 +36481,10 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
   }
   async ensureRemoteModels() {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
-    await this.catalogGate.run(async () => {
+    // catalogStale：refreshModelCatalog() 打的失效标记（每日 12:00 / 手动刷新）。
+    // 旧数据在重拉期间保持可读，读者永远不会见到 undefined 字段。
+    if ((this.catalogStale !== true && this.remoteModels !== void 0) || fetchRemote === void 0) return;
+    const outcome = await this.catalogGate.run(async () => {
       const models = await fetchRemote();
       if (models.length === 0) return false;
       const reconciled = this.reconcileWithFallback(models);
@@ -36458,8 +36493,11 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
       this.remoteContextWindows = new Map(
         reconciled.filter((model) => model.contextWindow !== void 0).map((model) => [model.id, model.contextWindow])
       );
+      this.catalogStale = false;
       return true;
     });
+    // 重拉失败（空目录/冷却）也摘标记：旧数据继续可读，避免每次调用都空转重拉。
+    if (outcome === false) this.catalogStale = false;
   }
   /**
    * 用产品兜底表校正远端结果。
@@ -36903,6 +36941,8 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
               parsed?.modelId ?? options.model,
               parsed?.resetTimeMs ?? Date.now() + RATE_LIMIT_FALLBACK_MS
             );
+            // 被限流通常意味着额度已空：让余额缓存立刻失效，下一轮选号按新余额排。
+            this.options.balanceSelector?.invalidate?.(currentAccountId);
           }
           const next = await this.options.accountPool.getAvailableAccount(
             this.product.id,
@@ -37995,14 +38035,19 @@ var LobsteraiAdapter = class extends LlmAdapter3 {
    */
   async ensureRemoteModels() {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
-    await this.catalogGate.run(async () => {
+    // catalogStale：refreshModelCatalog() 打的失效标记（每日 12:00 / 手动刷新）。
+    // 旧数据在重拉期间保持可读，读者永远不会见到 undefined 字段。
+    if ((this.catalogStale !== true && this.remoteModels !== void 0) || fetchRemote === void 0) return;
+    const outcome = await this.catalogGate.run(async () => {
       const models = await fetchRemote();
       if (models.length === 0) return false;
       this.remoteModels = models;
       this.remoteMeta = new Map(models.map((model) => [model.id, model]));
+      this.catalogStale = false;
       return true;
     });
+    // 重拉失败（空目录/冷却）也摘标记：旧数据继续可读，避免每次调用都空转重拉。
+    if (outcome === false) this.catalogStale = false;
   }
   /**
    * 模型接受的输入模态。
@@ -41803,14 +41848,19 @@ var TraeAdapter = class extends LlmAdapter5 {
   /** 懒加载远端模型目录（仅拉取一次）。 */
   async ensureRemoteModels() {
     const fetchRemote = this.options.fetchRemoteModels;
-    if (this.remoteModels !== void 0 || fetchRemote === void 0) return;
-    await this.catalogGate.run(async () => {
+    // catalogStale：refreshModelCatalog() 打的失效标记（每日 12:00 / 手动刷新）。
+    // 旧数据在重拉期间保持可读，读者永远不会见到 undefined 字段。
+    if ((this.catalogStale !== true && this.remoteModels !== void 0) || fetchRemote === void 0) return;
+    const outcome = await this.catalogGate.run(async () => {
       const models = await fetchRemote();
       if (models.length === 0) return false;
       this.remoteModels = models;
       this.remoteMeta = new Map(models.map((model) => [model.id, model]));
+      this.catalogStale = false;
       return true;
     });
+    // 重拉失败（空目录/冷却）也摘标记：旧数据继续可读，避免每次调用都空转重拉。
+    if (outcome === false) this.catalogStale = false;
   }
   /**
    * 模型接受的输入模态 —— **逐模型**判定，不是按 provider 一刀切。
@@ -42009,6 +42059,15 @@ var TraeAdapter = class extends LlmAdapter5 {
       credential = await this.options.resolveCredential(options.model);
     }
     if (credential === void 0 || credential.access_token.length === 0) {
+      // 账号在但全被限流冷却时，报「去登录」是误导（登录也解不了限流）。
+      const coolingUntil = this.options.accountPool?.rateLimitedUntilFor?.(this.product.id, options.model) ?? 0;
+      if (coolingUntil > Date.now()) {
+        const mins = Math.max(1, Math.ceil((coolingUntil - Date.now()) / 6e4));
+        throw new LlmError8(
+          `trae: \u6A21\u578B ${options.model} \u7684\u514D\u8D39\u989D\u5EA6\u5DF2\u7528\u5B8C\uFF0C\u8D26\u53F7\u51B7\u5374\u4E2D\uFF08\u7EA6 ${mins} \u5206\u949F\u540E\u6062\u590D\uFF09\u3002\u53EF\u6362\u4E00\u4E2A\u6A21\u578B\u6216\u6E20\u9053\uFF0C\u6216\u7A0D\u540E\u518D\u8BD5\uFF1B\u4E0D\u662F\u767B\u5F55\u95EE\u9898\uFF0C\u91CD\u65B0\u767B\u5F55\u4E5F\u4E0D\u4F1A\u63D0\u524D\u6062\u590D`,
+          "RATE_LIMIT"
+        );
+      }
       throw new LlmError8("trae: no usable credential; log in first", "MISSING_CREDENTIAL");
     }
     let currentAccountId = "";
@@ -43292,8 +43351,9 @@ var ClineAdapter = class extends LlmAdapter6 {
    * 不去重会打出多份重复的远端请求（两个端点各一次，乘以并发数）。
    */
   async ensureRemoteModels() {
-    if (this.remoteModels !== void 0) return;
-    await this.catalogGate.run(async () => {
+    // catalogStale：refreshModelCatalog() 的失效标记；重拉期间旧列表保持可读。
+    if (this.catalogStale !== true && this.remoteModels !== void 0) return;
+    const outcome = await this.catalogGate.run(async () => {
       try {
         const credential = await this.options.resolveCredential();
         const load = this.options.loadModels ?? ((opts) => loadClineModels(this.product, {
@@ -43313,13 +43373,15 @@ var ClineAdapter = class extends LlmAdapter6 {
         }
         if (!gotRemote) return false;
         this.remoteModels = merged;
-        return true;
+        this.catalogStale = false;
         return true;
       } catch (error) {
         console.warn(`[cline] \u6A21\u578B\u76EE\u5F55\u62C9\u53D6\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
         return false;
       }
     });
+    // 重拉失败也摘标记：旧数据继续可读，避免每次调用都空转重拉。
+    if (outcome === false) this.catalogStale = false;
   }
   /**
    * 懒加载 models.dev 目录，并发去重。
@@ -43331,7 +43393,9 @@ var ClineAdapter = class extends LlmAdapter6 {
    * @returns 读到的条目；失败返回空 Map（调用方无需区分）。
    */
   async ensureModelsDev() {
-    if (this.modelsDev !== void 0) return this.modelsDev;
+    // catalogStale 时重拉；重拉期间旧表保持可读（?? new Map() 兜底），
+    // 不再把字段清成 undefined —— 那会让并发读者炸 reading 'get'。
+    if (this.catalogStale !== true && this.modelsDev !== void 0) return this.modelsDev;
     if (this.modelsDevLoading !== void 0) {
       await this.modelsDevLoading;
       return this.modelsDev ?? /* @__PURE__ */ new Map();
@@ -57440,7 +57504,12 @@ function positiveOrZero(value) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 function rankBuddyAccountsByBalance(accounts, options = {}) {
-  return accounts.map((account, index) => ({ account, index, tier: buddyBalanceTier(account, options) })).sort((a, b) => a.tier - b.tier || a.index - b.index).map((entry) => entry.account);
+  // 档内按余额降序（2026-11-22 用户报障「好几个号 0 积分还在被用，2.5k 的号闲着」）：
+  // 原实现档内保持手动顺序，第一个号被榨干后每次请求都先撞它一次限流才换号。
+  // 临期档余额降序 = 先烧「快到期且最多」的；永久档降序 = 富号先上、穷号垫后。
+  // 查询失败的号（ok:false）余额记 0，自然沉底；全 0 时仍返回第一个让上游报真因。
+  const balanceOf = (a) => a.ok === true ? positiveOrZero(a.expiringBalance) + positiveOrZero(a.permanentBalance) : 0;
+  return accounts.map((account, index) => ({ account, index, tier: buddyBalanceTier(account, options), balance: balanceOf(account) })).sort((a, b) => a.tier - b.tier || b.balance - a.balance || a.index - b.index).map((entry) => entry.account);
 }
 
 // vendor/channel-pack/src/minimax-product.ts
@@ -62428,17 +62497,16 @@ function registerChannelPackRpc(ctx, pool, codearts, buddy, workbuddy, lobsterai
  * 更可靠（桌面端 `connection.rpc` 在宿主侧并不总有对端）。
  */
 const MODEL_ADAPTERS_BY_PROVIDER = /* @__PURE__ */ new Map()
-/** 各适配器缓存远端目录的字段名（不同适配器用的字段不一致，凡存在都清）。 */
-const MODEL_CACHE_FIELDS = ["remoteModels", "remoteMeta", "remoteCatalog", "modelsDev"]
 /**
- * 清掉各渠道的远端模型目录缓存，让下一次 `listModels` / `resolveModel` 重新拉取。
+ * 让各渠道的远端模型目录失效，下一次 `listModels` / `resolveModel` 重新拉取。
  *
- * 为什么需要：适配器的 `ensureRemoteModels()` 开头是「有值直接返回」，等于一个进程
- * 只拉一次；上游新增模型（例如 Qoder 上线 Kimi K3 Pro）后，不重启就永远看不到。
- * 清缓存是安全的——拉取失败会退回适配器自带的兜底表，且下一次会再试。
+ * 为什么需要：适配器的 `ensureRemoteModels()` 开头是「有值且未失效直接返回」，
+ * 等于一个进程只拉一次；上游新增模型（例如 Qoder 上线 Kimi K3 Pro）后，
+ * 不重启就永远看不到。打失效标记是安全的——重拉期间旧数据继续可读，
+ * 拉取失败退回适配器自带的兜底表，且下一次会再试。
  *
  * @param {string} [provider] 只刷新某个渠道；省略则刷新全部。
- * @returns {string[]} 实际清过缓存的 provider 列表。
+ * @returns {string[]} 实际打过失效标记的 provider 列表。
  */
 function refreshModelCatalog(provider) {
   const targets = typeof provider === "string" && provider.length > 0 ? [provider] : [...MODEL_ADAPTERS_BY_PROVIDER.keys()];
@@ -62447,7 +62515,7 @@ function refreshModelCatalog(provider) {
     const adapter = MODEL_ADAPTERS_BY_PROVIDER.get(id);
     if (adapter === void 0 || adapter === null) continue;
     // 适配器自带刷新钩子优先：Qoder 系的目录来自兜底表 + model-overrides.json，
-    // 不吃下面这四个远端字段，只清它们等于「点了没反应」（用户报障原话）。
+    // 不吃远端缓存字段，只打标记等于「点了没反应」（用户报障原话）。
     if (typeof adapter.refreshCatalog === "function") {
       try {
         adapter.refreshCatalog();
@@ -62455,12 +62523,14 @@ function refreshModelCatalog(provider) {
         void error;
       }
     }
-    for (const field of MODEL_CACHE_FIELDS) {
-      try {
-        if (field in adapter) adapter[field] = void 0;
-      } catch (error) {
-        void error;
-      }
+    // ⚠️ 不清成 undefined（2026-11-21 实测根因）：清空的瞬间，任何并发的
+    // listModels/resolveModel 读者都会在「ensureRemoteModels 早退、字段已是
+    // undefined」的窗口里炸 reading 'get'。改成打失效标记：旧数据继续可读，
+    // ensureRemoteModels 见标记就重拉，拉到新数据后原子替换并摘标记。
+    try {
+      adapter.catalogStale = true;
+    } catch (error) {
+      void error;
     }
     refreshed.push(id);
   }
@@ -63985,6 +64055,8 @@ async function handleMethod(method, payload, signal) {
           resolve: (ref) => ctx.credentials.resolve(ref),
           warn: (msg) => ctx.logger?.warn?.(msg)
         });
+        // 领取会改变余额：buddy 系的选号余额缓存立刻失效，下一轮按新余额排序。
+        config.balanceSelectors?.[req.provider]?.invalidate?.();
         return { ok: true, value };
       }
       // 积分余额（Credits Balance）：逐账号顺序查询。
@@ -67620,13 +67692,30 @@ var BuddyBalanceSelector = class {
    * @param candidates - 已按 `enabled` 与模型限流过滤过的候选（顺序即手动优先级）。
    * @param options - `allowPermanent` 为 false 时禁止消耗永久积分。
    */
+  /** 最近选中过的账号 → 时间戳。短 TTL 内降优先级，让连发请求摊到多个号上。 */
+  recentlyPicked = /* @__PURE__ */ new Map();
   async select(candidates, options = {}) {
     if (candidates.length === 0) {
       return { ok: false, reason: { kind: "exhausted" } };
     }
     const balances = await Promise.all(candidates.map((c) => this.balanceOf(c)));
     const byId = new Map(candidates.map((c, i) => [c.id, { account: c, balance: balances[i] }]));
-    const ranked = rankBuddyAccountsByBalance(balances, options);
+    let ranked = rankBuddyAccountsByBalance(balances, options);
+    // 轮转冷却：刚用过的号在 TTL 内沉到**有余额的号**之后（不是剔除——只剩它时
+    // 仍可用）。同为「刚用过」的号按最久未用优先（LRU），连发请求在富号间真轮流。
+    // ⚠️ 冷却号不能压过「没用过但 0 积分」的号：0 积分号上去必撞限流，
+    // 宁可让刚用过的富号再来一轮。TTL 取余额缓存的一半。
+    const now = this.deps.now?.() ?? Date.now();
+    const cooldown = this.deps.pickCooldownMs ?? BUDDY_BALANCE_CACHE_TTL_MS / 2;
+    if (cooldown > 0 && ranked.length > 1) {
+      const lastUsed = (id) => this.recentlyPicked.get(id) ?? 0;
+      const hot = (id) => now - lastUsed(id) < cooldown ? 1 : 0;
+      const funded = (id) => {
+        const b = byId.get(id)?.balance;
+        return b?.ok === true && positiveOrZero(b.expiringBalance) + positiveOrZero(b.permanentBalance) > 0 ? 1 : 0;
+      };
+      ranked = [...ranked].sort((a, b) => funded(b.id) - funded(a.id) || hot(a.id) - hot(b.id) || (hot(a.id) === 1 ? lastUsed(a.id) - lastUsed(b.id) : 0));
+    }
     const first = ranked[0];
     if (first === void 0) {
       return { ok: false, reason: noAccountReason(balances) };
@@ -67636,6 +67725,7 @@ var BuddyBalanceSelector = class {
     }
     const picked = byId.get(first.id);
     if (picked === void 0) return { ok: false, reason: { kind: "exhausted" } };
+    this.recentlyPicked.set(first.id, now);
     return { ok: true, account: picked.account, balance: picked.balance };
   }
 };
@@ -70460,7 +70550,14 @@ function apply(ctx, config = {}) {
       return resetAt === void 0 || resetAt === 0 || Date.now() >= resetAt;
     }).map((a) => ({ id: a.id, credentialRef: a.credentialRef }));
     if (options.isFreeModel === true) {
-      for (const candidate of candidates) {
+      // 免费模型不锁永久积分，但仍按余额排序选号：0 积分的号排前面时，
+      // 原实现每次先拿它去撞上游限流再换号（用户报障「滚动效率太低」）。
+      // 余额查询有 60s 缓存，失败记 0 沉底，不会拦下选号。
+      const freePicked = await options.selector.select(candidates, { allowPermanent: true });
+      const freeOrder = freePicked.ok
+        ? [freePicked.account, ...candidates.filter((c) => c.id !== freePicked.account.id)]
+        : candidates;
+      for (const candidate of freeOrder) {
         const credential = await resolveBuddyCredentialByRef(candidate.credentialRef);
         if (credential !== void 0) return { credential, tried };
         tried.add(candidate.id);
@@ -70488,7 +70585,7 @@ function apply(ctx, config = {}) {
     }
     return { tried };
   };
-  const throwIfAllAccountsRateLimited = (product, modelId) => {
+  const throwIfAllAccountsRateLimited = (product, modelId, code = "QUOTA_EXCEEDED") => {
     const limited = allAccountsRateLimitedForModel(
       // 只统计**启用**账号：停用账号本就不参与自动选号，把它们算进来会
       // 让「有一个号被停用」的普通情况被误报成「全部限流」。
@@ -70496,15 +70593,20 @@ function apply(ctx, config = {}) {
       modelId ?? ""
     );
     if (limited === void 0) return;
+    const mins = Math.max(1, Math.ceil((limited.resetAtMs - Date.now()) / 6e4));
     throw new LlmError20(
-      `${product.displayName}\uFF1A\u6A21\u578B ${modelId} \u7684\u53EF\u7528\u8D26\u53F7\u5747\u5728\u9650\u6D41\u4E2D\uFF0C\u6700\u8FD1\u4E00\u4E2A\u5C06\u4E8E ${new Date(limited.resetAtMs).toLocaleString("zh-CN")} \u89E3\u7981\u3002\u53EF\u6539\u7528\u5176\u5B83 provider / \u6A21\u578B\uFF0C\u6216\u7B49\u5F85\u89E3\u7981\u540E\u518D\u8BD5\uFF08\u65E0\u9700\u91CD\u65B0\u767B\u5F55\uFF09\u3002`,
-      "QUOTA_EXCEEDED"
+      `${product.displayName}\uFF1A\u6A21\u578B ${modelId} \u7684 ${limited.accountCount} \u4E2A\u8D26\u53F7\u5168\u5728\u9650\u6D41\u51B7\u5374\u4E2D\uFF0C\u6700\u65E9 ${new Date(limited.resetAtMs).toLocaleString("zh-CN")}\uFF08\u7EA6 ${mins} \u5206\u949F\u540E\uFF09\u6062\u590D\u3002\u8FD9\u662F\u4E0A\u6E38\u514D\u8D39\u989D\u5EA6\u9650\u5236\uFF0C\u4E0D\u662F\u63D2\u4EF6\u6545\u969C\uFF1B\u53EF\u6362\u4E00\u4E2A\u6A21\u578B\u6216\u6E20\u9053\uFF0C\u6216\u7A0D\u540E\u518D\u8BD5\uFF08\u65E0\u9700\u91CD\u65B0\u767B\u5F55\uFF09\u3002`,
+      code
     );
   };
   const buddy = new BuddyAuth(ctx);
   const buddyAdapter = registerBuddyLlm(ctx, {
     credentialRef: credentialRef16(BUDDY_CREDENTIAL_REF),
     resolveCredential: async (modelId) => {
+      // 预检：全部启用号都在这个模型的冷却里时，选号器必然空手而归，
+      // 再走余额排序只是白查一遍余额、最后还可能拿旧凭据去撞 429。
+      // 直接报最早恢复时间，让宿主/用户知道「等多久」而不是「又限流了」。
+      throwIfAllAccountsRateLimited(CODEBUDDY, modelId, "RATE_LIMIT");
       const picked = await pickBuddyCredential({
         product: CODEBUDDY,
         selector: buddyBalanceSelector,
@@ -70538,12 +70640,14 @@ function apply(ctx, config = {}) {
     // 图片请求版本（缩放）桥接：issue !IKITT9。不可用时适配器自动回退原图。
     readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool,
+    balanceSelector: buddyBalanceSelector,
     product: CODEBUDDY
   });
   const workbuddy = new BuddyAuth(ctx, { product: WORKBUDDY });
   const workbuddyAdapter = registerBuddyLlm(ctx, {
     credentialRef: credentialRef16(WORKBUDDY.defaultCredentialRef),
     resolveCredential: async (modelId) => {
+      throwIfAllAccountsRateLimited(WORKBUDDY, modelId, "RATE_LIMIT");
       const picked = await pickBuddyCredential({
         product: WORKBUDDY,
         selector: workbuddyBalanceSelector,
@@ -70576,6 +70680,7 @@ function apply(ctx, config = {}) {
     readImage: makeReadImage(ctx),
     readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool,
+    balanceSelector: workbuddyBalanceSelector,
     product: WORKBUDDY
   });
   const lobsterai = new LobsteraiAuth(ctx);
@@ -71349,7 +71454,8 @@ function apply(ctx, config = {}) {
   });
   registerChannelPackRpc(ctx, pool, service, buddy, workbuddy, lobsterai, qoder, qoderCn, trae, cline, loomy, raccoon, minimax, zcode, gemini, modelAdapters, {
     ...config,
-    codeartsFetcher: signedNetwork.fetch
+    codeartsFetcher: signedNetwork.fetch,
+    balanceSelectors: { buddy: buddyBalanceSelector, workbuddy: workbuddyBalanceSelector }
   });
   mountOpenAiGateway(ctx, pool);
   installLoopResume(ctx);
