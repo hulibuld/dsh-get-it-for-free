@@ -1908,7 +1908,7 @@ window.__ModuleLoader__.load({
 /* 秒悟「官方接口」那块：一条 1px 分隔线把它跟上面的账号/模型动作分开，
    里面本身还是一张圆角小卡（跟渠道卡同一套边框与底色变量）。 */
 .ofm_apikey{margin-top:2px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l1)}
-.ofm_apikeybox{display:flex;flex-direction:column;gap:8px;padding:11px 12px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 60%,transparent)}
+.ofm_apikeybox{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding:11px 12px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 60%,transparent)}
 .ofm_apikeyhead{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary)}
 .ofm_apikeyhead b{color:var(--dsw-alias-label-primary);font-weight:700}
 .ofm_apikeyhint{margin:0}
@@ -4410,6 +4410,8 @@ function sameChannelTransport(left, right) {
       // 账号区默认展开。折叠着的时候，每行账号的「测试 / 刷新 / 停用 / 删除」全被
       // 藏在里面，用起来就像这个渠道根本没有测试按钮——用户就是这么报的。
       const [open, setOpen] = useState('accounts')
+      // 官方接口那块单独一个折叠位：展开它不该把账号列表收起来，所以不复用 open。
+      const [apiKeyOpen, setApiKeyOpen] = useState(false)
       const [accounts, setAccounts] = useState(undefined)
       const [models, setModels] = useState(undefined)
       const [credits, setCredits] = useState(undefined)
@@ -4996,13 +4998,22 @@ function sameChannelTransport(left, right) {
             h('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' }, h('path', { d: 'M3 1.5l6 4.5-6 4.5z' })),
             t('chan.fold.models'), models === undefined ? null : ` (${models.length})`)),
         channel.id === 'meoo-web' ? h('div', { className: 'ofm_apikey' },
-          h('div', { className: 'ofm_apikeybox' },
-            h('div', { className: 'ofm_apikeyhead' },
-              h('b', null, t('chan.meooweb.apikey.title')),
-              h('span', { className: `ofm_dot ${apiKeyState?.has === true ? 'ok' : ''}` }),
-              h('span', null, apiKeyState === undefined ? '…' : apiKeyState?.has === true
-                ? t('chan.meooweb.apikey.on').replace('{prefix}', String(apiKeyState?.prefix ?? ''))
-                : t('chan.meooweb.apikey.off'))),
+          // 这一栏默认收起：卡片上已经有账号区、模型区、积分、每日登录，再摊开一整块
+          // 输入框就太长了。收起时这一行仍然写清「配没配 / 前缀几位」，点了才展开。
+          h('button', {
+            type: 'button',
+            className: 'ofm_apikeyhead ofm_foldtoggle',
+            'data-open': apiKeyOpen ? 'true' : 'false',
+            'aria-expanded': apiKeyOpen ? 'true' : 'false',
+            onClick: () => setApiKeyOpen(value => value !== true),
+          },
+            h('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' }, h('path', { d: 'M3 1.5l6 4.5-6 4.5z' })),
+            h('b', null, t('chan.meooweb.apikey.title')),
+            h('span', { className: `ofm_dot ${apiKeyState?.has === true ? 'ok' : ''}` }),
+            h('span', null, apiKeyState === undefined ? '…' : apiKeyState?.has === true
+              ? t('chan.meooweb.apikey.on').replace('{prefix}', String(apiKeyState?.prefix ?? ''))
+              : t('chan.meooweb.apikey.off'))),
+          apiKeyOpen ? h('div', { className: 'ofm_apikeybox' },
             h('p', { className: 'ofm_note ofm_apikeyhint' }, t('chan.meooweb.apikey.hint')),
             h('div', { className: 'ofm_apikeyrow' },
               h('input', {
@@ -5033,7 +5044,7 @@ function sameChannelTransport(left, right) {
             apiKeyNote !== '' ? h('p', { className: 'ofm_note', role: 'status' }, apiKeyNote) : null,
             typeof apiKeyState?.path === 'string' && apiKeyState.path !== ''
               ? h('p', { className: 'ofm_note ofm_mono' }, t('chan.meooweb.apikey.where').replace('{path}', apiKeyState.path))
-              : null))
+              : null) : null)
           : null,
         channel.id === 'meoo-web' ? h(DailyLoginRow, {
           t,
