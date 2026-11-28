@@ -150,7 +150,13 @@ export function createCatalogStore(seed = FALLBACK_QWENWORK_MODELS) {
           const payload = await response.json();
           const parsed = parseCatalog(payload);
           if (parsed.length === 0) {
-            throw new Error('model list returned no usable models');
+            // 带上各 scene 的条数：上游把模型整批标成 `enable: false`、或换了
+            // scene 名时，光看这句话分不出是「目录空了」还是「解析对不上」。
+            // 实测形状（2026-11-28）：`qwork` 是唯一有内容的 scene，其余恒为空数组。
+            const summary = SCENES
+              .map(scene => `${scene}:${Array.isArray(payload?.[scene]) ? payload[scene].length : '-'}`)
+              .join(' ');
+            throw new Error(`model list returned no usable models（${summary}）`);
           }
           models = parsed;
           fetchedAt = Date.now();

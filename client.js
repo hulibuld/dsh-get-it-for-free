@@ -3773,9 +3773,18 @@ function sameChannelTransport(left, right) {
               if (isMissingRoute(error)) return { refreshed: [] }
               throw error
             }
-            // reload 本身 200，失败原因在 status.error 里。这句必须放在 try 外面：
+            // reload 本身 200，失败原因在 status 里。这句必须放在 try 外面：
             // 放里面会被 isMissingRoute 二次筛一遍，语义失败就白抛了。
-            if (typeof value?.error === 'string' && value.error !== '') throw new Error(value.error)
+            //
+            // 读 `refreshError` 而不是 `error`（2026-11-28）：新宿主把「模型目录/
+            // 刷新失败」与「登录失败」拆成了两个字段 —— 共用一槽时，一次目录拉取
+            // 失败会被 login.poll 读成「登录未完成」。老宿主没有这个键，就照旧读
+            // `error`（那时两件事本来就是一个槽）。
+            const hasRefreshField = value !== null && typeof value === 'object' && 'refreshError' in value
+            const reason = hasRefreshField
+              ? (typeof value.refreshError === 'string' ? value.refreshError : '')
+              : (typeof value?.error === 'string' ? value.error : '')
+            if (reason !== '') throw new Error(reason)
             return { refreshed: ['qwenwork'], value }
           }
           case 'model.setDisabled':

@@ -122,6 +122,17 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
   let starting = null
   let disposed = false
   let lastError = ''
+  /**
+   * 「模型目录」这一类失败的原因，与 {@link lastError} **分开存**。
+   *
+   * 为什么不共用一个字段（2026-11-28 用户报障）：`reload()`（卡片上的「刷新模型」）
+   * 失败时会写 `lastError`，而 `status()` 把它当作 `error` 交出去，卡片的
+   * `login.poll` 又拿 `status.error` 判「这次登录成没成」。于是**一次模型目录拉取
+   * 失败被报成「登录未完成：model list returned no usable models」** —— 账号其实
+   * 已经接上了（卡片上 2/2），只是目录那一下没拉到。两类失败必须分开：
+   * 登录/凭据类留在 `lastError`，目录/刷新类进 `modelError`。
+   */
+  let modelError = ''
 
   /**
    * 把一条账号的 token 换新并写回账号库。
@@ -463,7 +474,10 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
         .filter(row => row !== null),
       shimPort: shim?.port ?? null,
       login: loginRun === null ? null : { url: loginRun.url, pending: loginRun.pending },
+      // 登录/凭据类失败。卡片的 login.poll 只读这一项判「这次登录成没成」。
       error: lastError === '' ? undefined : lastError,
+      // 模型目录/刷新类失败。与上面分开，免得一次目录拉取失败被报成「登录未完成」。
+      refreshError: modelError === '' ? undefined : modelError,
     }
   }
 
@@ -1038,27 +1052,31 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
      *
      * 这里必须等目录真的拉回来：原来 catalog.refresh 是 fire-and-forget，
      * 点击后立刻返回旧目录，用户看到的就是「点了没反应」。拉失败也只记在
-     * error 里，不把整张卡弹成失败。
+     * modelError 里，不把整张卡弹成失败。
      */
     async reload() {
-      // 先清空上一次的失败原因：卡片读 status.error 判断这次到底成没成，
+      // 先清空上一次的失败原因：卡片读 status.refreshError 判断这次到底成没成，
       // 留着旧错误会让一次成功的刷新继续弹红。
-      lastError = ''
+      //
+      // ⚠️ 只清 `modelError`，**不动** `lastError`：后者是登录/凭据类失败的槽位，
+      // 点「刷新模型」不该把一条真实的登录报错抹掉（也不该把自己写进去伪装成
+      // 登录失败 —— 这正是 2026-11-28 那次「登录未完成」的成因）。
+      modelError = ''
       try {
         const credential = await resolveCredential()
         if (credential === undefined || credential === null) {
-          // 没凭据时这次点击什么都没发生。留空 error 会让卡片判成「已刷新」，
+          // 没凭据时这次点击什么都没发生。留空 refreshError 会让卡片判成「已刷新」，
           // 而模型列表一条都不会变。
-          lastError = '千问办公还没接上：先在本机 QwenWork 桌面端登录一次'
+          modelError = '千问办公还没接上：先在本机 QwenWork 桌面端登录一次'
           return status()
         }
         const next = await catalog.refresh({ credential })
         if (Array.isArray(next) && next.length > 0) onTopology()
         // 用真实目录说话：拉完还是 0 条就留原因，别回一句空 error 让卡片报成功。
-        lastError = catalog.models().length === 0 ? '千问办公没有返回任何模型' : ''
+        modelError = catalog.models().length === 0 ? '千问办公没有返回任何模型' : ''
       } catch (error) {
-        lastError = error?.message ?? String(error)
-        logger.warn?.(`get-it-for-free: 千问办公刷新模型失败：${lastError}`)
+        modelError = error?.message ?? String(error)
+        logger.warn?.(`get-it-for-free: 千问办公刷新模型失败：${modelError}`)
       }
       return status()
     },
