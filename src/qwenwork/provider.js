@@ -36,7 +36,7 @@ import { getAccountContext, getValidCredential, getValidToken } from './credenti
 import { resolveGatewayEndpoint, relaxTlsForVpc } from './endpoint.js'
 import { clearLocalCredential, describeHold, getLocalCredential } from './local-credentials.js'
 import { decodeJwt, startDeviceLogin } from './login-device-flow.js'
-import { FALLBACK_QWENWORK_MODELS, MAX_OUTPUT_TOKENS } from './models.js'
+import { FALLBACK_QWENWORK_MODELS, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS } from './models.js'
 import { fetchAccountOverview } from './rest.js'
 import { createChannel } from '../channel.js'
 import { toChatMessages, toToolDefs } from '../messages.js'
@@ -116,7 +116,7 @@ function nameOf(entry, id) {
  * @param options.onTopology - 目录/登录态变化时回调（用来重播选择器）。
  * @returns 运行时：`{ adapter, status, refresh, login, dispose }`。
  */
-export function createQwenWork({ logger = console, onTopology = () => {} } = {}) {
+export function createQwenWork({ logger = console, onTopology = () => {}, readImage } = {}) {
   const catalog = createCatalogStore(FALLBACK_QWENWORK_MODELS)
   let shim = null
   let starting = null
@@ -440,6 +440,30 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
     return new Set(readState().disabledModels)
   }
 
+  /**
+   * 该模型接受的输入模态。
+   *
+   * 两个条件同时成立才声明 `image`：**目录说它支持视觉**（`is_vl`）**且真的能读
+   * 附件字节**（宿主给了 `readImage`）。只满足前者会让 DSH 在附件准入阶段放行、
+   * 再由下游报「image input requires the attachment service」，比直接声明不支持
+   * 更难查；只满足后者又会给纯文本模型塞图。任一不成立就退回 `['text']`。
+   */
+  function modalitiesOf(entry) {
+    return typeof readImage === 'function' && entry?.supportsImages === true ? ['text', 'image'] : ['text']
+  }
+
+  /**
+   * 该模型的上下文窗口。
+   *
+   * 目录里每个模型都带自己的 `max_input_tokens`（`context_config` 兜底）；
+   * 以前这里对所有模型硬给 1M，目录里只声明 200K 的模型也会被 DSH 认定成
+   * 1M —— 于是超长上下文照发，上游按 200K 校验后拒绝。
+   */
+  function contextWindowOf(entry) {
+    const value = Number(entry?.contextWindow)
+    return Number.isFinite(value) && value > 0 ? value : MAX_INPUT_TOKENS
+  }
+
   /** 卡片要的只读状态。 */
   async function status() {
     let signedIn = false
@@ -508,14 +532,54 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
   }
 
   /**
+   * 这一轮消息里引用到的图片，读成 `attachmentId → data URL` 表。
+   *
+   * 为什么要有这一趟：`toChatMessages` 的第二个参数是**同步**的
+   * `resolveImage(attachment)`（见 src/messages.js 的 `imageDataUrl`），而附件
+   * 字节只能异步取（宿主的 attachments 服务）。不先读成表就只能传 `undefined`，
+   * 于是图被静默丢掉 —— 宿主以为发出去了，模型一个字都没看到。
+   */
+  async function readImageDataUrls(messages) {
+    const urls = new Map()
+    if (typeof readImage !== 'function') return urls
+    const refs = new Map()
+    const walk = content => {
+      for (const block of Array.isArray(content) ? content : []) {
+        if (block === null || typeof block !== 'object') continue
+        if (block.type === 'image' && block.offloaded !== true && typeof block.attachment?.attachmentId === 'string') {
+          refs.set(block.attachment.attachmentId, block.attachment)
+          continue
+        }
+        if (block.type === 'tool-result' && Array.isArray(block.content)) walk(block.content)
+      }
+    }
+    for (const message of messages ?? []) walk(message?.content)
+    for (const [id, ref] of refs) {
+      try {
+        const image = await readImage(ref)
+        if (image?.data !== undefined && image.data !== null) {
+          const mediaType = typeof image.mediaType === 'string' && image.mediaType !== '' ? image.mediaType : 'image/png'
+          urls.set(id, `data:${mediaType};base64,${Buffer.from(image.data).toString('base64')}`)
+        }
+      } catch (error) {
+        // 读不出来就让这一张图缺席，不能把整轮打掉：`toChatMessages` 会记
+        // image-dropped，模型至少知道「这里本来有图」。
+        logger.warn?.(`get-it-for-free: 千问办公读图失败（${id}）：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return urls
+  }
+
+  /**
    * 把宿主的一轮请求翻成 shim 的 OpenAI 请求体。
    *
    * 工具必须一并透传：不透传模型收不到 schema，会自己编一段自由文本冒充调用。
    */
-  function buildBody(options, modelId) {
+  async function buildBody(options, modelId) {
+    const images = await readImageDataUrls(options?.messages)
     const body = {
       model: modelId,
-      messages: toChatMessages(options?.messages, undefined, []),
+      messages: toChatMessages(options?.messages, attachment => images.get(String(attachment?.attachmentId ?? '')), []),
       stream: true,
       max_tokens: outputCeiling(options?.reasoningEffort, options?.maxTokens),
     }
@@ -557,7 +621,7 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
             authorization: `Bearer ${running.sharedSecret}`,
             accept: 'text/event-stream',
           },
-          body: JSON.stringify(buildBody(options, modelId)),
+          body: JSON.stringify(await buildBody(options, modelId)),
           signal: controller.signal,
         })
       } catch (error) {
@@ -627,8 +691,8 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
       provider,
       id,
       name,
-      inputModalities: ['text'],
-      context: { contextWindow: 1_000_000 },
+      inputModalities: modalitiesOf(entry),
+      context: { contextWindow: contextWindowOf(entry) },
       defaultMaxTokens: MAX_OUTPUT_TOKENS,
       // 思考强度菜单：档位只在 max_tokens 上落地（见 outputCeiling）。
       reasoning: { efforts: EFFORT_MENU, defaultEffort: 'medium' },
@@ -641,8 +705,31 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
     },
 
     // 这几个宿主会无守卫地调用：缺一个就是 TypeError，路由整体挂不上。
+    /**
+     * 重试策略。
+     *
+     * 以前这里回 `undefined`，等于告诉宿主「这类失败都别重试」。代价在千问办公
+     * 身上特别明显：上游的**排队**（`10605`）和**模型池打满**（`All models
+     * failed`）都长成一枚 503，`upstream-errors.js` 也已经把它们归一成
+     * `QUEUED` / `MODEL_POOL_BUSY`，但没人把这些码报给宿主，宿主第一下就放弃
+     * —— 现象是「多轮跑到一半突然停」，而账号额度还充足。
+     *
+     * 码集合与 `src/adapter.js` 的同款策略保持一致（那份是实测过的形状：
+     * 策略对象是**已解析的完整对象**，退避字段必须在顶层，塞进 `backoff` 里
+     * 会让每次调度延迟变成 NaN，durable 日志直接拒收）。
+     *
+     * `RATE_LIMIT` 刻意不在里面：429 对我们只有一个来源 —— 额度真的用完了，
+     * 重试只会把同一面墙撞三次。
+     */
     providerRetryPolicy() {
-      return undefined
+      return Object.freeze({
+        mode: 'normal',
+        maxRetries: 2,
+        retryableCodes: Object.freeze(['EMPTY_RESPONSE', 'SERVER', 'TIMEOUT', 'TRANSPORT']),
+        initialDelayMs: 700,
+        maxDelayMs: 8000,
+        jitterRatio: 0.2,
+      })
     },
 
     imageRequestPricing() {
@@ -665,7 +752,10 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
             id,
             name: nameOf(entry, id),
             description: '千问办公 · 桌面端额度',
-            inputModalities: ['text'],
+            // 与 resolveModel 同源：两处不一致会让选择器和真实请求对不上
+            // （目录说能看图、请求时又说不能，图在准入阶段就被拦）。
+            inputModalities: modalitiesOf(entry),
+            context: { contextWindow: contextWindowOf(entry) },
             reasoning: { efforts: EFFORT_MENU, defaultEffort: 'medium' },
           }
         })

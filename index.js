@@ -542,7 +542,17 @@ export function apply(ctx, config) {
     test: async () => ({ ok: false, ms: 0, message: '千问办公通道未挂载' }),
   }
   try {
-    const qwenwork = createQwenWork({ logger, onTopology: () => emitTopology() })
+    // 图片：宿主的附件服务把 attachment 读成字节，provider 再拼成 data URL 交给
+    // shim。没有这个读者时模型只声明纯文本 —— 不会出现「目录说能看图、请求时
+    // 却读不出字节」的半截状态。
+    const qwenAttachments = ctx.get('attachments')
+    const readQwenImage = typeof qwenAttachments?.readImage === 'function'
+      ? async attachment => {
+          const stored = await qwenAttachments.readImage(attachment)
+          return { data: stored.data, mediaType: stored.ref?.mediaType }
+        }
+      : undefined
+    const qwenwork = createQwenWork({ logger, onTopology: () => emitTopology(), readImage: readQwenImage })
     ctx.llm.registerAdapter([QWENWORK_PROVIDER], qwenwork.adapter)
     ctx.llm.registerConfigurableProviders?.([
       { provider: QWENWORK_PROVIDER, displayName: '千问办公', settingsNs: 'qwenwork', settingsPath: [], declared: true },
