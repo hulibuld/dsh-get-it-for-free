@@ -62616,7 +62616,59 @@ async function fullCatalogIds(ctx, modelAdapters, provider) {
     return { error: `\u8BFB\u53D6\u6A21\u578B\u5217\u8868\u5931\u8D25\uFF1A${reason}` };
   }
 }
+/**
+ * 取消一轮请求不该把宿主带走。
+ *
+ * 2026-11-28 两次闪退（13:28 / 15:03）的栈都是同一个形状：
+ * `ServerResponse.onClose → controller.abort() → AbortSignal.dispatchEvent →
+ * 某个 abort 监听器 → DOMException [AbortError]`，而这个异常在跨 dispatchEvent
+ * 的情况下**不会**同步冒到调用处，只会变成 `uncaughtException`；宿主那层的
+ * handler 直接 `process.exit`，于是「用户关掉一次页面」等于「应用退出」。
+ *
+ * 在监听器里包 try/catch 对它无效（异常发生在另一层派发里），所以这里在宿主
+ * 层面收口：接管 `uncaughtException`，只吞 `AbortError` / `ABORT_ERR`，其余原样
+ * 交给宿主原来的 handler（并保留「没有其它 handler 时按默认行为退出」的语义）。
+ *
+ * 关闭方式：`CHANNEL_PACK_ABORT_GUARD=0`。
+ */
+function installAbortCrashGuard(logger) {
+  if (process.env.CHANNEL_PACK_ABORT_GUARD === "0") return;
+  const marker = Symbol.for("dsh.channelPack.abortGuard");
+  if (globalThis[marker] === true) return;
+  globalThis[marker] = true;
+  const previous = process.listeners("uncaughtException");
+  for (const listener of previous) process.removeListener("uncaughtException", listener);
+  process.on("uncaughtException", (error) => {
+    const name = String(error && error.name ? error.name : "");
+    const code = String(error && error.code ? error.code : "");
+    if (name === "AbortError" || code === "ABORT_ERR") {
+      try {
+        (logger ?? console).warn?.(
+          `[channel-pack] \u5ffd\u7565\u4e00\u6b21\u53d6\u6d88\u4ea7\u751f\u7684 AbortError\uff08\u4e0d\u7ec8\u6b62\u5bbf\u4e3b\uff09\uff1a${String(error && error.message ? error.message : "")}`
+        );
+      } catch {
+      }
+      return;
+    }
+    if (previous.length === 0) {
+      try {
+        console.error(error);
+      } catch {
+      }
+      process.exit(1);
+      return;
+    }
+    for (const listener of previous) {
+      try {
+        listener(error);
+      } catch {
+      }
+    }
+  });
+}
+
 function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lobsterai, qoder, qoderCn, trae, cline, loomy, raccoon, minimax, zcode, gemini, modelAdapters, config = {}) {
+  installAbortCrashGuard(ctx && ctx.logger);
   const connection = ctx.connection ?? ctx.get("connection");
   if (!connection || typeof connection.fetch?.register !== "function") {
     ctx.logger.warn("[channel-pack] connection.fetch not available, RPC endpoints not registered");
