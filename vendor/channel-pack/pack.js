@@ -31331,6 +31331,75 @@ function retryAfterMsFromRecord(headers, nowMs = Date.now()) {
   return parseRetryAfterMs(headers["retry-after"] ?? headers["Retry-After"], nowMs);
 }
 
+// vendor/channel-pack/src/rate-policy.ts
+// ── 限流冷却时长 + 「额度真没了」判据（借自 dsh-model 的 free/pool.ts） ──
+//
+// 为什么需要它：升级前所有 provider 的兜底都是同一个硬常量「现在 + 1 小时」
+// （三处硬常量，值都是 36e5）。撞一次
+// **每分钟**限速也要等一小时 —— 用户看到的就是「上游说一分钟后再试，插件卡我
+// 60 分钟」。dsh-model 的 `rateCooldown()` 把这条拆成三档，这里照它的判据：
+//
+//   1. 上游给了 Retry-After → 照它（下限 10 秒：上游给 0 时不至于立刻再撞一次）；
+//   2. 报文说的是**每分钟**的限速（per minute / RPM / rate limit / 限流），
+//      且**没有**同时提每天或每月 → 1 分钟；
+//   3. 其余（额度用完这类）→ 到这份额度的重置时刻（北京时间：每天的重置在次日
+//      0 点，每月的在下月 1 日）。
+//
+// 第 3 档的额度周期由调用方按**自己知道的事实**传：日额度传 "daily"，月额度传
+// "monthly"，不确定的**不传**，退回旧的 1 小时 —— 宁可保守。早解禁的代价是同一个
+// 账号被连续撞墙，而这正是 `updateModelRateLimit` 取「更长者」要防的事。
+var RATE_POLICY_MIN_MS = 1e4;
+var RATE_POLICY_MINUTE_MS = 6e4;
+var RATE_POLICY_UNKNOWN_MS = 36e5;
+var RATE_POLICY_PER_DAY_RE = /per.?day|daily|\bRPD\b|today|this month|monthly|每天|今日|当日|本月|每月/i;
+var RATE_POLICY_PER_MINUTE_RE = /per.?min|\bRPM\b|\bTPM\b|rate.?limit|too many requests|每分钟|频率|频繁|请求过快|限流/i;
+// 「这家的免费额度已经没了」的文案。与 429（限流）无关：429 只冷却，不怀疑。
+var QUOTA_GONE_RE = /insufficient (balance|quota|credit)|balance (is )?(not enough|insufficient)|余额不足|欠费|arrears|payment required|requires? (a )?(paid|payment)|free (tier|trial|quota) (has )?(ended|expired|is no longer)|免费(额度|试用)(已)?(用完|结束|到期)|no longer free/i;
+function isPerMinuteLimit(text) {
+  return RATE_POLICY_PER_MINUTE_RE.test(text) && !RATE_POLICY_PER_DAY_RE.test(text);
+}
+/**
+ * 这次失败是「额度真没了」（key 失效 / 要付费 / 余额不足），而不是正常限流。
+ *
+ * 判据照 dsh-model 的 `isGoneFailure`：429 / 404 / 5xx **一律不算** —— 那些是
+ * 限流、单个模型没了、上游抖动，冷却一下就好，不该把整家标记成「免费额度结束」。
+ */
+function isQuotaGoneFailure(status, text) {
+  if (status === 429 || status === 404 || status >= 500) return false;
+  if (status === 401 || status === 402) return true;
+  if (status === 403 && !RATE_POLICY_PER_MINUTE_RE.test(text)) return true;
+  return QUOTA_GONE_RE.test(text);
+}
+/** 这次失败是不是额度 / 限流问题（是的话该给账号记冷却）。 */
+function isQuotaFailureText(status, text) {
+  if (status === 429 || status === 402) return true;
+  return status >= 400 && RATE_POLICY_PER_MINUTE_RE.test(text) || status >= 400 && QUOTA_GONE_RE.test(text);
+}
+/** 北京时间下月 1 日 0 点（毫秒时间戳）。 */
+function nextUtc8MonthStartMs(nowMs = Date.now()) {
+  const shifted = new Date(nowMs + QODER_BILLING_UTC_OFFSET_MS);
+  const monthStartShifted = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, 1);
+  return monthStartShifted - QODER_BILLING_UTC_OFFSET_MS;
+}
+/**
+ * 一次 429 / 额度失败该冷却多久（毫秒）。
+ *
+ * @param status        HTTP 状态；仅用于判断「这是不是限流」的语气，不参与分档。
+ * @param text          错误正文（原文，不脱敏也安全 —— 只做正则匹配）。
+ * @param retryAfterMs  上游 Retry-After 解析出的毫秒；没有就不传。
+ * @param cycle         这份额度的重置周期："daily" / "monthly"；不确定就不传。
+ */
+function cooldownMsForRateLimit(status, text, retryAfterMs, cycle) {
+  if (retryAfterMs !== void 0 && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+    return Math.max(RATE_POLICY_MIN_MS, retryAfterMs);
+  }
+  if (isPerMinuteLimit(text)) return RATE_POLICY_MINUTE_MS;
+  const now = Date.now();
+  if (cycle === "daily") return Math.max(RATE_POLICY_MIN_MS, nextUtc8DayStartMs(now) - now);
+  if (cycle === "monthly") return Math.max(RATE_POLICY_MIN_MS, nextUtc8MonthStartMs(now) - now);
+  return RATE_POLICY_UNKNOWN_MS;
+}
+
 // vendor/channel-pack/src/opencode-product.ts
 var OPENCODE = {
   id: "opencode",
@@ -35028,11 +35097,12 @@ function isRateLimited(body, status) {
   return hasRateLimitBusinessCode(body) || RATE_LIMIT_PATTERN.test(body);
 }
 var RESET_TIME_PATTERN = /(?:将在|reset at)\s+([\d-]+\s+[\d:]+)\s+(UTC[+-]\d+(?::\d+)?)/i;
-var RATE_LIMIT_FALLBACK_MS = 36e5;
 function parseRateLimitError(body, currentModel, status) {
   const fallback2 = () => ({
     modelId: currentModel,
-    resetTimeMs: Date.now() + RATE_LIMIT_FALLBACK_MS
+    // 解析不出重置时刻时按「每分钟限速 → 1 分钟 / 其余 → 1 小时」分档，
+    // 不再一律 1 小时（三档判据见 rate-policy.ts）。
+    resetTimeMs: Date.now() + cooldownMsForRateLimit(status, body)
   });
   try {
     const data = JSON.parse(body);
@@ -37000,7 +37070,11 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               parsed?.modelId ?? options.model,
-              parsed?.resetTimeMs ?? Date.now() + RATE_LIMIT_FALLBACK_MS
+              parsed?.resetTimeMs ?? Date.now() + cooldownMsForRateLimit(
+                response.status,
+                errorText,
+                retryAfterMsFromResponse(response.headers)
+              )
             );
             // 被限流通常意味着额度已空：让余额缓存立刻失效，下一轮选号按新余额排。
             this.options.balanceSelector?.invalidate?.(currentAccountId);
@@ -37782,7 +37856,6 @@ var EFFORT_NAMES2 = {
   xhigh: "XHigh",
   max: "Max"
 };
-var LOBSTERAI_RATE_LIMIT_FALLBACK_MS = 36e5;
 var LOBSTERAI_MAX_ROTATE = 3;
 var THINKING_LEVELS = /* @__PURE__ */ new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 var OPENCLAW_THINKING_LEVELS = /* @__PURE__ */ new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
@@ -38368,10 +38441,15 @@ var LobsteraiAdapter = class extends LlmAdapter3 {
           currentAccountId,
           parsed?.modelId ?? options.model,
           // `parseRateLimitError` 内部要求错误体是 JSON（它 `JSON.parse` 取 msg），
-          // 而部分上游/网关会用**纯文本** 429。此时它返回 null，这里用
-          // 「1 小时后」兜底 —— 与它自己 JSON 路径下的 fallback 同一口径，
-          // 也与本插件「标记只是快照、可主动重测」的语义一致。
-          parsed?.resetTimeMs ?? Date.now() + LOBSTERAI_RATE_LIMIT_FALLBACK_MS
+          // 而部分上游/网关会用**纯文本** 429。此时它返回 null，这里交给
+          // `cooldownMsForRateLimit` 按「Retry-After → 每分钟 → 1 小时」定档
+          //（与它自己 JSON 路径下的 fallback 同一口径，也都遵守本插件
+          // 「标记只是快照、可主动重测」的语义）。
+          parsed?.resetTimeMs ?? Date.now() + cooldownMsForRateLimit(
+            lastStatus,
+            lastText,
+            retryAfterMsFromResponse(response.headers)
+          )
         );
       }
       if (!this.options.accountPool || !shouldRotateLobsteraiAccount(lastKind)) {
@@ -41687,7 +41765,6 @@ function resolveFirstTokenTimeoutMs5() {
 function resolveChunkTimeoutMs5() {
   return Number.parseInt(process.env.DSH_TRAE_SSE_CHUNK_TIMEOUT_MS ?? "", 10) || 12e4;
 }
-var TRAE_RATE_LIMIT_FALLBACK_MS = 36e5;
 var TRAE_MAX_ROTATE = 3;
 var TRAE_ROTATABLE_STREAM_ERROR = "TRAE_ROTATABLE_STREAM_ERROR";
 function isRotatableStreamError(code) {
@@ -42231,7 +42308,14 @@ var TraeAdapter = class extends LlmAdapter5 {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+              // TRAE 的冷却按报文分档：上游给了 Retry-After 就照它；报文说的是
+              // 每分钟的限速（如 code 4011）就 1 分钟；其余（积分用完 / 套餐不覆盖）
+              // 才退到 1 小时 —— 不再一律 1 小时。
+              Date.now() + cooldownMsForRateLimit(
+                lastStatus,
+                errorText,
+                retryAfterMsFromResponse(response.headers)
+              )
             );
           }
           const next = await this.options.accountPool.getAvailableAccount(
@@ -42282,7 +42366,9 @@ var TraeAdapter = class extends LlmAdapter5 {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+              // 流内失败（code 1005 / 4008 / 4011）没有 HTTP 状态和响应头可读，
+              // 只能拿错误文本分档：报文提到每分钟限速就是 1 分钟，否则 1 小时。
+              Date.now() + cooldownMsForRateLimit(void 0, error.message)
             );
           }
           const next = await this.options.accountPool.getAvailableAccount(
@@ -42718,7 +42804,7 @@ function clineRateLimitResetAt(response, body, model) {
   if (headerMs !== void 0) return Date.now() + headerMs;
   const hint = parseClineRateLimitHint(body);
   if (hint.waitMs !== void 0) return Date.now() + hint.waitMs;
-  return parseRateLimitError(body, model, response.status)?.resetTimeMs ?? Date.now() + RATE_LIMIT_FALLBACK_MS;
+  return parseRateLimitError(body, model, response.status)?.resetTimeMs ?? Date.now() + cooldownMsForRateLimit(response.status, body);
 }
 function recordsClineRateLimit(status, _body) {
   return status === 429;
