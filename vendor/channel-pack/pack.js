@@ -33751,8 +33751,14 @@ function isAuthError(status, body) {
 function isSseQueueErrorCode(code) {
   return code === "TM.00001041" || /81111|TPM|(^|[^0-9])429([^0-9]|$)|rate.?limit|too many requests|排队|限流/i.test(code);
 }
+// 「额度用完」的判据。除了 4291 / insufficient quota，还要认华为云 DevCloud 的
+// `TM.00001050 您的积分已耗尽` —— 2026-11-28 用户实测：codearts 撞到这个码时既不
+// 标限流也不换号（`isRateLimited` 的频率/用量正则都不匹配它），于是把一个 400
+// 原样抛给用户，账号池等于没生效。
 function isSseQuotaExhaustedErrorCode(code, message2) {
-  return code.includes("4291") || /insufficient[\s_-]+quota/i.test(message2);
+  if (code.includes("4291")) return true;
+  if (/insufficient[\s_-]+(quota|credits?|balance)/i.test(message2)) return true;
+  return /TM\.00001050|积分已耗尽|积分不足|额度已耗尽|点数不足|credits?\s+(have\s+been\s+)?exhausted/i.test(`${code} ${message2}`);
 }
 function errorDetail(body) {
   try {
@@ -33828,6 +33834,11 @@ function describeCodeArtsFailure(status, body) {
   }
   if (raw.includes("APIG.0101") || /does not exist or has not been published/i.test(raw)) {
     return `codearts: 华为云网关说这个接口不存在或未发布（HTTP ${status}）—— 平台侧发布状态异常（常见于华为云故障窗口），不是密钥或请求的问题；稍后重试或换一个账号`;
+  }
+  // 免费积分耗尽（TM.00001050）：账号级问题，不是密钥也不是请求写错。走到这句
+  // 说明池里已经没有能接手的账号了（换号逻辑在这条之前就跑完了）。
+  if (/TM\.00001050|积分已耗尽|额度已耗尽/i.test(raw)) {
+    return `codearts: 免费积分已耗尽（TM.00001050）—— 插件先换用池里其它账号，到这里说明没有可用账号了；等额度重置或去华为云领积分，重新登录不会恢复`;
   }
   if (HTML_ERROR_PAGE_RE.test(raw)) {
     return `codearts: 上游网关暂时不可用（HTTP ${status}）—— 华为云那一侧的错误页，不是密钥或插件的问题`;
