@@ -35135,8 +35135,69 @@ function isExpired(credential) {
 function isRefreshable(credential) {
   return credential.refresh_token.length > 0;
 }
+/**
+ * 会话身份三件套 + 归属头（2026-11-28 加）。
+ *
+ * 取证来源：dsh-connect-workbuddy（dingminhua）与 dsh-workbuddy-connect-functy 两个
+ * 上游实现都记录过 —— 光带 UA 的请求在上游是按「像不像官方客户端」加权的，
+ * 完整实现带三层不同生命周期的会话 id（会话级稳定 / 轮级稳定 / 每请求新）、
+ * 归属头（X-IDE-* / X-Agent-*）与共享同一 traceId 的 traceparent+B3+X-Trace-ID。
+ *
+ * ⚠️ 已实测的边界：2026-11-28 对一份**已被上游撤销**的 token，三组头（只有 UA /
+ * + 三件套 / + 归属头与 trace）拿到的都是同一个 401 `Session has been revoked`。
+ * 也就是说这些头**救不回已经死掉的会话**，它们的作用是让活着时更像官方客户端、
+ * 降低被判定异常的概率。要回滚设 `WORKBUDDY_IDENTITY_HEADERS=0`。
+ */
+const BUDDY_CONVERSATION_IDLE_MS = 30 * 60 * 1e3;
+const buddyConversations = /* @__PURE__ */ new Map();
+function buddyUuid() {
+  const nodeCrypto = __require("node:crypto");
+  if (typeof nodeCrypto.randomUUID === "function") return nodeCrypto.randomUUID();
+  const bytes = nodeCrypto.randomBytes(16);
+  bytes[6] = bytes[6] & 15 | 64;
+  bytes[8] = bytes[8] & 63 | 128;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+function buddyIdentityHeaders(credential) {
+  if (process.env.WORKBUDDY_IDENTITY_HEADERS === "0") return {};
+  const token = String(credential && credential.access_token ? credential.access_token : "");
+  const key = token.slice(-24);
+  const now = Date.now();
+  let conversation = buddyConversations.get(key);
+  if (conversation === void 0 || now - conversation.at >= BUDDY_CONVERSATION_IDLE_MS) {
+    conversation = { value: buddyUuid(), at: now };
+    buddyConversations.set(key, conversation);
+  } else {
+    conversation.at = now;
+  }
+  if (buddyConversations.size > 64) {
+    for (const [id, entry] of buddyConversations) {
+      if (now - entry.at >= BUDDY_CONVERSATION_IDLE_MS) buddyConversations.delete(id);
+    }
+  }
+  const traceId = buddyUuid().replace(/-/g, "");
+  const spanId = buddyUuid().replace(/-/g, "").slice(0, 16);
+  return {
+    "X-Conversation-ID": conversation.value,
+    "X-Conversation-Request-ID": buddyUuid(),
+    "X-Conversation-Message-ID": buddyUuid(),
+    "X-Request-ID": buddyUuid(),
+    "X-IDE-Name": "WorkBuddy",
+    "X-IDE-Type": "CLI",
+    "X-Agent-Intent": "craft",
+    "X-Agent-Purpose": "conversation",
+    "X-Agent-Type": "main",
+    "x-codebuddy-request": "1",
+    "X-Private-Data": "true",
+    traceparent: `00-${traceId}-${spanId}-01`,
+    b3: `${traceId}-${spanId}-1`,
+    "X-Trace-ID": traceId
+  };
+}
 function credentialRequestHeaders(credential) {
   const headers = {
+    ...buddyIdentityHeaders(credential),
     [HTTP_HEADER_DOMAIN]: credential.domain || API_DOMAIN,
     "User-Agent": BUDDY_USER_AGENT
   };
