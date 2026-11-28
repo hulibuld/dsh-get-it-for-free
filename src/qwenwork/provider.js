@@ -525,8 +525,12 @@ export function createQwenWork({ logger = console, onTopology = () => {} } = {})
     const controller = new AbortController()
     const signal = options?.signal
     if (signal !== undefined && signal !== null) {
-      if (signal.aborted === true) controller.abort()
-      else signal.addEventListener('abort', () => controller.abort(), { once: true })
+      if (signal.aborted === true) { try { controller.abort() } catch { /* 已经断了 */ } }
+      // abort 回调里不能抛：宿主对未捕获异常直接 process.exit（2026-11-28 闪退
+      // `dsh: fatal load failure: DOMException [AbortError]` 就是从这一行出去的）。
+      // `controller.abort()` 会同步派发事件，下游 shim fetch 里若有 throwIfAborted
+      // 一类的代码，异常会穿过这里一路冒到 event_target，再被 Node 当成未捕获。
+      else signal.addEventListener('abort', () => { try { controller.abort() } catch { /* 已经断了 */ } }, { once: true })
     }
 
     void (async () => {

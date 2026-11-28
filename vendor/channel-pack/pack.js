@@ -66984,7 +66984,14 @@ function createOpenAiGateway(options) {
     active.add(controller);
     const abort = () => controller.abort();
     const onClose = () => {
-      if (!response.writableEnded) controller.abort();
+      // 客户端断开时终止这一轮。调用本身不能抛：`withRequest` 的调用方在
+      // ServerResponse 的 close 事件里，异常会直接变成宿主的未捕获错误。
+      if (!response.writableEnded) {
+        try {
+          controller.abort();
+        } catch {
+        }
+      }
     };
     request2.once("aborted", abort);
     response.once("close", onClose);

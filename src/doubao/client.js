@@ -165,7 +165,8 @@ async function rawPost(url, headers, bodyText, { signal, timeoutMs = 20_000 } = 
 async function post(path, cookieHeader, body, { signal, timeoutMs = 20_000 } = {}) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  if (signal) signal.addEventListener('abort', () => controller.abort(), { once: true })
+  // 同 qwenwork：abort 回调里抛异常会被 Node 当成未捕获，宿主直接退出。
+  if (signal) signal.addEventListener('abort', () => { try { controller.abort() } catch { /* 已经断了 */ } }, { once: true })
   try {
     const { status, text } = await rawPost(
       `${HOST}${path}?${buildQuery(cookieHeader)}`,
