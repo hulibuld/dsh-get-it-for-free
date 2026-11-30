@@ -33867,6 +33867,39 @@ function isModelForbiddenError(status, body) {
   if (/81003/.test(text) && /\b401\b|forbidden|权限/i.test(text)) return true;
   return false;
 }
+/**
+ * 上游**用模型口吻**拒绝本轮，而不是报协议错。
+ *
+ * 2026-11-30 用户报障原文（会话 `session-34dba2ad`，模型 `deepseek-v4.1-flash-1017`）：
+ *
+ *   抱歉，我无法提供关于您提问内容的建议。作为 AI 编程助手，我更擅长协助您处理
+ *   代码编写、代码调试、架构设计或技术实现。请告诉我您的项目中遇到了什么具体
+ *   难题，我们继续讨论技术方案吧。
+ *
+ * 触发它的是一个完全正常的请求：「结合并分析现有的 @自媒体/对标结论/ 有哪些能
+ * 改进的地方」（抖音短视频对标拆解，见同一会话 turn 2 的 user 消息）。
+ *
+ * 也就是说：**不是内容违规、不是额度、不是模型 id 少了后缀**。是 CodeArts 的
+ * 产品口径把「非编程话题」挡在了外面，用自己那套「AI 编程助手」人设回了一句拒绝。
+ * 上游把这句话放在 HTTP 200 的正常流里（`error_code: InferHub.ModelArts.81011.403`），
+ * 以前落到兜底的 INVALID_REQUEST，用户只看到一句中文，完全不知道该怎么办。
+ *
+ * 三条判据决定怎么处理：
+ *   1. **不换号**：实测 6 个账号全部正常、同一账号问技术问题能出流 —— 换号只是
+ *      把同一句拒绝重复 N 次，还白等。
+ *   2. **不判成模型级禁止**：模型是好的（`PERMISSION_DENIED` 会让用户去开通权限，
+ *      是误导）。
+ *   3. **必须让用户知道换渠道**：这类请求这条渠道就是不接。保留「换个说法重发」
+ *      这条退路（实测同账号换个话题能过）。
+ */
+function isContentPolicyRefusal(status, body) {
+  const text = String(body ?? "");
+  if (text.length === 0) return false;
+  if (/InferHub\.ModelArts\.81011\.403/.test(text)) return true;
+  if (/作为\s*AI\s*编程助手|更擅长协助您处理代码编写|AI\s*编程助手[^。]{0,20}更擅长/i.test(text)) return true;
+  if (/无法提供关于您提问内容的建议|无法提供关于这个问题的建议/.test(text)) return true;
+  return false;
+}
 function isTransientGatewayError(status, body) {
   const text = String(body ?? "");
   if (text.includes("TM.00001041")) return false;
@@ -35011,6 +35044,28 @@ var CodeArtsAdapter = class extends LlmAdapter {
             if (isModelForbiddenError(void 0, errorCode + " " + message2)) {
               recordForbiddenModel("codearts", options.model, "上游：您当前无权调用该模型，请联系企业管理员开通");
               throw new LlmError2(describeCodeArtsFailure(200, payload.slice(0, 600), options.model), "PERMISSION_DENIED", { status: 200 });
+            }
+            // 上游用模型口吻拒绝本轮（`InferHub.ModelArts.81011.403`）。必须排在
+            // 兜底的 INVALID_REQUEST 之前 —— 那条只把上游那句中文原样抛出去，
+            // 用户以为自己在 DSH 里说错了什么，其实这条渠道根本不接这类话题。
+            // 也不走 SseContentModerationError：那条会去换号，而实测换号无用。
+            if (isContentPolicyRefusal(200, payload)) {
+              logCodeArtsFailure({
+                status: 200,
+                phase: "sse-content-policy",
+                body: payload.slice(0, 600),
+                accountId: currentAccountId ?? null,
+                model: options.model
+              });
+              // 用 UNSUPPORTED_CONTENT：这是「这类内容这条渠道不接」，不是密钥、
+              // 不是额度、也不是模型授权。标成 INVALID_REQUEST 会让宿主当成请求
+              // 写错了重试，标成 PERMISSION_DENIED 会把人引去开通权限。
+              throw new LlmError2(
+                `codearts: 这条渠道不接这类话题（${errorCode || "81011"}）。上游是华为云 CodeArts 编程助手，本轮请求被它按「非编程话题」挡回，原文：${message2.slice(0, 120)}。` +
+                "这与密钥、额度、模型授权都无关 —— 换账号、重试、重新登录都不会改变结果。可换个说法重发（实测同账号换个话题能过），或切换到 buddy / workbuddy 等其它渠道的同名模型。",
+                "UNSUPPORTED_CONTENT",
+                { status: 200 }
+              );
             }
             throw new LlmError2(`codearts: ${message2}`, "INVALID_REQUEST", { status: 200 });
           }

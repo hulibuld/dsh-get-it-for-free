@@ -348,6 +348,15 @@ function explain(error) {
       return new Error('豆包拒收了这次请求（710020202）：拍平后的输入超过了网页版字符硬顶。新开一轮对话再试，或先清掉过长的历史')
     }
     if (error.code === 'TM.00001041') return new Error('豆包这个账号的并发会话已满（3 个）：稍等再试')
+    // 工作任务模式（`agent_mode: 1`）的执行运行时是豆包客户端进程里的 CUA，
+    // 外部客户端注册不进去，所以这个码**换模型、换账号、重试都不会变**。
+    // 报得直白一点，别让用户对着「系统错误」反复重发。
+    if (error.code === ERROR.SYSTEM_ERROR) {
+      return new Error(
+        '豆包回 710020702 system error：这一轮走的是「工作任务」模式，它的执行运行时在豆包客户端进程里，外部客户端进不去（换模型、换账号、重试都一样）。' +
+        '选一个对话类模型再发；必须在任务模式下做的事，去豆包官方客户端里跑',
+      )
+    }
     return new Error(`豆包返回错误${error.code === '' ? '' : ` ${error.code}`}：${error.message}`)
   }
   return error instanceof Error ? error : new Error(String(error))

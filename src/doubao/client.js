@@ -54,6 +54,10 @@ export const ERROR = {
   SESSION_EXPIRED: '710012001',
   RISK_CONTROL: '710022004',
   RUNTIME_UNAVAILABLE: '710010702',
+  // ⚠️ 与上面那个只差第 5 位（1 vs 2），是**另一个码**，别合并：
+  //   710010702 = /alice/ug/campaign/landing/checkin 对 web 会话的签到闸门；
+  //   710020702 = /chat/completion 在「工作任务」模式下回的系统错误。
+  SYSTEM_ERROR: '710020702',
   // 拍平后的输入超过网页版字符硬顶（实测 26.5 万字符必炸，见 adapter.js 的
   // PROMPT_CHAR_BUDGET）。它不是风控、也不是形状问题，改小输入就能过。
   INVALID_PARAM: '710020202',
@@ -276,7 +280,19 @@ function readModelItem(item) {
   return {
     id: key,
     name,
-    isTaskMode: item?.default_mode === '3' || name.startsWith('工作任务'),
+    // ⚠️ 这里**不再**因为 `default_mode === '3'` 就判成工作任务模式。
+    //
+    // 2026-11-30 实测：本机这份目录 12 个模型**全部**是 `default_mode: '3'`
+    // （`person-deepseek-v4-1-flash-261017`、`person-mimo-v2-6-flash` 等），于是
+    // 全部被标成任务模式、全部发 `agent_mode: 1`，每一轮都回
+    // `710020702 system error`。也就是说 `default_mode` 描述的是**官方客户端里
+    // 这个条目的默认呈现**，不代表「这个模型只能跑任务」——拿它当通道选择判据，
+    // 等于把所有模型都推进那条走不通的路。
+    //
+    // 现在只在**名字**真的写着「工作任务」时才判任务模式（那种条目确实是任务
+    // 专用模型），其余一律走对话模式。`agent_mode` 的取值与限制见上面
+    // CHAT_AGENT_MODE / TASK_AGENT_MODE 的注释。
+    isTaskMode: name.startsWith('工作任务'),
     ratio: ratioTag ? `${ratioTag[1]}x` : '',
     tags,
     contextWindow: Number(item?.model_extra_params?.total_window_size) || 0,
@@ -431,6 +447,22 @@ export function hasSession(cookieHeader) {
 
 const CHAT_PATH = '/chat/completion'
 export const DEFAULT_BOT_ID = '7338286299411103781'
+// ⚠️ 这两个值是把「工作任务」通道接进外部客户端的**死路**，改动前先读完这段。
+//
+// `agent_mode` 实测取值（CDP 抓包，2026-10-22）：`2 = 普通对话`、`1 = 工作任务`。
+// 工作任务模式下服务端把每一轮交给 `Agent-GeneralTask`，它的执行运行时是**豆包
+// 客户端进程里的 CUA**（`tasks-mode-resource` + `sbox`），外部客户端注册不进去，
+// 于是整轮回 `710020702 system error`。这不是额度、不是风控、也不是模型 id 的
+// 问题 —— 换模型、换账号都一样，因为运行时根本不在我们这边。
+//
+// 这条限制被两个独立项目各自记录过：
+//   - `dsh-connect-doubao`：「任务模式下…外部客户端注册不进去，必然回 710010702。
+//     所以插件固定走对话模式」（那份写的是 710010702，与我们实测的 710020702
+//     差一位，但指的是同一件事：任务运行时不可用）。
+//   - `doubaowork2api`：接到 710010702/710020702 时面板显示「需官方处理」。
+//
+// 所以：**默认一律走对话模式**。`taskMode` 只在调用方显式要求时才为真，并且在
+// 报 `710020702` 时直接告诉用户去官方客户端跑，不要再让它在 DSH 里空转重试。
 const CHAT_AGENT_MODE = 2
 const TASK_AGENT_MODE = 1
 const ANSWER_BLOCK_TYPE = 10000
