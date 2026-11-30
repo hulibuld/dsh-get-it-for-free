@@ -32836,6 +32836,39 @@ function loadRecords() {
   if (pruned > 0) persist(pruned);
   return out;
 }
+/**
+ * 「今天被上游明确拒绝：当前账号无权调用这个模型」的**当日**记忆。
+ *
+ * 为什么不用 dead-model 表：那张表的 TTL 是 30 天（`DEFAULT_TTL_DAYS`），而这里
+ * 的拒绝是**授权状态**——租户管理员开通之后模型立刻就能用。记进 30 天表等于
+ * 「管理员开通了，你还要等一个月」。
+ *
+ * 为什么按天：华为云侧开通是人工动作，可能几小时后就好了；每天重新判一次，
+ * 既不会把还在墙里的模型反复撞，也不会让已开通的模型被一直标着。
+ *
+ * 与 dsh-codearts 的 `unavailableModels` 同口径：**只标记，不关模型**。用户自己
+ * 关掉的（黑名单）是他的选择，这里只是把「上游今天不让用」这件事说出来。
+ * 全进程内存，不落盘——重启即忘，正好符合「再试一次」的语义。
+ */
+var forbiddenModels = /* @__PURE__ */ new Map();
+function recordForbiddenModel(provider, modelId, reason) {
+  if (provider.length === 0 || modelId.length === 0) return;
+  forbiddenModels.set(`${provider}\u0000${modelId}`, { day: utc8DayKey(), reason: reason === void 0 ? "" : reason });
+}
+function forbiddenReasonFor(provider, modelId) {
+  const key = `${provider}\u0000${modelId}`;
+  const hit = forbiddenModels.get(key);
+  if (hit === void 0) return void 0;
+  if (hit.day !== utc8DayKey()) {
+    forbiddenModels.delete(key);
+    return void 0;
+  }
+  return hit.reason === "" ? "上游判定当前账号无权调用该模型" : hit.reason;
+}
+function clearForbiddenModel(provider, modelId) {
+  forbiddenModels.delete(`${provider}\u0000${modelId}`);
+}
+
 function recordDeadModel(provider, modelId, reason) {
   if (provider.length === 0 || modelId.length === 0) return false;
   const records = loadRecords();
@@ -32904,6 +32937,9 @@ function trackStream(provider, inner, modelId) {
       }
       throw error;
     }
+    // 跑到这里说明这一轮成功收完了：把「今天无权调用」的标记撤掉。
+    // 管理员开通之后用户不需要任何额外操作，下一轮成功即自愈。
+    if (typeof modelId === "string" && modelId.length > 0) clearForbiddenModel(provider, modelId);
   })();
 }
 function withDeadModelPruning(providers, adapter) {
@@ -33733,6 +33769,34 @@ class SseContentModerationError extends Error {
     this.code = code;
   }
 }
+// 「这个账号无权调用这个模型」——模型级、与账号无关的硬拒绝。
+//
+// 2026-11-30 用户报障原文：`codearts: 您当前无权调用该模型，请联系企业管理员开通。`
+// 这不是密钥坏了、也不是额度用完：华为云 CodeArts 的模型可见性与可调用性是两件事，
+// 企业租户下由管理员在控制台把模型授权给成员（华为云文档：专业版可在控制台配置模型
+// 并管理成员的配置权限；基础版/免费版只能在客户端配置），所以模型会出现在目录里、
+// 一调就拒。
+//
+// 三件事必须同时成立，否则修不好：
+//   1. **不换号**：每个账号撞同一堵墙（dsh-codearts 的注释实测过 81003.401「换号也一样」），
+//      换号只是把同一个拒绝重复 N 次，还白等。
+//   2. **不标限流**：账号是好的，标成限流会把一个能用的号拉黑到次日 0 点。
+//   3. **不进「失效模型」名单**：那是 30 天 TTL，管理员开通之后模型要等一个月才回来。
+//      故这里抛出 `PERMISSION_DENIED` —— 它就在 `IGNORED_CODES` 里，`isModelGoneError`
+//      见到它立刻返回 false，不会写 dead-model 记录。
+//
+// 判据取「上游码 + 中文原文 + 英文原文」三路：华为云不同网关的措辞不稳定，只认一种
+// 会漏。
+function isModelForbiddenError(status, body) {
+  const text = String(body ?? "");
+  if (text.length === 0) return false;
+  if (/InferHub\.ModelArts\.81003\.401/.test(text)) return true;
+  if (/无权调用|无权限调用|没有权限(?:调用|使用)|请联系企业管理员|联系管理员开通|未开通该模型/.test(text)) return true;
+  if (/you do not have access to (?:it|this model)|no (?:permission|access) to (?:this|the) model|not authorized to (?:use|access) (?:this|the) model/i.test(text)) return true;
+  // 裸 81003 只在**同时**带 401/forbidden 语气时才算：81003 系列还有别的子码。
+  if (/81003/.test(text) && /\b401\b|forbidden|权限/i.test(text)) return true;
+  return false;
+}
 function isTransientGatewayError(status, body) {
   const text = String(body ?? "");
   if (text.includes("TM.00001041")) return false;
@@ -33827,13 +33891,19 @@ function isCodeArtsSecurityTokenExpired(status, body) {
   //（换行/截断），续期也救不回来，应当原样上报而不是伪装成「已自动续期」。
   return /expired/i.test(text);
 }
-function describeCodeArtsFailure(status, body) {
+function describeCodeArtsFailure(status, body, model) {
   const raw = typeof body === "string" ? body.trim() : "";
+  const modelLabel = typeof model === "string" && model.length > 0 ? `「${model}」` : "这个模型";
   if (isCodeArtsSecurityTokenExpired(status, raw)) {
     return "codearts: 华为云临时令牌已过期（APIG.0602）—— 插件已尝试自动续期并重发；仍失败请点该账号行的「续期」，或重新登录这个账号";
   }
   if (raw.includes("APIG.0101") || /does not exist or has not been published/i.test(raw)) {
     return `codearts: 华为云网关说这个接口不存在或未发布（HTTP ${status}）—— 平台侧发布状态异常（常见于华为云故障窗口），不是密钥或请求的问题；稍后重试或换一个账号`;
+  }
+  // 「无权调用该模型」：模型级硬拒绝，不是密钥也不是额度。这条分支刻意不换号
+  //（见 isModelForbiddenError 的注释）。
+  if (isModelForbiddenError(status, raw)) {
+    return `codearts: 当前账号无权调用模型${modelLabel}（上游原文：您当前无权调用该模型，请联系企业管理员开通）—— 这是华为云对该模型的授权问题，不是密钥失效、也不是额度用完：换账号、重新登录、等额度重置都不会改变结果。专业版请让租户管理员在 CodeArts 控制台把该模型授权给你；基础版/免费版只能在官方客户端里选用有权限的模型，请换成目录里的其它模型`;
   }
   // 免费积分耗尽（TM.00001050）：账号级问题，不是密钥也不是请求写错。走到这句
   // 说明池里已经没有能接手的账号了（换号逻辑在这条之前就跑完了）。
@@ -34557,6 +34627,16 @@ var CodeArtsAdapter = class extends LlmAdapter {
           }
           throw new LlmError2(describeCodeArtsFailure(response.status, errorText), "RATE_LIMIT", { status: response.status });
         }
+        // 「无权调用该模型」是一条**模型级**硬拒绝：不能落进下面任何一条分支。
+        //
+        // 尤其是紧跟着的 isAuthError：上游把它放在 HTTP 403 上，而 isAuthError 认 403
+        // → 会先换号、再强制刷新凭据，最后抛 AUTH —— 用户被引去重登，而重登永远
+        // 解不开管理员授权。这条必须排在 isAuthError **之前**。
+        if (isModelForbiddenError(response.status, errorText)) {
+          logCodeArtsFailure({ status: response.status, phase: "model-forbidden", body: errorText.slice(0, 600), accountId: currentAccountId ?? null, model: options.model });
+          recordForbiddenModel("codearts", options.model, "上游：您当前无权调用该模型，请联系企业管理员开通");
+          throw new LlmError2(describeCodeArtsFailure(response.status, errorText, options.model), "PERMISSION_DENIED", { status: response.status });
+        }
         if (isAuthError(response.status, errorText)) {
           logCodeArtsFailure({ status: response.status, body: errorText, accountId: currentAccountId ?? null, model: options.model });
           // 401/403 未必是这张凭据坏了：华为云同一个账号的并发会话只有 3 个，
@@ -34849,6 +34929,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
             }
             if (errorCode === "APIG.0101" || /does not exist or has not been published/i.test(message2)) {
               throw new SseGatewayRoutingError(errorCode, message2);
+            }
+            // 「无权调用该模型」也走流内（HTTP 200 + error_code）。同样必须排在兜底
+            // 的 INVALID_REQUEST 之前：那条会让 DSH 判死本轮，且不带任何「该怎么办」
+            // 的说明，用户只能看到一句上游原文。
+            if (isModelForbiddenError(void 0, errorCode + " " + message2)) {
+              recordForbiddenModel("codearts", options.model, "上游：您当前无权调用该模型，请联系企业管理员开通");
+              throw new LlmError2(describeCodeArtsFailure(200, payload.slice(0, 600), options.model), "PERMISSION_DENIED", { status: 200 });
             }
             throw new LlmError2(`codearts: ${message2}`, "INVALID_REQUEST", { status: 200 });
           }
@@ -64773,6 +64860,9 @@ async function handleMethod(method, payload, signal) {
             // ⚠️ **照实透传**：缺失即 false，**不推导**（黑名单命中也算用户主动关的，
             // 不是失效）。客户端据它灰显并显示「重新显示」按钮。
             dead: dead.has(model.id),
+            // 「今天上游说这个账号无权调用」——与 dead 分开：dead 是 30 天的下架记录，
+            // 这个只活到当天结束（见 forbiddenModels 的注释）。文案是给人看的原文。
+            ...forbiddenReasonFor(req.provider, model.id) === void 0 ? {} : { forbiddenReason: forbiddenReasonFor(req.provider, model.id) },
             // ⚠️ 免费标记**照原样透传，缺失就不写**（不编造 `false`）：Channel Pack 的
             // 模型列表按「计费/来源」分组，把「适配器没报」当成「按量计费」是
             // 保守归组，但字段本身仍保持「未知」语义（与全仓约定一致）。

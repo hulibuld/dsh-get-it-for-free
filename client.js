@@ -474,6 +474,7 @@ window.__ModuleLoader__.load({
         'chan.credit.todayPlain': '今日已领',
         'chan.model.free': '免费额度',
         'chan.model.dead': '已下架',
+        'chan.model.forbidden': '无权调用',
         'chan.model.hidden': '已隐藏',
         'chan.model.restore': '恢复显示',
         'chan.model.off': '关闭',
@@ -1232,6 +1233,7 @@ window.__ModuleLoader__.load({
         'chan.credit.todayPlain': 'Claimed today',
         'chan.model.free': 'Free quota',
         'chan.model.dead': 'Retired',
+        'chan.model.forbidden': 'No access',
         'chan.model.hidden': 'Hidden',
         'chan.model.restore': 'Restore visibility',
         'chan.model.off': 'Hide',
@@ -5194,6 +5196,12 @@ function sameChannelTransport(left, right) {
                 model.route === 'cookie' ? h('span', { className: 'ofm_tagpill' }, t('chan.meooweb.route.web'))
                   : model.route === 'agent' ? h('span', { className: 'ofm_tagpill' }, t('chan.meooweb.route.api')) : null,
                 model.dead === true ? h('span', { className: 'ofm_tagpill dead' }, t('chan.model.dead')) : null,
+                // 「上游今天判定这个账号无权调用该模型」。与「已下架」分开：这不是模型没了，
+                // 是租户侧的授权还没开（或这个号没被授权）；明天会重新判一次。
+                // 只标不关 —— 用户自己关掉的模型是另一件事（disabled）。
+                typeof model.forbiddenReason === 'string' && model.forbiddenReason !== ''
+                  ? h('span', { className: 'ofm_tagpill dead', title: model.forbiddenReason }, t('chan.model.forbidden'))
+                  : null,
                 model.disabled === true ? h('span', { className: 'ofm_tagpill' }, t('chan.model.hidden')) : null,
                 h('button', {
                   type: 'button', className: 'ofm_minibtn', disabled: !rpc,
