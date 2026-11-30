@@ -32084,18 +32084,35 @@ var OPENGW_GATEWAY_CONFIG_URL = "https://opengw.developer.huaweicloud.com/api/v1
 var SNAP_MODEL_BUILTIN_URL = "https://snap-access.cn-north-4.myhuaweicloud.com/v1/model/builtin";
 var CODEARTS_MODELS_CACHE_FILENAME = "codearts_models.json";
 var CODEARTS_BENEFIT_CACHE_FILENAME = "codearts_benefit_models.json";
-var CODEARTS_BENEFIT_FALLBACK = ["glm-5.3-flash", "deepseek-v4.1-flash"];
+// ⚠️ 曾经这里还有 `deepseek-v4.1-flash`。2026-11-30 实测两点：
+//   1. 那个短名上游根本不可调用（真实名带日期后缀），拿它判「是否福利模型」没意义；
+//   2. `maas_type: benefit` 头对 DeepSeek 系**不起作用**（带与不带都 TM.000010051），
+//      真正的解法是模型 id 正确。故只剩 GLM 系。
+var CODEARTS_BENEFIT_FALLBACK = ["glm-5.3-flash"];
 var FETCH_TIMEOUT_MS = 1e4;
 var MODEL_REFRESH_INTERVAL_MS = 2 * 36e5;
 var memoryCache;
 var benefitMemoryCache;
+/**
+ * 上游的模型 id 与**调用时**必须一致。
+ *
+ * ⚠️ 这里曾经把末尾的 4 位日期后缀**删掉**（`deepseek-v4.1-flash-1017` →
+ * `deepseek-v4.1-flash`），并在发现阶段用删过的 id 当显示名。2026-11-30 实测
+ * （一个能正常用官方客户端的账号）：
+ *
+ *   POST /api/v2/chat/completions { model: "deepseek-v4.1-flash-1017" }  → 200 出流
+ *   POST /api/v2/chat/completions { model: "deepseek-v4.1-flash" }       → 200 +
+ *       流内 `TM.000010051 您当前无权调用该模型，请联系企业管理员开通。`
+ *
+ * 也就是说**那个后缀就是真实模型名的一部分**，删掉之后上游认不出这个模型，
+ * 于是报「无权调用」——正好把用户引向「去开通企业权限」这条死路。同一账号的
+ * GLM 系（`glm-5.3-flash` / `GLM-5.2`）不受影响，因为它们没有日期后缀，这也解释了
+ * 为什么只有 DeepSeek 系报错。
+ *
+ * 所以：**调用名一律用上游原样 id**。后缀只用来做「同一个模型的多个版本」的展示
+ *（`name` 里带上版本号，方便用户区分 1017 和别的日期版）。
+ */
 function normalizeModelId(id) {
-  if (id.length > 5) {
-    const suffix = id.slice(-5);
-    if (suffix.startsWith("-") && /^\d{4}$/.test(suffix.slice(1))) {
-      return id.slice(0, -5);
-    }
-  }
   return id;
 }
 /**
@@ -32127,7 +32144,9 @@ function parseModelInfo(m, seen) {
   const id = normalizeModelId(rawId);
   if (id.includes("-VL-") || id.endsWith("-VL")) return void 0;
   const rawName = m["model_name"];
-  const name2 = typeof rawName === "string" && rawName.length > 0 ? normalizeModelId(rawName) : id;
+  // 显示名沿用上游 `model_name` 原样：它通常已经带版本（`DeepSeek-V4.1-Flash-1017`）。
+  // 绝不允许把这里的任何变换回流到 `id`（调用名），见 normalizeModelId 的实测记录。
+  const name2 = typeof rawName === "string" && rawName.length > 0 ? rawName : id;
   if (seen.has(id)) return void 0;
   seen.add(id);
   const ratio = codeArtsRatioLabel(m);
@@ -33563,16 +33582,18 @@ function markCodeArtsBenefitUnavailable(credential, model) {
   codeArtsBenefitUnavailable.set(`${credential.access_key_id}|${model}`, Date.now());
 }
 var CODEARTS_BENEFIT_NOT_FOUND_ERROR_CODE = "InferHub.4004.200";
+// ⚠️ 兜底清单只在**目录一次都没拉回来**时用。里面的名字必须是上游**可调用**的原样 id。
+// 2026-11-30 实测：`deepseek-v4.1-flash` 这个短名会被上游拒（TM.000010051），
+// 真实可调用名带日期后缀（当天的目录里是 `deepseek-v4.1-flash-1017`）。
+// 带后缀的 id 会随上游版本漂，所以**不写进兜底**——宁可少列一个模型，
+// 也不要列一个一调就报「无权调用」的名字。DeepSeek 系首次使用请点「刷新模型」。
 var DEFAULT_MODELS = [
   "GLM-5.2",
   "GLM-5.1",
   "GLM-5",
   "glm-5.3-flash",
   "openpangu-2.0-flash",
-  "openpangu-2.0-pro",
-  "deepseek-v4-flash",
-  "deepseek-v4-pro",
-  "deepseek-v4.1-flash"
+  "openpangu-2.0-pro"
 ];
 var CONTEXT_WINDOWS = /* @__PURE__ */ new Map([
   ["GLM-5.2", 202752],
@@ -33790,6 +33811,12 @@ class SseContentModerationError extends Error {
 function isModelForbiddenError(status, body) {
   const text = String(body ?? "");
   if (text.length === 0) return false;
+  // `TM.000010051`（注意是 1005**1**，不是积分耗尽的 10050）就是这条的中文原文。
+  // 2026-11-30 实测它**同时**出现在两种情形上：
+  //   · 模型 id 少了日期后缀（`deepseek-v4.1-flash` vs `deepseek-v4.1-flash-1017`）
+  //   · 账号确实没被授权
+  // 两种都长一样，所以文案不能断言是权限问题（见 describeCodeArtsFailure）。
+  if (/TM\.000010051/.test(text)) return true;
   if (/InferHub\.ModelArts\.81003\.401/.test(text)) return true;
   if (/无权调用|无权限调用|没有权限(?:调用|使用)|请联系企业管理员|联系管理员开通|未开通该模型/.test(text)) return true;
   if (/you do not have access to (?:it|this model)|no (?:permission|access) to (?:this|the) model|not authorized to (?:use|access) (?:this|the) model/i.test(text)) return true;
@@ -33903,7 +33930,12 @@ function describeCodeArtsFailure(status, body, model) {
   // 「无权调用该模型」：模型级硬拒绝，不是密钥也不是额度。这条分支刻意不换号
   //（见 isModelForbiddenError 的注释）。
   if (isModelForbiddenError(status, raw)) {
-    return `codearts: 当前账号无权调用模型${modelLabel}（上游原文：您当前无权调用该模型，请联系企业管理员开通）—— 这是华为云对该模型的授权问题，不是密钥失效、也不是额度用完：换账号、重新登录、等额度重置都不会改变结果。专业版请让租户管理员在 CodeArts 控制台把该模型授权给你；基础版/免费版只能在官方客户端里选用有权限的模型，请换成目录里的其它模型`;
+    // ⚠️ 这条不能只说「去开通权限」。2026-11-30 实测（账号在官方客户端完全正常）：
+    //    deepseek-v4.1-flash-1017 → 200 出流
+    //    deepseek-v4.1-flash      → 就是这个错
+    // 即**模型 id 少了版本后缀也会报「无权调用」**。所以先把两条可能都摆出来，
+    // 第一条（刷新模型拿上游真实名）是用户自己就能做完的。
+    return `codearts: 上游拒绝了这个模型${modelLabel}（原文：您当前无权调用该模型，请联系企业管理员开通）。两种可能，按顺序试：① 模型 id 不对 —— 上游部分模型带版本后缀（如 deepseek-v4.1-flash-1017），写短了同样报这句话。先在卡片上点「刷新模型」重新拉一次目录，从新目录里选，不要手输；② 账号确实没被授权 —— 专业版请租户管理员在 CodeArts 控制台把该模型授权给你，基础版/免费版只能在官方客户端里选用有权限的模型。换账号、重新登录、等额度重置都不会改变结果`;
   }
   // 免费积分耗尽（TM.00001050）：账号级问题，不是密钥也不是请求写错。走到这句
   // 说明池里已经没有能接手的账号了（换号逻辑在这条之前就跑完了）。
