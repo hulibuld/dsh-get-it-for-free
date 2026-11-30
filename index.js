@@ -1667,9 +1667,34 @@ export function apply(ctx, config) {
   // 不另起一套定时器 —— 「从提供商那边自动更新模型列表」在整份插件里只有
   // 一个入口、一份时间戳，否则两套调度迟早互相覆盖。
   const modelSync = createModelSync({
-    listProviders: routes,
+    /**
+     * 要同步哪些渠道。
+     *
+     * `scope === 'logged-in'`（启动时那一次）只取**已接账号**的渠道：
+     * 没接账号的卡片本来收在「＋ 添加渠道」里，刷了也没人看，还会多打十几个上游请求。
+     * 账号池由 pack 提供（`ctx.get('accountPool')`），它本来就在做同一件事的门控
+     * （`hasLoggedInAccount`），复用它就能保证「卡片上看得到的」和「刷新到的」是同一批。
+     */
+    listProviders: async scope => {
+      const all = routes()
+      if (scope !== 'logged-in') return all
+      const pool = ctx.get?.('accountPool')
+      // 用 `hasLoggedInAccount` 而不是 `listAccountsByProvider`：后者把**已停用**的
+      // 账号也算进来（它的注释写明「含已停用」），而这里要的是「这个渠道真的能用」。
+      const probe = typeof pool?.hasLoggedInAccount === 'function'
+        ? pool.hasLoggedInAccount.bind(pool)
+        : undefined
+      if (probe === undefined) return all
+      const live = []
+      for (const id of all) {
+        try {
+          if (await probe(id)) live.push(id)
+        } catch { /* 单个渠道读不出来就跳过它，不影响其它渠道 */ }
+      }
+      return live
+    },
     listModels: provider => ctx.llm?.listModels?.(provider),
-    refresh: reason => refreshChannelModels(reason),
+    refresh: (reason, scope) => refreshChannelModels(reason, scope),
     logger,
   })
 
@@ -2211,13 +2236,23 @@ export function apply(ctx, config) {
     return when.getTime()
   }
   let modelRefreshTimer
-  async function refreshChannelModels(reason) {
+  /**
+   * @param {string} reason 人类可读的原因（写日志 / 落 lastModelRefreshAt）
+   * @param {string[]} [onlyProviders] 只刷新这几个渠道；省略 = 全部
+   */
+  async function refreshChannelModels(reason, onlyProviders) {
+    // 'logged-in' = 只刷已接账号的渠道（启动时的默认口径，见 armModelRefresh）。
+    const loggedInOnly = onlyProviders === 'logged-in'
+    const subset = Array.isArray(onlyProviders) && onlyProviders.length > 0 ? onlyProviders : undefined
     // 首选：直接调 pack 的刷新函数（清进程内缓存 + 广播目录变更 + 预拉一次目录）。
     // 桌面端宿主侧没有稳定的 RPC 对端，直调是唯一不依赖 connection 的可靠路径。
     const direct = channelPackModule?.refreshModelCatalog
     if (typeof direct === 'function') {
       try {
-        const refreshed = direct()
+        const targeted = channelPackModule?.refreshModelCatalogForLoggedIn
+        const refreshed = loggedInOnly && typeof targeted === 'function'
+          ? await targeted(ctx.get?.('accountPool'))
+          : subset === undefined ? direct() : direct(subset)
         emitTopology()
         settings.update({ lastModelRefreshAt: Date.now() })
         logger.info?.(`get-it-for-free: 已刷新 ${refreshed.length} 个渠道的模型目录（${reason}）`)
@@ -2250,35 +2285,65 @@ export function apply(ctx, config) {
       return false
     }
   }
+  /**
+   * 排下一次模型目录刷新。
+   *
+   * ## 2026-11-30 改：**每次启动都刷一次**（用户要求）
+   *
+   * 原来只有「每日 12:00」和「错过今天的 12:00 才补刷」两个时机。问题是上游会改
+   * **模型名本身**：`deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-1017` 是两个名字，
+   * 只有后者可调用（同一天实测）。名字一换，缓存里的旧名就调不动，而用户重启后
+   * 通常马上就要用——等到中午等于白等一上午。
+   *
+   * 所以：**每次进程启动都刷一次**，范围只限**已接账号的渠道**
+   * （`refreshChannelModels(reason, 'logged-in')`）。不刷没账号的渠道，是因为它们
+   * 在卡片页本来就收在「＋ 添加渠道」里；十几个渠道全刷既慢又容易撞上游限流。
+   *
+   * 每日 12:00 那条**保留**：一天里上游也可能上新模型，而进程可能连开几天不重启。
+   * 两条各有理由，不重叠：启动管「换了名字要立刻能用」，12:00 管「跑了很久也要更新」。
+   */
   function armModelRefresh(delayMs) {
     if (disposed) return
     clearTimeout(modelRefreshTimer)
-    let delay = delayMs
-    if (delay === undefined) {
-      const now = Date.now()
-      const todayNoon = noonAt(now)
-      const last = Number(settings.get().lastModelRefreshAt ?? 0)
-      if (now >= todayNoon && last < todayNoon) {
-        delay = 1500 // 让宿主先把适配器挂完，再补这个「今天的」刷新
-      } else {
-        const target = now < todayNoon ? todayNoon : noonAt(now + 24 * 60 * 60_000)
-        delay = Math.max(1000, target - now)
-      }
+    if (delayMs === undefined) {
+      // 启动：等宿主把适配器与账号池挂完（1.5s 是实测能稳的窗口），
+      // 然后只刷有账号的渠道。刷完再自己排下一次（明天 12:00）。
+      modelRefreshTimer = setTimeout(() => {
+        if (disposed) return
+        void runModelRefresh('启动', 'logged-in').finally(() => {
+          const target = (() => {
+            const now = Date.now()
+            const todayNoon = noonAt(now)
+            return now < todayNoon ? todayNoon : noonAt(now + 24 * 60 * 60_000)
+          })()
+          armModelRefresh(Math.max(1000, target - Date.now()))
+        })
+      }, 1500)
+      modelRefreshTimer.unref?.()
+      return
     }
     modelRefreshTimer = setTimeout(() => {
       if (disposed) return
-      const reason = delayMs === undefined ? '每日 12:00' : '补刷新'
-      // 走同步引擎而不是只清缓存：清缓存之后谁会去拉、拉了跟之前差在哪，
-      // 用户一直看不到。引擎内部第一步同样是 refreshChannelModels。
-      void modelSync.run({ reason }).then(entry => {
-        const failed = Object.values(entry?.providers ?? {}).filter(row => typeof row?.error === 'string').length
-        armModelRefresh(failed === 0 ? undefined : 15 * 60_000)
-      }).catch(error => {
-        logger.warn?.(`get-it-for-free: 模型同步失败（${reason}）：${error?.message ?? error}`)
-        armModelRefresh(15 * 60_000)
-      })
-    }, delay)
+      void runModelRefresh('每日 12:00').finally(() => armModelRefresh())
+    }, delayMs)
     modelRefreshTimer.unref?.()
+  }
+  /**
+   * 跑一轮模型刷新。
+   *
+   * @param {string} reason 写日志 / 落 lastModelRefreshAt 用
+   * @param {'logged-in'|undefined} scope 只刷已接账号的渠道（启动用）
+   */
+  async function runModelRefresh(reason, scope) {
+    try {
+      const entry = await modelSync.run({ reason, scope })
+      const failed = Object.values(entry?.providers ?? {}).filter(row => typeof row?.error === 'string').length
+      if (failed > 0) logger.warn?.(`get-it-for-free: ${failed} 个渠道的模型目录本次没刷新成功（${reason}）`)
+      return failed === 0
+    } catch (error) {
+      logger.warn?.(`get-it-for-free: 模型同步失败（${reason}）：${error?.message ?? error}`)
+      return false
+    }
   }
   armModelRefresh()
   ctx.effect(() => () => clearTimeout(modelRefreshTimer), 'get-it-for-free: model refresh')

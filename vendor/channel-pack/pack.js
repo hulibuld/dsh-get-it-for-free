@@ -62786,7 +62786,11 @@ const MODEL_ADAPTERS_BY_PROVIDER = /* @__PURE__ */ new Map()
  * @returns {string[]} 实际打过失效标记的 provider 列表。
  */
 function refreshModelCatalog(provider) {
-  const targets = typeof provider === "string" && provider.length > 0 ? [provider] : [...MODEL_ADAPTERS_BY_PROVIDER.keys()];
+  const targets = Array.isArray(provider)
+    ? provider.filter((id) => typeof id === "string" && id.length > 0)
+    : typeof provider === "string" && provider.length > 0
+      ? [provider]
+      : [...MODEL_ADAPTERS_BY_PROVIDER.keys()];
   const refreshed = [];
   for (const id of targets) {
     const adapter = MODEL_ADAPTERS_BY_PROVIDER.get(id);
@@ -62812,6 +62816,48 @@ function refreshModelCatalog(provider) {
     refreshed.push(id);
   }
   return refreshed;
+}
+/**
+ * 所有「有适配器实例」的 provider id。
+ *
+ * 存在的意义：宿主半身要在启动时决定刷哪些渠道，需要先知道有哪些可选。
+ * 顺序固定（注册顺序），便于日志对照。
+ */
+function refreshableProviders() {
+  return [...MODEL_ADAPTERS_BY_PROVIDER.keys()];
+}
+/**
+ * 只刷新**已经接上账号**的渠道的模型目录。
+ *
+ * 为什么要按账号筛（2026-11-30 用户提出，同一天实测印证）：
+ *
+ * 1. **上游会改模型名本身**。`deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-1017`
+ *    是两个名字，只有后者可调用；名字一换，缓存里的旧名就调不动，
+ *    而用户重启后通常马上就要用——等到每日 12:00 等于白等一上午。
+ * 2. 但**不能全刷**：十几个渠道每个都要发一次上游请求，启动时全刷既慢又容易被限流，
+ *    而没接账号的渠道卡片本来也收在「＋ 添加渠道」里，刷了也没人看。
+ *
+ * `hasLoggedInAccount` 是账号池已有的「目录展示门控」，语义正好是「这个渠道开没开」；
+ * 它只做展示判断、不影响路由，所以拿它挑刷新的对象是安全的。
+ *
+ * @param {any} pool 账号池（宿主经 `ctx.get('accountPool')` 取得）
+ * @returns {Promise<string[]>} 实际打过失效标记的 provider
+ */
+async function refreshModelCatalogForLoggedIn(pool) {
+  const ids = refreshableProviders();
+  if (pool === void 0 || pool === null || typeof pool.hasLoggedInAccount !== "function") {
+    // 拿不到账号池时退回「全刷」：不知道谁开着，但至少不会一个都不刷。
+    return refreshModelCatalog();
+  }
+  const live = [];
+  for (const id of ids) {
+    try {
+      if (await pool.hasLoggedInAccount(id)) live.push(id);
+    } catch {
+      // 单个渠道的账号读取失败不该拖住其它渠道。
+    }
+  }
+  return live.length > 0 ? refreshModelCatalog(live) : [];
 }
 function broadcastCatalogChanged(ctx) {
   try {
@@ -71814,5 +71860,7 @@ export {
   makeReadImageRequest,
   name,
   parseWindowsProxy,
-  refreshModelCatalog
+  refreshModelCatalog,
+  refreshModelCatalogForLoggedIn,
+  refreshableProviders
 };

@@ -174,21 +174,40 @@ export function createModelSync({ listProviders, listModels, refresh, logger }) 
    */
   function run(options) {
     const reason = typeof options?.reason === 'string' && options.reason !== '' ? options.reason : '手动同步'
+    // scope === 'logged-in'：只处理已接账号的渠道（启动时用，见 index.js 的 armModelRefresh）。
+    // 传法上「清缓存」与「拉目录」两步必须用同一个范围，否则会出现
+    // 「只清了 A 的缓存、却去拉 A+B+C」这种半套状态。
+    const scope = options?.scope === 'logged-in' ? 'logged-in' : undefined
     if (running !== null) return running
     running = (async () => {
       const startedAt = Date.now()
       // 先清缓存，否则 listModels 拿到的是进程内旧目录——「同步」就只是把上一次
       // 的结果再抄一遍，永远 diff 出零变化。
-      try { await refresh(reason) } catch (error) {
+      try { await refresh(reason, scope) } catch (error) {
         logger?.warn?.(`get-it-for-free: 模型同步前清缓存失败（${error?.message ?? error}）`)
       }
       const store = readStore()
       const providers = {}
       const report = {}
       const previous = store.providers ?? {}
-      const ids = (() => {
-        try { return Array.isArray(listProviders()) ? listProviders() : [] } catch { return [] }
+      const ids = await (async () => {
+        try {
+          // listProviders 可以接一个 scope（'logged-in'），由 index.js 决定要不要传。
+          // 它**可能是异步的**（要挨个问账号池这个渠道有没有能用的账号），
+          // 所以这里必须 await —— 少一个 await，下面拿到的是 Promise，
+          // `Array.isArray` 恒为 false，结果就是「一个渠道都不刷」且毫无报错。
+          // 拿不到范围时退回全部：不知道谁开着，总比一个都不刷好。
+          const value = await listProviders(scope)
+          return Array.isArray(value) ? value : []
+        } catch { return [] }
       })()
+      // 空名单 + logged-in 范围时说明「一个账号都没接」：这时什么都不做，
+      // 也不要把 store 覆盖成空（那会把上一次的快照当成本轮的 diff 基准冲掉）。
+      if (ids.length === 0 && scope === 'logged-in') {
+        // 交给外层 .finally 释放锁，这里只管早点返回（置 null 会把锁提前放掉，
+        // 于是一个还在跑的 run 会和下一次调用并行）。
+        return { at: startedAt, reason, providers: {}, skipped: 'no-logged-in-channels' }
+      }
       for (const provider of ids) {
         try {
           const reply = await withTimeout(listModels(provider), PROVIDER_TIMEOUT_MS, provider)
