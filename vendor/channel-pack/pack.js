@@ -32150,7 +32150,46 @@ function parseModelInfo(m, seen) {
   if (seen.has(id)) return void 0;
   seen.add(id);
   const ratio = codeArtsRatioLabel(m);
-  return { id, name: ratio === void 0 ? name2 : `${name2} · ${ratio}` };
+  // 上下文窗口与单次输出上限：上游 `builtinModels` 每条都带 `context_window`
+  // 与 `max_tokens`（2026-11-30 实测 9 条全有）。以前这里只留 `id`/`name`，
+  // 值被丢掉，`resolveModel` 只能去查内置表 —— 而内置表按短名索引，目录里的
+  // `deepseek-v4.1-flash-1017` 这类带日期后缀的名字一个都查不到，于是
+  // `resolved.context` 缺失，宿主报
+  // `compaction-basic: no context capacity`（用户 2026-11-30 报障）。
+  const contextWindow = positiveModelNumber(m["context_window"]);
+  return {
+    id,
+    name: ratio === void 0 ? name2 : `${name2} · ${ratio}`,
+    ...(contextWindow === void 0 ? {} : { contextWindow })
+  };
+}
+/** 目录里的数值字段：非正值与 NaN 一律当「上游没说」，不猜。 */
+function positiveModelNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : void 0;
+}
+/**
+ * 某个模型的上下文窗口。
+ *
+ * 顺序：上游目录 → 内置表 → 内置表按「去掉日期后缀」再查一次。
+ *
+ * ⚠️ 第三档只在**查表**时去后缀，绝不回流到调用名（见 normalizeModelId 的实测
+ * 记录：截短的名字会被上游拒成「无权调用」）。2026-11-30 用户报
+ * `Cannot switch to codearts/deepseek-v4.1-flash-1017: compaction-basic: no
+ * context capacity`，就是第一档为空、第三档还没写的空窗期。
+ */
+function codeArtsContextWindowOf(model, entry) {
+  const fromCatalog = positiveModelNumber(entry?.contextWindow);
+  if (fromCatalog !== void 0) return fromCatalog;
+  const direct = CONTEXT_WINDOWS.get(model);
+  if (direct !== void 0) return direct;
+  const bare = CONTEXT_WINDOWS.get(String(model ?? "").replace(/-\d{4}$/, ""));
+  if (bare !== void 0) return bare;
+  // 最后一档：目录拉不到（走 DEFAULT_MODELS 兜底）且内置表没写这个模型时，
+  // 给一个**保守值**而不是 undefined。
+  // 少报窗口只会让宿主提前压缩，多花一点上下文；不报窗口则是硬失败
+  // （`no context capacity`，整轮切不过去）。两害相权取前者。
+  return CODEARTS_CONTEXT_WINDOW_FALLBACK;
 }
 function extractJsonArray(text, path2) {
   try {
@@ -33602,6 +33641,10 @@ var CONTEXT_WINDOWS = /* @__PURE__ */ new Map([
   ["deepseek-v4-pro", 1048576],
   ["deepseek-v4.1-flash", 1e6]
 ]);
+// 目录也拉不到时的上下文窗口保守值。取值依据：2026-11-30 实测 `builtinModels`
+// 九条的 `context_window` 最小是 202752（GLM-5.2），取 131072 保证比任何已知
+// 模型都小 —— 少报窗口只让宿主提前压缩，报大了才会被上游拒。
+var CODEARTS_CONTEXT_WINDOW_FALLBACK = 131072;
 function contentToText(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -34286,7 +34329,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
     await this.ensureRemoteModels();
     const remoteModel = this.remoteModels?.find((m) => m.id === model);
     const name2 = remoteModel?.name ?? model;
-    const contextWindow = CONTEXT_WINDOWS.get(model);
+    const contextWindow = codeArtsContextWindowOf(model, remoteModel);
     const resolved = { provider, id: model, name: name2 };
     if (contextWindow !== void 0) resolved.context = { contextWindow };
     resolved.reasoning = {

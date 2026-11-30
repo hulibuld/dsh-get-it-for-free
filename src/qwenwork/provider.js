@@ -493,7 +493,16 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
         .map(entry => {
           const id = idOf(entry)
           if (id === '') return null
-          return { id, name: nameOf(entry, id), disabled: disabled.has(id), dead: false }
+          return {
+            id,
+            name: nameOf(entry, id),
+            disabled: disabled.has(id),
+            dead: false,
+            // 上游把这条标了 `enable: false` = 这个账号当前用不了它（实测就是
+            // 免费额度耗尽，见 catalog.js 的实测记录）。照样列出、只标不关：
+            // 额度恢复了上游自己会改回 true，我们没有理由替它把模型藏起来。
+            ...(entry?.upstreamDisabled === true ? { quotaBlocked: true } : {}),
+          }
         })
         .filter(row => row !== null),
       shimPort: shim?.port ?? null,

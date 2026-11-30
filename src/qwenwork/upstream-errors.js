@@ -106,6 +106,28 @@ export function classifyUpstreamFailure(input = {}) {
         : `HTTP ${status}`;
   const queue = isObject(input.queue) ? input.queue : undefined;
 
+  // ⚠️ 402 必须排在 `UPSTREAM_FAILED_RE` **前面**。
+  //
+  // 上游没额度时回的是 HTTP 200 信封 + `statusCodeValue: 402`，body 里那句
+  // 话长得和真正的网关故障一模一样：`{"code":"402","message":"Error in
+  // upstream response"}`。2026-11-30 实测（三个账号全部免费额度耗尽）：
+  // `/api/v2/quota/usage` → `is_quota_exceeded: true`；同一 token 发一次真实
+  // 推理 → 就是这个 402；QwenWorkCN 桌面端自己的聊天记录把同一条标成
+  // `failureKind: "credit-exhausted"` / `failureReason: "account-quota-exhausted"`。
+  //
+  // 以前这里落到 `UPSTREAM_FAILED_RE` 分支，被翻译成 502 SERVER，于是：
+  //   - 宿主按服务端错误重试，每次重试都必然再失败；
+  //   - 用户看到的是「上游服务错误」，压根联想不到是没额度。
+  if (status === 402 || code === '402') {
+    return {
+      status: 429,
+      code: 'QUOTA_EXCEEDED',
+      message:
+        '千问办公这个账号的免费额度已用完（402 Payment Required，上游原文：' +
+        `${message}）。换一条账号或等额度刷新再试；换模型没用，同一个号所有模型一起回 402。`,
+    };
+  }
+
   if (code === QUEUED_CODE || queue?.isQueued === true || queue?.serviceAvailable === false) {
     const wait = retryAfterOf(queue);
     const label = queue?.isQueued === true ? '已排队' : '正忙';

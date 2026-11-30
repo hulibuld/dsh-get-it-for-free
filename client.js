@@ -475,6 +475,8 @@ window.__ModuleLoader__.load({
         'chan.model.free': '免费额度',
         'chan.model.dead': '已下架',
         'chan.model.forbidden': '无权调用',
+        'chan.model.quotaBlocked': '额度不足',
+        'chan.model.quotaBlockedHint': '上游把这个模型标成当前不可用（千问办公实测是免费额度耗尽，所有模型一起回 402）。额度恢复后标记自动消失，不用手动处理。',
         'chan.model.hidden': '已隐藏',
         'chan.model.restore': '恢复显示',
         'chan.model.off': '关闭',
@@ -1234,6 +1236,8 @@ window.__ModuleLoader__.load({
         'chan.model.free': 'Free quota',
         'chan.model.dead': 'Retired',
         'chan.model.forbidden': 'No access',
+        'chan.model.quotaBlocked': 'Out of quota',
+        'chan.model.quotaBlockedHint': 'Upstream marks this model as currently unavailable (on QwenWork this was free-tier quota exhaustion — every model returns 402). The badge clears itself once quota returns; nothing to fix by hand.',
         'chan.model.hidden': 'Hidden',
         'chan.model.restore': 'Restore visibility',
         'chan.model.off': 'Hide',
@@ -5201,6 +5205,12 @@ function sameChannelTransport(left, right) {
                 // 只标不关 —— 用户自己关掉的模型是另一件事（disabled）。
                 typeof model.forbiddenReason === 'string' && model.forbiddenReason !== ''
                   ? h('span', { className: 'ofm_tagpill dead', title: model.forbiddenReason }, t('chan.model.forbidden'))
+                  : null,
+                // 上游把这条标成 `enable: false`：这个账号当前用不了（千问办公实测
+                // 就是免费额度耗尽，三个号一起回 402）。照样列出、只标不关 ——
+                // 额度恢复后上游自己会改回 true。
+                model.quotaBlocked === true
+                  ? h('span', { className: 'ofm_tagpill dead', title: t('chan.model.quotaBlockedHint') }, t('chan.model.quotaBlocked'))
                   : null,
                 model.disabled === true ? h('span', { className: 'ofm_tagpill' }, t('chan.model.hidden')) : null,
                 h('button', {

@@ -54,7 +54,7 @@ export function parseCatalog(payload) {
 function toCatalogEntry(item) {
   if (item === null || typeof item !== 'object') return null;
   const id = typeof item.key === 'string' ? item.key.trim() : '';
-  if (id === '' || item.enable === false) return null;
+  if (id === '') return null;
 
   const contextWindow =
     positiveNumber(item.max_input_tokens) ?? defaultContextWindow(item.context_config);
@@ -69,6 +69,20 @@ function toCatalogEntry(item) {
     supportsImages: item.is_vl === true,
     contextWindow,
     maxTokens: MAX_OUTPUT_TOKENS,
+    // ⚠️ `enable: false` **不等于**「上游没有这个模型」，只等于「你这个账号现在
+    // 用不了它」。2026-11-30 实测：同一天、同一 token，qwork 13 条全部
+    // `enable: false`，而 `/api/v2/quota/usage` 回 `is_quota_exceeded: true`、
+    // 套餐 `plan_tier: free`、真实推理请求在 HTTP 200 的 SSE 帧里回
+    // `{"code":"402","message":"Error in upstream response"}`；App 自己的聊天记录
+    // 把这条标成 `failureKind: "credit-exhausted"` / `failureReason:
+    // "account-quota-exhausted"`。11-28 同一份目录是 14 条 `enable: true`
+    // （进度 3.20 有原文）。
+    //
+    // 以前这里直接 `return null` 丢掉，于是整份目录变空、报出
+    // `model list returned no usable models` —— 用户看到的是「刷新模型失败」，
+    // 真实原因却是「这个号没额度了」。改成保留并打标记：模型照样列出来，
+    // 真去调的时候由 402 那条路径给出人话（upstream-errors.js）。
+    ...(item.enable === false ? { upstreamDisabled: true } : {}),
     ...(item.is_default === true ? { isDefault: true } : {}),
     ...(item.is_new === true ? { isNew: true } : {}),
   };
