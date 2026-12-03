@@ -37142,6 +37142,12 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
       //   不带该字段 → prompt_tokens=8027, prompt_cache_hit_tokens=0,    credit=0.34
       //   带该字段   → prompt_tokens=8027, prompt_cache_hit_tokens=7808, credit=0.02
       // 仅此一个字段的差异，费用差约 17 倍。同 key 重复请求稳定命中同一前缀。
+      //
+      // ⚠️ 2026-12-03 复核：在 2026-11 之后的上游，**这个字段已经不是缓存命中的开关**。
+      // 同一段前缀、同一个 key，带与不带 `prompt_cache_key` 的命中数一字不差；
+      // 真正的开关是请求头 `X-Conversation-ID`（见 send() 里 buddy 那一支的注释）。
+      // 保留该字段是因为它仍被上游接受，且对旧行为无害；判断命中要看 usage，
+      // 不要看这里有没有发。
       prompt_cache_key: this.sessionId
     };
     if (tools !== void 0 && tools.length > 0) bodyObj.tools = tools;
@@ -37378,17 +37384,58 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
       headers.set("X-Conversation-ID", this.sessionId);
       headers.set("X-Conversation-Message-ID", crypto.randomUUID());
       headers.set("X-Conversation-Request-ID", crypto.randomUUID());
+    } else if (this.product.id === "buddy" && process.env.BUDDY_CACHE_CONVERSATION_HEADERS !== "0") {
+      // MARK: 前缀缓存开关（2026-12-03 实测）
+      // 上游把前缀缓存挂在**会话**上，而不是挂在 prompt_cache_key 上：
+      //   同一前缀 + 同一个 X-Conversation-ID → 第 2 次起命中（hits = 0,3200,3200）
+      //   同一前缀 + 每次换 X-Conversation-ID → 全程 0 命中
+      //   同一前缀 + 完全不发该头 → 全程 0 命中
+      // 上面 prompt_cache_key 那一行对外面这条链路是**无效**的（去掉后命中数一字不差）。
+      // 原来只有 workbuddy 发这个头，buddy 不发，于是 buddy 侧所有模型缓存恒为 0。
+      //
+      // 回滚：`BUDDY_CACHE_CONVERSATION_HEADERS=0`。只在一种情况下需要它 ——
+      // 万一上游把这个 id 也算进「同账号并发会话数」之类的限制（华为云 CodeArts 就是
+      // 这么算的），三个以上请求会开始互撞。届时关掉即恢复原样，只丢缓存命中。
+      headers.set("X-Conversation-ID", this.sessionId);
+      headers.set("X-Conversation-Message-ID", crypto.randomUUID());
+      headers.set("X-Conversation-Request-ID", crypto.randomUUID());
     }
     try {
       // 记下这次真正发出去的 body / headers：上游现在会在 SSE 流里回 11128（HTTP 仍是 200），
       // 那时 out 了 send() 的作用域，只能靠实例字段把它带回给 consumeSse 落盘。
       this.__lastRequestBody = body;
       this.__lastRequestHeaders = headers;
+      // MARK: buddy large-body transport fix (local patch)
+      // 见 ~/.dsh/patches/reapply-buddy-large-body.mjs。
+      // copilot.tencent.com 在 h2 下收到一次性写入的 >2 MiB 字符串体会回 NGHTTP2_INTERNAL_ERROR
+      // （2 048 KB 成功、2 048 KB+1 字节开始必挂），undici 把它映射成 fetch failed → TRANSPORT。
+      // 压缩摘要请求的大小约等于待压缩上下文，所以上下文一大就必失败。
+      // 改成分块 ReadableStream + duplex:"half" 之后：3 MB 返回 200 正常出流，
+      // 8/12/20 MB 都完整送达（返回 400 是 prompt 超过 1 048 576 tokens，属业务拒绝，不是传输失败）。
+      const requestBody = typeof body === "string" && body.length > 1048576
+        ? (() => {
+            const bytes = new TextEncoder().encode(body);
+            let offset = 0;
+            return new ReadableStream({
+              async pull(controller) {
+                if (offset >= bytes.length) {
+                  controller.close();
+                  return;
+                }
+                const end = Math.min(offset + 65536, bytes.length);
+                controller.enqueue(bytes.subarray(offset, end));
+                offset = end;
+                await new Promise((resolve) => setImmediate(resolve));
+              }
+            });
+          })()
+        : body;
       const response = await this.fetchImpl(`${this.product.endpoint}/v2/chat/completions`, {
         method: "POST",
         headers,
-        body,
-        signal: options.signal
+        body: requestBody,
+        signal: options.signal,
+        ...requestBody === body ? {} : { duplex: "half" }
       });
       // MARK: buddy rejection dump (local patch) — 只在被风控拒绝时落盘，不阻塞请求
       if (!response.ok && (this.product.id === "buddy" || this.product.id === "workbuddy")) {
