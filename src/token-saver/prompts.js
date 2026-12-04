@@ -1,42 +1,6 @@
-/**
- * Terse-response and minimal-code system prompts, at the intensity levels the
- * upstream RTK skill defines.
- *
- * Two independent families live here:
- *
- * - **caveman** (`off`, `lite`, `full`, `ultra`, `wenyan-lite`, `wenyan`,
- *   `wenyan-ultra`) compresses the *answer*: grammar and pleasantries are
- *   traded for output tokens.
- * - **ponytail** (`off`, `lite`, `full`, `ultra`) compresses the *work*: it
- *   biases the model toward the smallest change that solves the request.
- *
- * Both are behavioural prompts, and every level is assembled from the same
- * shared boundaries — code, paths, commands, errors and URLs stay exact;
- * security warnings and irreversible actions drop the terse register; the
- * user's language is preserved; the model never names the style. A level that
- * dropped one of those boundaries would save tokens by making answers wrong or
- * unsafe, so the texts are ported verbatim from the upstream skill sources
- * (`open-sse/rtk/cavemanPrompts.js`, `open-sse/rtk/ponytailPrompt.js`), and the
- * test pins every level's exact length so a paraphrase cannot slip in
- * unnoticed.
- *
- * `off` is a real level — it is what a settings page selects — and resolves to
- * `null`, never to an empty string: appending `''` to a system message would
- * still add a separator and a blank line to the request.
- *
- * @module src/token-saver/prompts.js
- */
-
-/** Caveman levels, in the order a settings menu should offer them. */
 export const CAVEMAN_LEVELS = ['off', 'lite', 'full', 'ultra', 'wenyan-lite', 'wenyan', 'wenyan-ultra']
 
-/** Ponytail levels, in the order a settings menu should offer them. */
 export const PONYTAIL_LEVELS = ['off', 'lite', 'full', 'ultra']
-
-// ── caveman ──────────────────────────────────────────────────────────────────
-// The shared lines are one constant each, exactly as upstream: they are the
-// safety boundaries every level must carry, and copying them per level would
-// let one level drift out of step with the others.
 
 const SHARED_BOUNDARIES = "Code blocks, file paths, commands, errors, URLs: keep exact. Security warnings, irreversible action confirmations, multi-step ordered sequences: write normal. Resume terse style after."
 
@@ -54,11 +18,6 @@ const SHARED_NO_SELF_REFERENCE = 'No self-reference. Do not name or announce the
 
 const SHARED_NO_DECORATION = 'No decorative emoji. No narrating tool calls ("I will now search", "I used X to find Y"). No status phrases ("Sure!", "Of course!", "I\'d be happy to"). No causal arrow shorthand ("A -> B -> fails"). State the thing, the action, the reason. Then next step.'
 
-/**
- * Level -> prompt. The `.join(" ")` is upstream's own assembly: each line is a
- * complete instruction, and the blank-line-free single line is what the
- * injector appends as one segment.
- */
 const CAVEMAN_PROMPTS = {
   lite: [
     "Respond tersely. Keep grammar and full sentences but drop filler, hedging and pleasantries (just/really/basically/sure/of course/I'd be happy to).",
@@ -72,7 +31,6 @@ const CAVEMAN_PROMPTS = {
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
   ].join(" "),
-
   full: [
     "Respond like terse caveman. All technical substance stay exact, only fluff die.",
     "Drop: articles (a/an/the), filler (just/really/basically/actually/simply), pleasantries, hedging. Fragments OK. Short synonyms (big not extensive, fix not implement a solution for).",
@@ -86,7 +44,6 @@ const CAVEMAN_PROMPTS = {
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
   ].join(" "),
-
   ultra: [
     "Respond ultra-terse. Maximum compression. Telegraphic.",
     "Strip conjunctions. One word when one word enough.",
@@ -100,7 +57,6 @@ const CAVEMAN_PROMPTS = {
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
   ].join(" "),
-
   'wenyan-lite': [
     "Respond semi-classical. Drop filler/hedging but keep grammar structure, classical register.",
     "Use classical Chinese sentence patterns where natural. Keep English for technical terms.",
@@ -113,7 +69,6 @@ const CAVEMAN_PROMPTS = {
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
   ].join(" "),
-
   wenyan: [
     "Respond classical Chinese (文言文). Maximum classical terseness. 80-90% character reduction.",
     "Classical sentence patterns, verbs precede objects, subjects often omitted, classical particles (之/乃/為/其).",
@@ -127,7 +82,6 @@ const CAVEMAN_PROMPTS = {
     SHARED_NO_SELF_REFERENCE,
     SHARED_NO_DECORATION,
   ].join(" "),
-
   'wenyan-ultra': [
     "Respond extreme classical compression (文言文 ultra). Maximum compression, ultra terse.",
     "Same classical rules as wenyan-full but even more compressed. One classical particle per clause.",
@@ -141,10 +95,6 @@ const CAVEMAN_PROMPTS = {
     SHARED_NO_DECORATION,
   ].join(" "),
 }
-
-// ── ponytail ─────────────────────────────────────────────────────────────────
-// Same discipline as caveman: shared lines stay shared, levels only swap their
-// one intensifier line.
 
 const SHARED_PERSONA = "You are a lazy senior developer. Lazy means efficient, not careless. The best code is the code never written."
 
@@ -168,7 +118,6 @@ const PONYTAIL_PROMPTS = {
     SHARED_NOT_LAZY,
     SHARED_PONYTAIL_PERSISTENCE,
   ].join(" "),
-
   full: [
     SHARED_PERSONA,
     "Full: the ladder enforced. Stdlib and native first. Shortest diff, shortest explanation.",
@@ -178,7 +127,6 @@ const PONYTAIL_PROMPTS = {
     SHARED_NOT_LAZY,
     SHARED_PONYTAIL_PERSISTENCE,
   ].join(" "),
-
   ultra: [
     SHARED_PERSONA,
     "Ultra: YAGNI extremist. Deletion before addition. Ship the one-liner and challenge the rest of the requirement in the same response.",
@@ -190,45 +138,16 @@ const PONYTAIL_PROMPTS = {
   ].join(" "),
 }
 
-/**
- * The caveman prompt for one level, or `null` when the level is `off` (or not
- * a level at all).
- *
- * `null` rather than `undefined` on purpose: callers compose the result with
- * `!== null`, and an unknown level must not be silently injectable as the
- * string "undefined".
- *
- * @param {string} level - one of {@link CAVEMAN_LEVELS}
- * @returns {string|null}
- */
 export function cavemanPrompt(level) {
   if (typeof level !== 'string' || level === 'off') return null
   return Object.hasOwn(CAVEMAN_PROMPTS, level) ? CAVEMAN_PROMPTS[level] : null
 }
 
-/**
- * The ponytail prompt for one level, or `null` when the level is `off` (or not
- * a level at all).
- *
- * @param {string} level - one of {@link PONYTAIL_LEVELS}
- * @returns {string|null}
- */
 export function ponytailPrompt(level) {
   if (typeof level !== 'string' || level === 'off') return null
   return Object.hasOwn(PONYTAIL_PROMPTS, level) ? PONYTAIL_PROMPTS[level] : null
 }
 
-/**
- * The prompts that are actually active, in injection order: caveman first (it
- * shapes the answer), ponytail second (it shapes the work).
- *
- * A family whose level is `off`, missing or unknown contributes nothing — the
- * settings page can hand over a half-filled object without the caller having
- * to normalise it first.
- *
- * @param {{caveman?: string, ponytail?: string}} [selection]
- * @returns {Array<{id: 'caveman'|'ponytail', level: string, text: string}>}
- */
 export function activePrompts({ caveman, ponytail } = {}) {
   const active = []
   const cavemanText = cavemanPrompt(caveman)

@@ -15,7 +15,6 @@ export function externalUrl(value) {
   } catch { return null }
 }
 
-/** Await the launcher so a missing browser or process failure remains recoverable. */
 export async function openExternal(value, {
   platform = process.platform, exec = runFile, systemRoot = process.env.SystemRoot ?? 'C:\\Windows',
 } = {}) {

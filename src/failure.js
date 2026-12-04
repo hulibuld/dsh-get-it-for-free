@@ -1,4 +1,3 @@
-/** Preserve classified failures across the three local forwarding protocols. */
 export function carryFailure(failure, kind = 'error') {
   const source = failure && typeof failure === 'object' ? failure : {}
   const code = kind === 'aborted' ? 'ABORTED' : source.code
@@ -11,7 +10,6 @@ export function carryFailure(failure, kind = 'error') {
   }
 }
 
-/** Wire error metadata; no arbitrary provider properties are forwarded. */
 export function forwardFailure(outcome, anthropic = false) {
   const failure = carryFailure(outcome.failure ?? { message: String(outcome.error) })
   const classes = {

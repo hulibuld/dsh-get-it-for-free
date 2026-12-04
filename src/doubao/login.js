@@ -1,14 +1,3 @@
-// 豆包登录：点一下就开一个干净的浏览器，你在里面扫码/输密码，
-// 插件在旁边通过 CDP 把 cookie 读走，读到就关窗、存账号。
-//
-// 为什么不像 MiMo 那样直接读桌面客户端的库：豆包工作的 Cookies 是加密的
-// （macOS 上每一行都是 encrypted_value），钥匙挂在系统钥匙串里；而且客户端
-// 运行时会独占那个库。这种「开自己的浏览器、登完就抓」的做法不需要解任何密，
-// 抓到的就是刚登录的那一份，天然一个账号一份凭据——和 dsh-connect-doubao
-// 后来改走的路子一样。
-//
-// 只用 Node 自带的 WebSocket（Node 22+ 全局可用），不引依赖。
-
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -21,7 +10,6 @@ const LOGIN_URL = 'https://www.doubao.com/chat/'
 const POLL_MS = 1_500
 const START_TIMEOUT_MS = 20_000
 const DEFAULT_TIMEOUT_MS = 5 * 60_000
-// 这些 cookie 只跟飞书套件有关，又长又没用，不塞进请求头
 const SKIP_COOKIE = /^LARK_SUITE_|^feishu_dpop_keypair$/
 
 function browserCandidates() {
@@ -73,7 +61,6 @@ async function readJson(url, timeoutMs = 2_000) {
   }
 }
 
-// 一个极小的 CDP 客户端：只发请求、等同 id 的回复，事件一律丢弃。
 export function connect(url, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
     if (typeof WebSocket !== 'function') {
@@ -140,12 +127,7 @@ function headerFromCookies(cookies, domain) {
     .join('; ')
 }
 
-/**
- * 开一个干净浏览器、让用户登进去、再用 CDP 把 cookie 抓走。
- *
- * 默认那套参数是豆包的；秒悟网页版（meoo.com）这类「登录态就是 cookie」的站点
- * 换 loginUrl / domain / isSignedIn 就能复用同一套流程。
- */
+// 默认那套参数是豆包的；秒悟网页版（meoo.com）这类「登录态就是 cookie」的站点
 export function createLoginFlow({
   logger,
   addAccount,
@@ -157,15 +139,12 @@ export function createLoginFlow({
   let state = { status: 'idle', at: 0, account: null, error: null, browser: '', steps: [] }
   let running = null
   const hostPattern = new RegExp(domain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  // 豆包能从 sessionid 里解出 uid；别的站点没有这个字段，解不出来就不写
   function cookieUid(header) {
     try { return uidFromCookie(header) } catch { return '' }
   }
-
   function snapshot() {
     return { ...state, steps: [...state.steps] }
   }
-
   async function waitForPage(port, child, pattern = /doubao\.com/) {
     const deadline = Date.now() + START_TIMEOUT_MS
     while (Date.now() < deadline) {
@@ -180,7 +159,6 @@ export function createLoginFlow({
     }
     throw new Error('浏览器起来了但没找到页面（可能在等首启提示）')
   }
-
   async function loop(child, profileDir) {
     const portFile = path.join(profileDir, 'DevToolsActivePort')
     const deadline = Date.now() + START_TIMEOUT_MS
@@ -199,7 +177,6 @@ export function createLoginFlow({
     }
     if (port === 0) throw new Error('浏览器没有开放调试端口')
     state.steps.push({ step: 'browser', port })
-
     const wsUrl = await waitForPage(port, child, hostPattern)
     const client = await connect(wsUrl)
     state.steps.push({ step: 'cdp', url: loginUrl })
@@ -221,7 +198,6 @@ export function createLoginFlow({
       client.close()
     }
   }
-
   async function start() {
     if (running) return snapshot()
     state = { status: 'waiting', at: Date.now(), account: null, error: null, browser: '', steps: [] }
@@ -264,7 +240,6 @@ export function createLoginFlow({
           } catch {}
         }
         if (profileDir !== '') {
-          // 让浏览器把锁放开再删；删不掉就留着，系统临时目录会自己清
           setTimeout(() => {
             void rm(profileDir, { recursive: true, force: true }).catch(() => {})
           }, 3_000)
@@ -274,12 +249,10 @@ export function createLoginFlow({
     })()
     return snapshot()
   }
-
   function cancel() {
     if (running === null) return snapshot()
     state = { ...state, status: 'canceled' }
     return snapshot()
   }
-
   return { start, status: snapshot, cancel, get busy() { return running !== null } }
 }

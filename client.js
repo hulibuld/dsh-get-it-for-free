@@ -1,40 +1,12 @@
-/**
- * Get It For Free — browser half.
- *
- * Contributes three things to the web shell:
- *   1. a settings section (`settings.section` id `get-it-for-free`) holding the
- *      model roster with live availability, the usage dashboard, the OpenAI
- *      forward listener and the plugin's own switches;
- *   2. a first-run announcement (`settings.onboarding`) that is versioned, so
- *      bumping the copy re-announces once and never nags again;
- *   3. nothing else — no shadowing of the stock model picker, whose grouping by
- *      provider route is exactly the mechanism this plugin uses for its tag.
- *
- * Data is read over the plugin's own same-origin `/api/get-it-for-free/*` routes
- * rather than a typed Remote binding, because those routes are served by the same
- * host process on every kernel line this plugin targets.
- *
- * Hand-written ModuleLoader bundle: no build step, no dependency beyond the
- * `react` the shell already provides. All colour comes from theme variables so
- * the page survives a scheme switch.
- */
 window.__ModuleLoader__.load({
   id: 'dsh-get-it-for-free',
   factory: require => {
     const module = { exports: {} }
     const exports = module.exports
     const React = require('react')
-
     const { createElement: h, Fragment, useState, useEffect, useMemo, useRef, useCallback } = React
-
     const NS = 'settings.getItForFree'
     const inject = ['slots', 'locale', 'modelDirectories']
-
-    // Sponsor artwork, scaled proportionally for the existing 56px tile.
-
-
-
-    // ── copy ──────────────────────────────────────────────────────────────────
     const DICT = {
       zh: {
         'meta.title': 'Get It For Free',
@@ -1560,15 +1532,7 @@ window.__ModuleLoader__.load({
       },
     }
 
-    // ── styles ────────────────────────────────────────────────────────────────
-    // Two theme variables are not defined by every shell — measured in the web
-    // shell this plugin ships against, `--dsw-alias-state-warning-primary` and
-    // `--dsw-alias-label-on-accent` resolve to nothing. A declaration whose
-    // var() is invalid at computed-value time is dropped *whole*, so without a
-    // fallback every warning-coloured surface disappears: the pool tank's water
-    // (level "busy") rendered as an empty box, the region-limited badge lost its
-    // colour, callouts lost their border. Every use of those two names carries a
-    // fallback for exactly that reason.
+// Two theme variables are not defined by every shell — measured in the web
     const CSS = `
 /* ═══════════════════════════════════════════════════════════════════════
    Get It For Free — visual system
@@ -2733,8 +2697,6 @@ window.__ModuleLoader__.load({
 .ofm_risk_ignore:hover{opacity:.85;color:#6b5a55}
 .ofm_risk_done{padding:10px 12px;border-radius:6px;border:1px solid #6b2020;background:#1c1111;color:#ffb3a8;font-size:12px;line-height:1.7;text-align:center}
 
-
-
 /* ── 未接入/未安装这类状态要一眼看见 ───────────────────────────────────────
    之前整张卡 opacity .62 + 状态字用 tertiary 灰，结果用户扫过去只会注意到
    底部的按钮，以为那张卡不存在。现在卡片本体不淡化，状态做成实心胶囊。 */
@@ -2749,26 +2711,12 @@ window.__ModuleLoader__.load({
 .ofm_root .ofm_chan[data-state="off"] .ofm_chanstate .ofm_dot{background:var(--dsw-alias-label-secondary)!important;box-shadow:none!important}
 `
 
-    // ── helpers ───────────────────────────────────────────────────────────────
-    // 用页面 base 解析，而不是 origin-absolute 的「/api/...」：DSH 挂在反向代理
-    // 子路径下（https://<host>/<prefix>/）时，前导斜杠会把 <prefix> 丢掉，请求
-    // 直接打到站点根被前置网关 404，设置面板报「无法连接插件后端」（#54）。
-    // 相对路径随页面 base 走，根路径部署下与原值完全一致。解析不了（无 document
-    // 的宿主、非常规 base）就退回根路径原值——行为不比修复前差。
+// 的宿主、非常规 base）就退回根路径原值——行为不比修复前差。
     const API = (() => {
       try { return new URL('api/get-it-for-free', document.baseURI).pathname } catch { return '/api/get-it-for-free' }
     })()
-
-
     async function api(path, options) {
-      // 8 秒超时兜底：后端路由未注册/挂起时 fetch 不再永久挂起——此前全部 api 调用
-      // （onboarding /announcement、设置页 /announcements /update/status、面板 /summary /stats
-      // /forward/key 等）无任何超时，一个不响应端点即可阻塞 settings.onboarding 协调流程
-      // 并长期占用同源连接池。超时按 AbortError 抛给调用方，走各自 .catch 降级路径。
-      // 慢路由按需放宽（options.timeout，毫秒）：/bench 要等一整段真实生成（本车道
-      // 首帧动辄数十秒），/update/apply 要下载+校验+安装整包，/refresh /reprobe 要
-      // 跑完一整轮探测——8 秒兜底套在它们身上只会“前端报失败、后端继续烧”，
-      // 测速按钮因此几乎必失败而配额照付。
+// /forward/key 等）无任何超时，一个不响应端点即可阻塞 settings.onboarding 协调流程
       const { timeout = 8000, ...fetchOptions } = options ?? {}
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), timeout)
@@ -2778,8 +2726,7 @@ window.__ModuleLoader__.load({
         let payload
         try { payload = text === '' ? {} : JSON.parse(text) } catch { payload = { error: text.slice(0, 200) } }
         if (!response.ok) {
-          // 状态码挂到错误对象上：插件自己兜底 404 时正文是 { error: 'not found' }，
-          // 光看 message 分不清「宿主没这条路由」和「这次真失败」，调用方需要 status。
+// 光看 message 分不清「宿主没这条路由」和「这次真失败」，调用方需要 status。
           const failure = new Error(payload?.error ?? `HTTP ${response.status}`)
           failure.status = response.status
           throw failure
@@ -2789,20 +2736,16 @@ window.__ModuleLoader__.load({
         clearTimeout(timer)
       }
     }
-
     const post = (path, body, timeout) => api(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       ...body === undefined ? {} : { body: JSON.stringify(body) },
       ...timeout === undefined ? {} : { timeout },
     })
-    // 老宿主没注册这条路由才算「没得刷」，其余失败不能当成功。
-    // 两种形状都要认：宿主兜底路由回的是 { error: 'not found' }（message 里没有状态码），
-    // 只有 body 不含 error 字段时才回落成 'HTTP 404' —— 只看 message 会漏判前者。
+// 老宿主没注册这条路由才算「没得刷」，其余失败不能当成功。
     const isMissingRoute = error => (error?.status === 404 || error?.status === 405)
       || /^HTTP 40[45]$/.test(String(error?.message ?? error ?? ''))
       || String(error?.message ?? '').trim().toLowerCase() === 'not found'
-
     function useAsync(loader, deps) {
       const [state, setState] = useState({ status: 'loading', data: undefined, error: '' })
       const run = useCallback(() => {
@@ -2815,14 +2758,12 @@ window.__ModuleLoader__.load({
       useEffect(() => run(), [run])
       return { ...state, reload: run }
     }
-
     function kilo(value) {
       const n = Math.round(Number(value) || 0)
       if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`
       if (n >= 1000) return `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}K`
       return String(n)
     }
-
     function ago(ts, locale) {
       if (!ts) return '—'
       const seconds = Math.max(1, Math.round((Date.now() - ts) / 1000))
@@ -2834,7 +2775,6 @@ window.__ModuleLoader__.load({
       if (hours < 24) return zh ? `${hours} 小时前` : `${hours}h ago`
       return zh ? `${Math.round(hours / 24)} 天前` : `${Math.round(hours / 24)}d ago`
     }
-
     function copy(text, done) {
       const finish = ok => done(ok)
       if (navigator?.clipboard?.writeText !== undefined) {
@@ -2856,24 +2796,12 @@ window.__ModuleLoader__.load({
         return ok
       } catch { return false }
     }
-
-    // ── announcement HTML: strict allowlist, no innerHTML sink ───────────────
-    // The feed is authored by the repository owner, but rendering is a trust
-    // boundary of its own: the feed URL can be pointed anywhere, and a
-    // compromised repository must never become script execution. Nothing here
-    // hands a string to the HTML engine — the tokenizer walks the text, drops
-    // everything off the allowlist, and builds a virtual tree that both React
-    // and plain DOM can materialize. The same parser is exercised headlessly
-    // by scripts/sanitize-test.mjs.
     const ALLOWED_TAGS = new Set(['a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'code', 'dd', 'del', 'details', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre', 'q', 's', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'u', 'ul'])
-    /** Everything these elements contain is dropped, closing tag included. */
     const DROP_CONTENT_TAGS = new Set(['script', 'style', 'iframe', 'object', 'embed', 'noscript', 'template', 'textarea', 'title', 'svg', 'math', 'form', 'input', 'button', 'select', 'option', 'video', 'audio', 'canvas', 'link', 'meta', 'base'])
     const VOID_TAGS = new Set(['br', 'hr', 'img'])
     const MAX_HTML_NODES = 4000
     const ALLOWED_STYLE_PROPS = new Set(['color', 'background-color', 'text-align', 'font-weight', 'font-style', 'text-decoration'])
     const STYLE_CAMEL = { 'background-color': 'backgroundColor', 'text-align': 'textAlign', 'font-weight': 'fontWeight', 'font-style': 'fontStyle', 'text-decoration': 'textDecoration', color: 'color' }
-
-    /** http(s), mailto and in-page fragments only; images additionally accept inline PNG/JPEG/GIF/WebP. */
     function safeUrl(raw, isImage) {
       const value = String(raw ?? '').trim()
       if (value === '' || value.length > 2000) return undefined
@@ -2884,7 +2812,6 @@ window.__ModuleLoader__.load({
       if (isImage && /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(value)) return value
       return undefined
     }
-
     function sanitizeStyle(raw) {
       const out = {}
       for (const decl of String(raw ?? '').split(';')) {
@@ -2898,7 +2825,6 @@ window.__ModuleLoader__.load({
       }
       return out
     }
-
     function sanitizeAttrs(tag, attrText) {
       const props = {}
       const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g
@@ -2931,13 +2857,6 @@ window.__ModuleLoader__.load({
       }
       return props
     }
-
-    /**
-     * Tokenize announcement HTML into a virtual tree of
-     * `{type:'el', tag, props, children}` and `{type:'text', text}` nodes.
-     * Disallowed elements are unwrapped (their children survive); the content
-     * of raw-text elements such as `<script>` is dropped entirely.
-     */
     function parseSafeHtml(html) {
       if (typeof html !== 'string' || html.trim() === '') return []
       const root = { type: 'root', children: [] }
@@ -2962,7 +2881,6 @@ window.__ModuleLoader__.load({
         const name = (match[1] ?? match[2] ?? '').toLowerCase()
         if (name === '') continue
         if (match[1] !== undefined) {
-          // closing tag
           if (skipUntil !== null) {
             if (name === skipUntil) skipUntil = null
             continue
@@ -2980,7 +2898,6 @@ window.__ModuleLoader__.load({
           nodes += 1
           continue
         }
-        // opening tag
         if (skipUntil !== null) continue
         if (DROP_CONTENT_TAGS.has(name)) { skipUntil = name; continue }
         if (!ALLOWED_TAGS.has(name)) continue
@@ -2999,15 +2916,11 @@ window.__ModuleLoader__.load({
       }
       return root.children
     }
-
-    /** Materialize the virtual tree as React elements (keys are positional). */
     function htmlToReact(nodes) {
       return nodes.map((node, index) => typeof node === 'string'
         ? node
         : h(node.tag, { key: index, ...node.props }, ...htmlToReact(node.children ?? [])))
     }
-
-    /** Materialize the virtual tree as DOM nodes (for toasts and modals). */
     function htmlToDom(nodes) {
       return nodes.map(node => {
         if (typeof node === 'string') return document.createTextNode(node)
@@ -3020,12 +2933,6 @@ window.__ModuleLoader__.load({
         return el
       })
     }
-
-    // ── toasts: a vanilla-DOM host so pushes surface on every page ───────────
-    // Slot content only exists where the shell mounts it; a toast that lived
-    // inside the settings section would be invisible everywhere else. This
-    // host attaches to document.body, outside the app root, and needs no
-    // react-dom — the body renders through the same allowlist parser.
     function toastHost() {
       let host = document.querySelector('.ofm_toasts')
       if (host === null) {
@@ -3035,7 +2942,6 @@ window.__ModuleLoader__.load({
       }
       return host
     }
-
     function showToast({ title, body, html, tone, actions = [], holdMs = 10000 }) {
       try {
         const host = toastHost()
@@ -3047,9 +2953,6 @@ window.__ModuleLoader__.load({
         const close = document.createElement('button')
         close.type = 'button'
         close.className = 'ofm_toastclose'
-        // No locale lookup in here on purpose: showToast also runs from the
-        // push subscription before any `t` binding is in scope, and a throw
-        // inside this try/catch would silently swallow the whole toast.
         close.setAttribute('aria-label', 'close')
         close.title = '✕'
         close.textContent = '✕'
@@ -3090,8 +2993,6 @@ window.__ModuleLoader__.load({
       } catch { /* a toast must never break its caller */ }
       return undefined
     }
-
-    /** Modal surface for `urgent` announcements; dismiss runs the ack callback. */
     function showUrgentModal({ title, html, confirmLabel, onClose }) {
       try {
         document.querySelector('.ofm_scrim[data-ofm-urgent]')?.remove()
@@ -3123,32 +3024,23 @@ window.__ModuleLoader__.load({
         document.body.appendChild(scrim)
       } catch { /* a modal must never break its caller */ }
     }
-
-    /** OS-level notification, only when the user both opted in and granted. */
     function osNotify(title, body) {
       try {
         if (typeof Notification !== 'function' || Notification.permission !== 'granted') return
         new Notification(title, { body: String(body ?? '').slice(0, 200) })
       } catch { /* the in-app toast still fires */ }
     }
-
     const Switch = (props) => h('button', {
       type: 'button',
       className: 'ofm_switch',
       role: 'switch',
       'aria-checked': props.checked ? 'true' : 'false',
-      // Several call sites already pass `disabled` (the gateway switch does, while
-      // its RPC is in flight) and it was silently dropped, so a switch stayed
-      // clickable through a write it could not survive. Passing it through is what
-      // those call sites meant.
       disabled: props.disabled === true,
       onClick: props.onChange,
     }, h('i'), props.label === undefined ? null : h('span', null, props.label))
-
     const Pill = (props) => h('span', { className: `ofm_pill${props.strong ? ' strong' : ''}` },
       props.tone === undefined ? null : h('span', { className: `ofm_dot ${props.tone}` }),
       props.children)
-
     const Button = props => h('button', {
       type: 'button',
       className: 'ofm_btn' + (props.kind === undefined ? '' : ' ' + props.kind),
@@ -3157,71 +3049,7 @@ window.__ModuleLoader__.load({
       title: props.title,
     }, props.children)
 
-
-
-
-    // ── charts (hand-drawn SVG; the shell ships no plotting primitive) ────────
-
-    /** Column-major local-calendar weeks, from Sunday through today (17 weeks by default). */
-
-
-
-
-
-    // ── model roster ──────────────────────────────────────────────────────────
-
-
-
-
-    // ── dashboard ─────────────────────────────────────────────────────────────
-    // ── pool panel (co-paid lane capacity & live pressure) ────────────────────
-    // Numbers come from the gateway through the plugin backend (/pool), which
-    // is the only place the sealed gateway URL exists. All of them are real:
-    // capacity is the operator's actual provisioning rule (stars × 1.5, or a
-    // configured count), and the load verdict — 畅通 / 繁忙 / 过载 — is computed
-    // by the gateway process itself from its in-flight streams and event-loop
-    // saturation, so the panel and the server can never disagree about the
-    // color. The panel renders nothing at all when the host has no lane or the
-    // gateway is dark — a gauge that lies would be worse than no gauge.
-
-
-    /**
-     * The aquarium itself: water level, waves, bubbles, three fish and a glass
-     * frame. It is deliberately a *pure* visual — every page that shows one
-     * decides what the level means (free lane: share of models reachable;
-     * EAC lane: the co-paid pool's 24h pressure), because a tank whose meaning
-     * changes with the caller is the only way to put the same object at the top
-     * of two pages without either one lying about its numbers.
-     */
-
-
-    /**
-     * The co-paid pool snapshot, shared by the EAC page's tank and its detail
-     * panel. One hook so the page and the panel never disagree: both read the
-     * same 30-second poll. `pool === undefined` means "still loading", `null`
-     * means "the host has no lane or the gateway is dark" — the caller decides
-     * whether that is a muted line or nothing at all.
-     */
-
-
-    /** The pool's load verdict and the numbers behind it, from one snapshot. */
-
-
-    /** The GitHub star every call to action on this page carries. */
-
-    /** The repository every page's star button points at, opened in a new tab. */
-    /** Where the pool's capacity number comes from, in one sentence. */
-
-
-    // ── EAC 渠道授权（GitHub 登录 + Star） ────────────────────────────────────
-    // 闸门在服务器：网关拒绝没有用户令牌的对话，而这个面板是取得令牌的唯一入口。
-    // 三种状态如实呈现——未登录 / 已登录但未 star / 已授权——并且登录全程无需
-    // 复制粘贴：后端把授权页交给系统浏览器，前端轮询网关领取令牌。令牌本身从不
-    // 到达浏览器，这里只显示登录名与判定结果。
-    //
-    // 登录流（发起、轮询、busy/notice）住在 SettingsPage 级的 hook 里：页头的
-    // 未授权按钮、上锁模型卡的「去授权」和这个面板必须共享同一个进行中的会话，
-    // 各挂一份轮询会互相抢令牌的领取权。
+// 未授权按钮、上锁模型卡的「去授权」和这个面板必须共享同一个进行中的会话，
     const EAC_LOGIN_TTL = 10 * 60_000
     const EAC_LOGIN_KEY = `ofm.eac.pending:${API}`
     function rememberEacLogin(pending) {
@@ -3263,9 +3091,6 @@ window.__ModuleLoader__.load({
       latest.current = summary
       const latestT = useRef(t)
       latestT.current = t
-
-      // Schedule only after completion: slow gateway responses must not create
-      // overlapping collectors. The link survives settings-page remounts.
       useEffect(() => {
         if (pending === null) return undefined
         let alive = true
@@ -3294,7 +3119,6 @@ window.__ModuleLoader__.load({
             if (!alive || cancelling.current || pendingRef.current?.link !== pending.link) return
             const reason = String(error?.message ?? '')
             if (reason === 'cancelled') { updatePending(null); setNotice(''); return }
-            // Never render response HTML, URL or credentials as diagnostics.
             const safe = /^gateway-http-\d{3}$/.test(reason) ? `HTTP ${reason.slice(-3)}`
               : ['unreachable', 'malformed', 'not-writable', 'cancelled', 'no-lane', 'bad-link', 'timeout'].includes(reason) ? reason : 'unreachable'
             setNotice(reason === 'not-writable' ? t('eac.saveFailed') : t('eac.pollFailed').replace('{reason}', safe))
@@ -3304,7 +3128,6 @@ window.__ModuleLoader__.load({
         timer = setTimeout(poll, 2500)
         return () => { alive = false; clearTimeout(timer) }
       }, [pending, refresh])
-
       const cancel = async () => {
         const currentPending = pendingRef.current
         if (currentPending === null || cancelling.current) return
@@ -3321,8 +3144,6 @@ window.__ModuleLoader__.load({
         } catch {
           const t = latestT.current
           setNotice(t('eac.cancelFailed'))
-          // A failed cancellation must retain the link and restart the serial
-          // loop. The Host may already have saved it or accepted cancellation.
           updatePending({ ...currentPending })
         } finally { cancelling.current = false; setBusy(false) }
       }
@@ -3350,89 +3171,13 @@ window.__ModuleLoader__.load({
       }
       return { busy, notice, pending, copied, setCopied, refresh, login, logout, cancel }
     }
-
-
-
-
-
-
     const stat = (value, label) => h('div', { className: 'ofm_stat' }, h('b', null, value), h('span', null, label))
-
-
-
-
     const chip = (label, on, color, onClick) => h('button', { type: 'button', className: 'ofm_chip', 'aria-pressed': on ? 'true' : 'false', onClick, style: on ? { color } : undefined },
       h('span', { className: 'ofm_swatch', style: { background: color } }), label)
 
-    // ── forward listener ──────────────────────────────────────────────────────
+// 问题」，动作是「一眼能看到的星按钮」，数字是宿主 /picks 取回的真实 Star /
 
-
-    // ── egress outlet ─────────────────────────────────────────────────────────
-    // Two ways out: a Clash subscription load-balanced by a spawned mihomo, or
-    // one hand-written http/https/socks5 URL. Until this is on AND started,
-    // egressFetch sends every request direct — nothing here is load-bearing for
-    // plain use. The address is a credential, so it never rides along in the
-    // settings payload: this panel shows the masked host and pulls the value
-    // itself (`/egress/url`) only when the owner asks to see or copy it.
-
-
-
-
-    // ── preferences ───────────────────────────────────────────────────────────
-
-
-    // ── announcement center ──────────────────────────────────────────────────
-
-
-
-
-
-
-    // ── in-app upgrade ───────────────────────────────────────────────────────
-    // Status requests may overlap (SSE, an action, or a remount). Only the newest
-    // mounted request may publish an installation owner or an error.
-
-
-
-    // ── 推荐项目页 ────────────────────────────────────────────────────────────
-    // 这一页只有一个任务：让人点开仓库、点下 Star。所以文案是「说清它解决什么
-    // 问题」，动作是「一眼能看到的星按钮」，数字是宿主 /picks 取回的真实 Star /
-    // Fork / 最近提交——拿不到就整块不显示，绝不用占位数字凑版面（这块页面的
-    // 全部说服力都在数字是真的）。每张卡片的文案按语言直写 t('字面量')，字典
-    // 保持可 grep；各仓库的地址与「第二个动作」在这里各写一份。
-
-    /** 2,034 — a star count is read, not computed, so it keeps its separators. */
     const grouped = value => String(Math.max(0, Math.round(Number(value) || 0))).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-
-    /**
-     * 0 → n in about a second, once per arrival.
-     *
-     * The page's whole argument is that these numbers are real and moving, and a
-     * number that counts up reads as a live reading rather than a printed one.
-     * Reduced motion skips straight to the value — the number is the point, the
-     * motion is not.
-     */
-
-
-
-    // ── 渠道接入页 ────────────────────────────────────────────────────────
-    // Real channel logos carried over from the upstream Channel Pack client (see
-    // vendor/channel-pack/NOTICE.md) — the same artwork users know from those
-    // products, embedded so no network fetch is involved. Channels without an
-    // entry fall back to their two-letter tile.
-
-    /** The plugin's own brand mark (user-supplied artwork, 128px JPEG). */
-
-
-    /**
-     * The account channels enabled by OFM. Identity is static (it is the
-     * product, not a reading), so the grid renders instantly and only the
-     * *state* comes from the pack over RPC. `accent` drives each card's stripe
-     * and logo tile; `login` picks the flow the card offers.
-     *
-     * 十家在这里排好队就够了 —— 渠道实现本身全在 pack 里（`productById` 认识谁，
-     * 谁就能登录）。少一张卡不等于少一条通道，只是用户在设置页点不到它。
-     */
     const CHANNEL_PROVIDERS = [
       { id: 'codearts', name: 'CodeArts', org: '华为云', accent: '#C7000B', login: 'browser' },
       { id: 'buddy', name: 'WorkBuddy 国内版', org: '腾讯 · copilot.tencent.com', accent: '#0A7AFF', login: 'browser' },
@@ -3446,22 +3191,16 @@ window.__ModuleLoader__.load({
       { id: 'loomy', name: 'Loomy', org: '讯飞 · 微信扫码', accent: '#1182E4', login: 'browser' },
       { id: 'gemini', name: 'Gemini', org: 'Google · Antigravity', accent: '#4285F4', login: 'browser' },
     ]
-
-    /** 不在 CHANNEL_PROVIDERS 里、但同样可以收起来的固定卡（MiMo 桌面端额度、
-     *  CodeBuddy CLI 通道）。id 是固定字符串，收起名单与「加回」列表都按它认。 */
     const FIXED_CARDS = [
       { id: 'mimo', name: 'MiMo', org: '小米 · 桌面端额度', accent: '#FF6900' },
       { id: 'cli-lane', name: 'CodeBuddy CLI', org: '腾讯 · 官方客户端通道', accent: '#0A7AFF' },
+      { id: 'antigravity', name: 'Antigravity CLI', org: 'Google · 官方客户端通道', accent: '#4285F4' },
       { id: 'doubao', name: '豆包', org: '字节 · 网页版额度', accent: '#2C6BFF' },
       { id: 'qwenwork', name: '千问办公', org: '阿里 · QwenWork', accent: '#615CED' },
       { id: 'meoo-web', name: '秒悟', org: '秒悟 · meoo.com', accent: '#12B886' },
     ]
-
-    /** 与现有 RPC 的能力对应：余额、每日领取及独立签到状态分别判断。 */
     const CHANNEL_CREDITS = {
-      // 豆包不参与签到：上游把门设在请求签名/客户端上下文上（30 组参数实测恒回
-      // 710010702），盲试已走死。claim:false 会让「一键领取」按钮整个不渲染，
-      // 而不是点下去再报错。余额与其他渠道一样照常显示。
+// 豆包不参与签到：上游把门设在请求签名/客户端上下文上（30 组参数实测恒回
       doubao: { status: true },
       codearts: { claim: true, status: true },
       buddy: { claim: true, status: true },
@@ -3475,28 +3214,18 @@ window.__ModuleLoader__.load({
       minimax: { claim: true, status: true },
       zcode: { claim: true, status: true, unit: 'tokens' },
       gemini: {},
-      // 上游没有签到接口，不开 claim。
       qwenwork: { status: true },
-      // 秒悟网页同样没有签到，只报登录态和模型数。
       'meoo-web': { status: true },
     }
-
-    /** 豆包不走 pack（协议在我们自己的 src/doubao 里），但界面要跟别的渠道一模
-     *  一样，所以把它喂给同一个 ChannelCard：channel 描述这张卡，rpc 那些方法由
-     *  DOUBAO_TRANSPORT 转到 /doubao/* 的 REST 上。 */
     const DOUBAO_CHANNEL = {
       id: 'doubao',
       name: '豆包',
       org: '字节 · 网页版额度',
       accent: '#2C6BFF',
       login: 'cookie',
-      // 上游网页接口不下发思考块（实测 block_type 只有 10000），这条限制只能写在卡上。
+// 上游网页接口不下发思考块（实测 block_type 只有 10000），这条限制只能写在卡上。
       noteKey: 'chan.doubao.note',
     }
-
-    /** 千问办公同理：卡是同一张 ChannelCard，方法名由 QWENWORK_RPC 翻译成
-     *  /qwenwork/* 的 REST。差别只有登录：它走插件自己的 device flow，
-     *  account.create 拿授权地址，login.poll 只问凭据有没有落盘。 */
     const QWENWORK_CHANNEL = {
       id: 'qwenwork',
       name: '千问办公',
@@ -3504,11 +3233,6 @@ window.__ModuleLoader__.load({
       accent: '#615CED',
       login: 'device',
     }
-
-    /** 秒悟 · 网页版：没有设备授权流，也没有官方 SDK —— 凭据就是浏览器里那份
-     *  Cookie。手贴 Cookie 对普通用户太难（要开开发者工具抄一整条），已删；
-     *  唯一入口是「打开浏览器登录」：插件开一个自己的登录窗，人在里面登一次，
-     *  登录态自动落进插件的 profile 分区（权限 0600），全程不用碰 Cookie。 */
     const MEOOWEB_CHANNEL = {
       id: 'meoo-web',
       name: '秒悟',
@@ -3517,19 +3241,7 @@ window.__ModuleLoader__.load({
       login: 'window',
     }
 
-    /**
-     * The host RPC the pack registered at `/api/channel-pack`.
-     *
-     * The pack's own browser half used the shell's connection service; this page
-     * does the same instead of proxying through our JSON API, so channel traffic
-     * keeps the connection's admission and the credential store stays the only
-     * place a token exists. `connection` is read opportunistically: a shell that
-     * does not offer it still renders the free and EAC pages, with this one
-     * explaining itself instead of breaking.
-     */
-    // 打开设置页时主动探访一次模型目录：距上次自动刷新超过 30 分钟就先让宿主
-// 清一次该渠道的进程内缓存再拉。上游悄悄上新（例如 Qoder 的 qoduck）时，
-// 用户下次打开设置页就能看到，不必等到每天 12:00 那一轮，也不用改代码。
+// 打开设置页时主动探访一次模型目录：距上次自动刷新超过 30 分钟就先让宿主
 const AUTO_MODEL_REFRESH_MS = 30 * 60 * 1000
 const AUTO_MODEL_REFRESH = new Map()
 
@@ -3538,17 +3250,12 @@ function sameChannelTransport(left, right) {
         && typeof left === 'object' && typeof right === 'object'
         && left.connection === right.connection && left.call === right.call)
     }
-
     function channelTransport(rpc) {
       return typeof rpc?.transport === 'function' ? rpc.transport() : rpc
     }
 
-    /** 豆包在 pack 之外，方法名却要和包里那套一模一样——所以这里做一张翻译表：
-     *  ChannelCard 发什么方法名，我们就打自己那条 REST。transport() 返回固定对象，
-     *  让 sameChannelTransport 认为「传输没换过」，卡片不会每隔 500ms 重挂。
-     */
+// 让 sameChannelTransport 认为「传输没换过」，卡片不会每隔 500ms 重挂。
     const DOUBAO_TRANSPORT = { name: 'doubao-rest' }
-
     function createDoubaoRpc() {
       const call = async (method, payload, timeoutMs) => {
         const body = payload !== null && typeof payload === 'object' ? payload : {}
@@ -3583,22 +3290,15 @@ function sameChannelTransport(left, right) {
             return { models: [...merged.values()] }
           }
           case 'model.refresh': {
-            // 宿主还是老版本时这条路由不存在，404 只说明没得刷，不该弹红。
-            // 其它失败（没凭据、上游 500）必须冒上去：原来一律吞掉再回成功，
-            // 用户看到的就是「点了没反应」。
             let value
             try {
-              // force：手点刷新要穿透 provider 的 10 分钟目录缓存，否则 10 分钟内
-              // 点它只是把旧目录原样端回来，按钮回「已刷新」而列表一条没变。
+// force：手点刷新要穿透 provider 的 10 分钟目录缓存，否则 10 分钟内
               value = await post('/doubao/refresh', { part: 'models', force: true }, 180_000)
             } catch (error) {
               if (isMissingRoute(error)) return { refreshed: [] }
               throw error
             }
-            // /doubao/refresh 永远回 200，失败只写在每个账号的字段上：
-            // probe 失败落进 account.error，目录拉取失败落进 account.modelsError。
-            // 不自己判一次，全账号登录态失效也会被当成「模型目录已刷新」。
-            // 口径：至少一个账号拿到了非空目录才算成功，部分失败不报错。
+// 不自己判一次，全账号登录态失效也会被当成「模型目录已刷新」。
             const accounts = Array.isArray(value?.accounts) ? value.accounts : []
             if (accounts.length > 0 && accounts.every(row => !(Array.isArray(row?.modelList) && row.modelList.length > 0))) {
               const broken = accounts.find(row => row?.error !== null && row?.error !== undefined)
@@ -3634,17 +3334,11 @@ function sameChannelTransport(left, right) {
             }
           }
           case 'credits.balances': {
-            // 同名不同源（T7 裁决 D7a）：本分支走豆包自己的 /doubao/status（缓存优先），
-            // 秒悟那条同名分支走 /meooweb/credits —— 两条服务不同账号池，不是重复实现，别合并。
-            // 余额只从缓存里读；读不到（新装、进程刚重启）才去上游拉一次。
-            // 直接每次点都拉三个上游请求太浪费，而且容易被风控。
             let data = await api('/doubao/status', { timeout: readStatus })
             const missing = (data?.accounts ?? []).filter(row => row?.quota === null || row?.quota === undefined)
             if (missing.length === (data?.accounts ?? []).length) {
-              // 全部没余额：整体刷一次（会连带探活、拉模型）
               data = await api('/doubao/status?refresh=1', { timeout: 90_000 }).catch(() => data)
             } else if (missing.length > 0) {
-              // 只有个别账号缺：只补这几个的余额，别顺带把其它账号也拉一遍
               for (const row of missing) {
                 await post('/doubao/refresh', { id: row.id, part: 'quota' }, 60_000).catch(() => { })
               }
@@ -3654,8 +3348,6 @@ function sameChannelTransport(left, right) {
               accounts: (data?.accounts ?? []).map(row => ({
                 accountId: row.id,
                 nickname: row.accountName || row.name || row.id,
-                // ChannelCard 读的是 row.balance.total / row.balance.packages，
-                // 不是顶层的 total —— 少包一层整张卡就显示「未返回余额数据」。
                 balance: row.quota ? {
                   total: Number(row.quota.left ?? 0),
                   packages: (row.quota?.windows ?? []).map(window => ({ name: window.label ?? window.kind, remaining: window.left })),
@@ -3665,7 +3357,7 @@ function sameChannelTransport(left, right) {
             }
           }
           case 'account.create': {
-            // 我们自己的登录流会开一扇干净的浏览器窗口，不需要宿主再开 popup。
+// 我们自己的登录流会开一扇干净的浏览器窗口，不需要宿主再开 popup。
             await post('/doubao/login', {}, 30_000)
             return { accountId: 'doubao-login', loginUrl: '' }
           }
@@ -3700,8 +3392,7 @@ function sameChannelTransport(left, right) {
           case 'degrade.test':
             return post('/doubao/degrade', { id: accountId, modelId }, 240_000)
           default:
-            // 宿主版本比这页新时可能多出几个方法；不认识的当作「这事没有」，
-            // 返回空结果而不是抛错——抛错会让整张卡片变成一条红色「操作失败」。
+// 宿主版本比这页新时可能多出几个方法；不认识的当作「这事没有」，
             return { ok: true, unsupported: String(method) }
         }
       }
@@ -3709,13 +3400,10 @@ function sameChannelTransport(left, right) {
       return call
     }
 
-    /** 千问办公那条 REST 的固定传输标识：和豆包一样，让 sameChannelTransport
-     *  认为「没换过传输」，卡片不会每 500ms 重挂一次。 */
+// 认为「没换过传输」，卡片不会每 500ms 重挂一次。
     const QWENWORK_TRANSPORT = { name: 'qwenwork-rest' }
 
-    /** /qwenwork/status 的形状在演进中：老宿主只回 modelNames（名字数组），
-     *  新的回 modelList（带 disabled 的对象数组）。两条都认，别让卡片在
-     *  半新半旧的后端上变成「目录空着」。 */
+// /qwenwork/status 的形状在演进中：老宿主只回 modelNames（名字数组），
     function qwenworkModelsOf(data) {
       if (Array.isArray(data?.modelList)) {
         return data.modelList
@@ -3732,32 +3420,22 @@ function sameChannelTransport(left, right) {
         .filter(name => typeof name === 'string' && name !== '')
         .map(name => ({ id: name, name, disabled: false, dead: false }))
     }
-
-    /**
-     * 千问办公不走 pack，所以把 ChannelCard 要的方法名翻成 /qwenwork/* 的 REST。
-     *
-     * 一个隐式账号：凭据在插件自己的文件里，所以 account.list 最多回一行，
-     * account.update 直接接受（没有可启停的第二份），account.delete 就是退出登录。
-     */
     function createQwenWorkRpc() {
-      // 开登前的账号数：轮询时「比它多」才说明这次真登进来一条新号。
       let qwenLoginBaseline = 0
       const call = async (method, payload, timeoutMs) => {
         const body = payload !== null && typeof payload === 'object' ? payload : {}
         const modelId = typeof body.modelId === 'string' ? body.modelId : ''
         const accountId = typeof body.accountId === 'string' ? body.accountId : ''
         const disabled = body.disabled !== false
-        // 额度那条要真问一次服务端（本机没有余额副本），给宽一点。
         const readStatus = timeoutMs && timeoutMs > 30_000 ? 60_000 : 30_000
         switch (method) {
           case 'account.list': {
             const data = await api('/qwenwork/status', { timeout: readStatus })
-            // 多账号之后 status 直接带 accounts（token 不在里面，可以放心用）。
             const rows = Array.isArray(data?.accounts) ? data.accounts : []
             if (rows.length > 0) {
               return { accounts: rows, activeAccountId: data?.activeAccountId ?? '' }
             }
-            // 老宿主（还没有 accounts 字段）：照旧合成一行，别把卡片变空。
+// 老宿主（还没有 accounts 字段）：照旧合成一行，别把卡片变空。
             if (data?.signedIn !== true) return { accounts: [] }
             const account = data?.account ?? null
             const nickname = String(account?.name ?? account?.email ?? '').trim() || '千问办公'
@@ -3770,8 +3448,7 @@ function sameChannelTransport(left, right) {
             return { models: qwenworkModelsOf(data) }
           }
           case 'model.refresh': {
-            // 老宿主没有这条路由（404）只当「没得刷」；其它失败要冒上去，
-            // 不然点了刷新永远回一句「已刷新」，实际什么都没变。
+// 老宿主没有这条路由（404）只当「没得刷」；其它失败要冒上去，
             let value
             try {
               value = await post('/qwenwork/reload', {}, 180_000)
@@ -3779,13 +3456,7 @@ function sameChannelTransport(left, right) {
               if (isMissingRoute(error)) return { refreshed: [] }
               throw error
             }
-            // reload 本身 200，失败原因在 status 里。这句必须放在 try 外面：
-            // 放里面会被 isMissingRoute 二次筛一遍，语义失败就白抛了。
-            //
-            // 读 `refreshError` 而不是 `error`（2026-11-28）：新宿主把「模型目录/
-            // 刷新失败」与「登录失败」拆成了两个字段 —— 共用一槽时，一次目录拉取
-            // 失败会被 login.poll 读成「登录未完成」。老宿主没有这个键，就照旧读
-            // `error`（那时两件事本来就是一个槽）。
+// reload 本身 200，失败原因在 status 里。这句必须放在 try 外面：
             const hasRefreshField = value !== null && typeof value === 'object' && 'refreshError' in value
             const reason = hasRefreshField
               ? (typeof value.refreshError === 'string' ? value.refreshError : '')
@@ -3800,8 +3471,6 @@ function sameChannelTransport(left, right) {
           case 'model.clearDead':
             return { ok: true }
           case 'credits.status': {
-            // 千问办公没有签到：每条账号只回「今天没签到」，
-            // CHANNEL_CREDITS 也只开 status 不开 claim。
             const data = await api('/qwenwork/status', { timeout: readStatus })
             const rows = Array.isArray(data?.accounts) ? data.accounts : []
             return {
@@ -3812,14 +3481,9 @@ function sameChannelTransport(left, right) {
             }
           }
           case 'credits.balances': {
-            // ChannelCard 读 row.balance.total，不是顶层 total —— 少包一层整张卡
-            // 就显示「未返回余额数据」。
             const data = await api('/qwenwork/status', { timeout: readStatus })
             const rows = Array.isArray(data?.accounts) ? data.accounts.filter(row => row.enabled !== false) : []
-            // 没账号就回空表：回一条带 error 的行会让卡底冒出「1 个账号余额没读到」，
-            // 而这时候根本没有账号，纯噪音。
             if (rows.length === 0) return { accounts: [] }
-            // 额度是每条账号各自的：挨个问，串行会把整张卡拖住，所以并行。
             const settled = await Promise.all(rows.map(async row => {
               const nickname = row.nickname ?? '千问办公'
               try {
@@ -3842,7 +3506,7 @@ function sameChannelTransport(left, right) {
             return { accounts: settled }
           }
           case 'account.test': {
-            // 给了 accountId 就只验那一条（宿主侧不切 active），没给验当前账号。
+// 给了 accountId 就只验那一条（宿主侧不切 active），没给验当前账号。
             const result = await post('/qwenwork/test', accountId === '' ? {} : { accountId }, 180_000)
             return {
               ok: result?.ok === true,
@@ -3860,27 +3524,24 @@ function sameChannelTransport(left, right) {
             } catch { return { ok: false } }
           }
           case 'account.update': {
-            // 真正的启停：停用的若是当前账号，宿主会把 active 退到下一条。
+// 真正的启停：停用的若是当前账号，宿主会把 active 退到下一条。
             if (accountId === '') return { ok: false }
             return post('/qwenwork/accounts/update', { accountId, patch: body.patch ?? {} }, 30_000)
           }
           case 'account.delete':
-            // 删的是「这一条」而不是「退出登录」：多账号之后一把清空的语义已经不存在。
             if (accountId !== '') return post('/qwenwork/accounts/remove', { accountId }, 25_000)
             return post('/qwenwork/logout', {}, 25_000)
           case 'account.use':
-            // 切换当前账号：ChannelCard 的账号行上「用这个」走这里。
             if (accountId === '') return { ok: false }
             return post('/qwenwork/accounts/use', { accountId }, 60_000)
           case 'account.create': {
-            // 多账号：每登一次多一条，原来那条不动，所以基线是现在的账号数。
             const before = await api('/qwenwork/status', { timeout: 15_000 }).catch(() => null)
             qwenLoginBaseline = Array.isArray(before?.accounts) ? before.accounts.length : 0
             let reply
             try {
               reply = await post('/qwenwork/accounts/create', {}, 30_000)
             } catch (error) {
-              // 老宿主没有这条路由：退回单账号登录，行为不变。
+// 老宿主没有这条路由：退回单账号登录，行为不变。
               if (!isMissingRoute(error)) throw error
               reply = await post('/qwenwork/login', {}, 30_000)
             }
@@ -3899,7 +3560,6 @@ function sameChannelTransport(left, right) {
             const error = typeof data?.error === 'string' ? data.error : ''
             if (error !== '') return { done: true, success: false, error }
             if (data?.signedIn === true) {
-              // 多账号口径：账号数比开登前多，才算这次新登进来一条。
               const rows = Array.isArray(data?.accounts) ? data.accounts : []
               if (rows.length > qwenLoginBaseline) {
                 const fresh = rows[rows.length - 1]
@@ -3916,47 +3576,25 @@ function sameChannelTransport(left, right) {
           case 'degrade.test':
             return post('/qwenwork/degrade', { modelId }, 240_000)
           default:
-            // 宿主版本比这页新时可能多出几个方法；不认识的当作「这事没有」，
-            // 返回空结果而不是抛错——抛错会让整张卡片变成一条红色「操作失败」。
+// 宿主版本比这页新时可能多出几个方法；不认识的当作「这事没有」，
             return { ok: true, unsupported: String(method) }
         }
       }
       call.transport = () => QWENWORK_TRANSPORT
       return call
     }
-
-    /** 秒悟 · 网页版那条 REST 的固定传输标识（理由同上）。 */
     const MEOOWEB_TRANSPORT = { name: 'meoo-web-rest' }
 
-    /**
-     * 秒悟模型行的路标记：Kimi / GLM 走网页 cookie 通道，其余走开放平台。
-     *
-     * 跟宿主 `src/meoo-web/agent.js` 的 `pickRoute` 是同一条规则
-     * （`(^|[/\-])(kimi|moonshot|glm|bigmodel|minimax)([/\-]|$)`）。页面里再判一次
-     * 不是重复实现：卡片要的只是「这一行将来走哪条路」的静态标注，为一个标记
-     * 多打一次宿主 RPC 不值得，而规则本身很短、改一处两句就同步。
-     */
+// 跟宿主 `src/meoo-web/agent.js` 的 `pickRoute` 是同一条规则
     const MEOO_COOKIE_ROUTE_RE = /(^|[/\-])(kimi|moonshot|glm|bigmodel|minimax)([/\-]|$)/i
-    // auto 是默认档占位符，实际固定走网页侧；宿主没给 route 时这里也要一致，
-    // 否则老宿主上 Auto 会标成「官方」而实际跑的是网页路。
+// 否则老宿主上 Auto 会标成「官方」而实际跑的是网页路。
     const meooRouteOf = id => {
       const value = String(id ?? '').trim()
       if (value === '' || value === 'auto') return 'cookie'
       return MEOO_COOKIE_ROUTE_RE.test(value) ? 'cookie' : 'agent'
     }
 
-    /**
-     * 秒悟「每日登录积分」那一行。
-     *
-     * 纯展示：状态、按钮、开关都由卡片传进来，自己只负责把「今天领没领」说清楚。
-     * `state.supported !== true` 时整块返回 null —— 老宿主根本没有这件事，显示成
-     * 错误只会让人去找一个不存在的按钮。
-     *
-     * 四态：没领成（failed）> 已领（granted）> 今天已领过（alreadyGranted）> 还没领。
-     * 顺序有讲究：「已领」与「已领过」都可能带 already 标记，先报「领到了多少」
-     * 才是用户关心的那句。失败按 provider 的规矩不写日期（day 空串），所以它永远
-     * 算「最近一次」的结论，不按天失效。
-     */
+// `state.supported !== true` 时整块返回 null —— 老宿主根本没有这件事，显示成
     function DailyLoginRow(props) {
       const { t, state, busy, running, onRun, onAuto } = props
       if (state?.supported !== true) return null
@@ -3997,14 +3635,6 @@ function sameChannelTransport(left, right) {
               })
               : null)))
     }
-
-    /**
-     * 秒悟 · 网页版：把 ChannelCard 的方法名翻成 /meooweb/* 的 REST。
-     *
-     * 只有一份隐式凭据（Cookie 或 accessToken），所以账号面永远最多一行；
-     * 登录不是跳转而是「贴」，account.create 收的就是那段文本。上游没有签到接口，
-     * 也没有余额数字，credits 只回一条空状态 —— CHANNEL_CREDITS 也只开 status。
-     */
     function createMeooWebRpc() {
       const call = async (method, payload, timeoutMs) => {
         const body = payload !== null && typeof payload === 'object' ? payload : {}
@@ -4015,8 +3645,7 @@ function sameChannelTransport(left, right) {
           case 'account.list': {
             const data = await api('/meooweb/status', { timeout: readStatus })
             const rows = Array.isArray(data?.accounts) ? data.accounts : []
-            // 后端已经给真实账号行（带 active）就直接用；老宿主没有这个字段时
-            // 退回合成单行，但必须带 active:true，否则卡片不显示「使用中」。
+// 退回合成单行，但必须带 active:true，否则卡片不显示「使用中」。
             if (rows.length > 0) return { accounts: rows, activeAccountId: data?.activeAccountId ?? '' }
             if (data?.signedIn !== true) return { accounts: [], error: data?.error ?? '' }
             const account = data?.account ?? null
@@ -4028,8 +3657,7 @@ function sameChannelTransport(left, right) {
           }
           case 'model.list': {
             const data = await api('/meooweb/status', { timeout: readStatus })
-            // 形状和千问办公一样（modelList 优先、modelNames 兜底），直接复用。
-            // 再补一个 route：模型行上要标「网页 / 官方」，宿主给过就用宿主的。
+// 再补一个 route：模型行上要标「网页 / 官方」，宿主给过就用宿主的。
             return {
               models: qwenworkModelsOf(data).map(row => ({
                 ...row,
@@ -4038,8 +3666,7 @@ function sameChannelTransport(left, right) {
             }
           }
           case 'model.refresh': {
-            // 老宿主 404 当「没得刷」；没凭据/过期/上游 500 必须冒上去，
-            // 否则卡片永远显示「已刷新」而目录没动。
+// 老宿主 404 当「没得刷」；没凭据/过期/上游 500 必须冒上去
             let value
             try {
               value = await post('/meooweb/models/refresh', {}, 90_000)
@@ -4047,8 +3674,7 @@ function sameChannelTransport(left, right) {
               if (isMissingRoute(error)) return { refreshed: [] }
               throw error
             }
-            // 宿主这条路由成功必带非空 models（provider 在 0 条时自己抛 500）。
-            // 真收到空数组说明形状变了，别当成功报「已刷新」。
+// 宿主这条路由成功必带非空 models（provider 在 0 条时自己抛 500）。
             if (Array.isArray(value?.models) && value.models.length === 0) {
               throw new Error('秒悟没有返回任何模型，请重新登录后再试')
             }
@@ -4061,7 +3687,6 @@ function sameChannelTransport(left, right) {
           case 'model.clearDead':
             return { ok: true }
           case 'credits.status': {
-            // 没有签到：每条账号都回一条「今天没有可领的」。
             const data = await api('/meooweb/status', { timeout: readStatus })
             const rows = Array.isArray(data?.accounts) ? data.accounts : []
             if (rows.length > 0) {
@@ -4081,22 +3706,16 @@ function sameChannelTransport(left, right) {
             }
           }
           case 'credits.balances': {
-            // 同名不同源（T7 裁决 D7a）：本分支走插件的 /meooweb/credits 桥；豆包那条
-            // 同名分支走 /doubao/status。两条服务不同账号池，别当成可合并的重复实现。
-            // 余额在秒悟自己的站点里（/api/mc/entitlement/get 的 availableBalance），
-            // 宿主侧 /meooweb/credits 已经按账号拆好并归一化，这里只做形状对齐。
+// 宿主侧 /meooweb/credits 已经按账号拆好并归一化，这里只做形状对齐。
             let data
             try {
               data = await api('/meooweb/credits', { timeout: readStatus })
             } catch (error) {
-              // 老宿主还没有这条路由（404）＝没得查，回空表；其它失败必须冒上去，
-              // 否则卡片永远停在「未返回余额数据」，用户看不出是接口挂了。
+// 老宿主还没有这条路由（404）＝没得查，回空表；其它失败必须冒上去
               if (isMissingRoute(error)) return { accounts: [] }
               throw error
             }
             const rows = Array.isArray(data?.accounts) ? data.accounts : []
-            // ChannelCard 读 row.balance.total，不是顶层 total —— 少包一层整张卡
-            // 就显示「未返回余额数据」。没账号就回空表（回一条带 error 的行是噪音）。
             return {
               accounts: rows.map(row => ({
                 accountId: row.accountId,
@@ -4126,7 +3745,6 @@ function sameChannelTransport(left, right) {
             } catch { return { ok: false } }
           }
           case 'account.use': {
-            // 切当前账号：后端会把会话和模型目录一起丢掉，下一轮就走新账号。
             const accountId = typeof body.accountId === 'string' ? body.accountId : ''
             if (accountId === '') return { ok: false }
             try {
@@ -4149,7 +3767,6 @@ function sameChannelTransport(left, right) {
           }
           case 'account.delete': {
             const accountId = typeof body.accountId === 'string' ? body.accountId : ''
-            // 没有 accountId 的老界面按「整条渠道登出」处理。
             if (accountId === '') return post('/meooweb/logout', {}, 25_000)
             try {
               return await post('/meooweb/accounts/remove', { accountId }, 45_000)
@@ -4159,7 +3776,6 @@ function sameChannelTransport(left, right) {
             }
           }
           case 'account.create': {
-            // 贴凭据就是「建账号」：文本进 /accounts/create，落盘后立刻验一次目录。
             const text = typeof body.text === 'string' ? body.text : ''
             if (text.trim() === '') return { ok: false, needsText: true }
             let reply
@@ -4167,7 +3783,7 @@ function sameChannelTransport(left, right) {
               reply = await post('/meooweb/accounts/create', { text }, 120_000)
             } catch (error) {
               if (!isMissingRoute(error)) throw error
-              // 老宿主没有这条路由：退回 /meooweb/login（等价，只是不返账号行）。
+// 老宿主没有这条路由：退回 /meooweb/login（等价，只是不返账号行）。
               reply = await post('/meooweb/login', { text }, 120_000)
             }
             return {
@@ -4181,9 +3797,7 @@ function sameChannelTransport(left, right) {
             if (data?.signedIn === true) return { done: true, success: true, login: '秒悟' }
             return { done: false }
           }
-          // 登录窗：拉起系统浏览器真登录一次，登录态落进插件自己的 profile 分区。
-          // 不带 accountId = 添加新账号（宿主会先清 staging）；带 = 重登这个账号。
-          // 宿主那条路由要等用户登完（最长 5 分钟），这里超时给到 6 分钟。
+// 宿主那条路由要等用户登完（最长 5 分钟），这里超时给到 6 分钟。
           case 'login.window': {
             const accountId = typeof body.accountId === 'string' ? body.accountId : ''
             const clear = body.clear !== false
@@ -4196,8 +3810,7 @@ function sameChannelTransport(left, right) {
             }
             return reply ?? { ok: false, error: '登录窗没有回话' }
           }
-          // 有没有可用的系统浏览器：没有就别摆「开登录窗」这颗按钮。
-          // 老宿主没这条路由时当作「不能开」，界面就只剩手贴这一条路。
+// 老宿主没这条路由时当作「不能开」，界面就只剩手贴这一条路。
           case 'login.available': {
             try {
               const data = await api('/meooweb/login-available', { timeout: 15_000 })
@@ -4207,14 +3820,11 @@ function sameChannelTransport(left, right) {
               throw error
             }
           }
-          // A 路的凭据面（官方接口那块）。四条都很轻：status 只读文件，
-          // set 会真问一次 capabilities（验过才写），auto 用网页 cookie 现建一把。
           case 'apikey.status': {
             try {
               return await api('/meooweb/apikey', { timeout: 20_000 })
             } catch (error) {
-              // 老宿主没这条路由：当作「这把 key 不存在」，卡片照样能用输入框，
-              // 只是保存会失败并给出原因，而不是整块区域消失。
+// 只是保存会失败并给出原因，而不是整块区域消失。
               if (isMissingRoute(error)) return { has: false, prefix: '', length: 0, path: '', unsupported: 'apikey.status' }
               throw error
             }
@@ -4240,8 +3850,7 @@ function sameChannelTransport(left, right) {
               throw error
             }
           }
-          // 每日登录积分（秒悟每天那 2000 分）。老宿主没有这三条路由：state 回
-          // supported:false（卡片整块不渲染），run 回 unsupported（不会被当成错误）。
+// 每日登录积分（秒悟每天那 2000 分）。老宿主没有这三条路由：state 回
           case 'dailyLogin.state': {
             try {
               return await api('/meooweb/daily-login', { timeout: 20_000 })
@@ -4276,7 +3885,6 @@ function sameChannelTransport(left, right) {
       call.transport = () => MEOOWEB_TRANSPORT
       return call
     }
-
     function useChannelRpc(ctx) {
       const ctxRef = useRef(ctx)
       ctxRef.current = ctx
@@ -4304,12 +3912,7 @@ function sameChannelTransport(left, right) {
         const timer = setInterval(check, 500)
         return () => { alive = false; clearInterval(timer) }
       }, [readTransport])
-      // Context wrappers do not invalidate readers; actual transport replacement does.
-      // 宿主可能把处理结果再包一层 `{ok, value}`，这里统一剥到底，
-      // 让调用方永远拿到 handler 的返回体。
-      // 面板里那句光秃秃的「rpc-failed」什么都说明不了：信封是 {ok:false} 但
-      // error 里既没有 message 也没有 code。把信封的键名带进文案，至少能看出
-      // 是哪一层返回的空错误（渠道包 / 宿主桥 / 浏览器侧 rpc）。
+// 宿主可能把处理结果再包一层 `{ok, value}`，这里统一剥到底
       const describeEnvelope = value => {
         try {
           const keys = value === null || typeof value !== 'object' ? String(value) : Object.keys(value).join(',')
@@ -4320,10 +3923,6 @@ function sameChannelTransport(left, right) {
           return 'rpc-failed'
         }
       }
-      // 业务结果自己也可能带 `ok` 字段：account.test / degrade.test 失败时回的是
-      // {accountId, modelId, ok:false, message}，把它当信封错误抛出去，真实原因
-      // 就被换成了一串键名（用户看到的就是「操作失败：rpc-failed（{accountId,…}）」）。
-      // 真正的 RPC 信封错误一定带 error 对象（或至少 code），用它来区分。
       const isRpcFailure = value => value !== null && typeof value === 'object' && value.ok === false &&
         (value.error !== undefined || value.code !== undefined)
       const unwrapEnvelope = value => {
@@ -4337,9 +3936,7 @@ function sameChannelTransport(left, right) {
         }
         return current
       }
-      // 兜底通道：直接用同源 fetch 打 pack 自己注册的 HTTP 端点。
-      // 桌面宿主里 connection 服务有时不可见（或 rpc 不是可调用形态），
-      // 但端点本身是 HTTP 的，浏览器自带 cookie，走这条路同样能拿到数据。
+// 桌面宿主里 connection 服务有时不可见（或 rpc 不是可调用形态），
       const envelopeRpc = useCallback(async (method, payload, timeoutMs = 60_000) => {
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -4369,8 +3966,7 @@ function sameChannelTransport(left, right) {
         } finally { clearTimeout(timer) }
       }, [])
       const rpc = useCallback(async (method, payload, timeoutMs = 60_000) => {
-        // ① 插件宿主侧的进程内桥：桌面端浏览器侧的 connection.rpc 会挂起不回，
-        //    但宿主自己还能发同一个调用，由 /api/get-it-for-free/rpc 转一手。
+// ① 插件宿主侧的进程内桥：桌面端浏览器侧的 connection.rpc 会挂起不回
         try {
           const bridged = await post('/rpc', { method, payload }, timeoutMs)
           if (bridged?.ok === false) throw new Error(bridged.error ?? 'bridge-failed')
@@ -4391,7 +3987,6 @@ function sameChannelTransport(left, right) {
           lastTransportKind = 'rpc'
           return result
         } catch (error) {
-          // 只在「根本没有 rpc 通道」时回退，避免把有副作用的调用重放两次。
           const reason = String(error?.message ?? error)
           if (reason === 'no-connection' || /no connection|not provided|not registered|undefined is not a function/i.test(reason)) {
             lastTransportKind = 'http'
@@ -4403,7 +3998,6 @@ function sameChannelTransport(left, right) {
       rpc.transport = readTransport
       return { available: true, rpc }
     }
-
     let lastTransportKind = '?'
     let lastRaw = ''
     let diagMounts = 0
@@ -4411,40 +4005,28 @@ function sameChannelTransport(left, right) {
     function closeLoginPopup(popup) {
       try { if (popup && !popup.closed) popup.close() } catch { /* best effort */ }
     }
-
-    /** Human text for a millisecond timestamp, or the long-lived marker. */
     function expiryText(entry, t) {
       if (!Number.isFinite(entry?.expiresAt) || entry.expiresAt <= 0) return t('chan.expires.never')
       return ago(entry.expiresAt, t.locale)
     }
-
     function ChannelCard(props) {
-      // autoLogin / onAutoSettled：渠道页底部 chip 点「未接入」的渠道时会临时把
-      // 这张卡摆进网格，进来直接走同一条登录路径；登录收尾再让页面把临时卡撤掉。
       const { channel, status, rpc, t, onError, onChanged, onRemove, autoLogin = false, onAutoSettled } = props
-      // 账号区默认展开。折叠着的时候，每行账号的「测试 / 刷新 / 停用 / 删除」全被
-      // 藏在里面，用起来就像这个渠道根本没有测试按钮——用户就是这么报的。
+// 账号区默认展开。折叠着的时候，每行账号的「测试 / 刷新 / 停用 / 删除」全被
       const [open, setOpen] = useState('accounts')
-      // 官方接口那块单独一个折叠位：展开它不该把账号列表收起来，所以不复用 open。
       const [apiKeyOpen, setApiKeyOpen] = useState(false)
       const [accounts, setAccounts] = useState(undefined)
       const [models, setModels] = useState(undefined)
       const [credits, setCredits] = useState(undefined)
-      // 实时积分：每个账号的剩余余额（credits.balances），卡片汇总 + 账号行
-      // 逐条展示；随账号列表与领积分动作刷新，另有一个慢轮询兜底。
       const [balances, setBalances] = useState(undefined)
       const [busy, setBusy] = useState('')
       const [notice, setNotice] = useState('')
-      // 「模型目录已刷新」是一次性回执：它描述的是刚刚发生的一次动作，留在卡片上
-      // 会一直冒充当前状态。其它 setNotice 文案（登录失败、领取结果）要等用户读完，
-      // 所以自动清除只挂在刷新成功这一条上，不动共用的 setNotice。
       const noticeTimer = useRef(null)
       const flashNotice = useCallback(text => {
         setNotice(text)
         if (noticeTimer.current !== null) clearTimeout(noticeTimer.current)
         noticeTimer.current = setTimeout(() => {
           noticeTimer.current = null
-          // 只清自己写的那句：期间若被别的文案覆盖，不能把别人的话删掉。
+// 只清自己写的那句：期间若被别的文案覆盖，不能把别人的话删掉。
           setNotice(current => current === text ? '' : current)
         }, 4000)
       }, [])
@@ -4452,8 +4034,7 @@ function sameChannelTransport(left, right) {
         if (noticeTimer.current !== null) { clearTimeout(noticeTimer.current); noticeTimer.current = null }
       }, [])
       const [login, setLogin] = useState(null)
-      // 秒悟「官方接口」那块的状态（A 路的 API Key）。只在 meoo-web 那张卡上渲染，
-      // 但 hooks 不能写在条件里，所以状态挂在这张卡上，拉取按 channel.id 自己收手。
+// 但 hooks 不能写在条件里，所以状态挂在这张卡上，拉取按 channel.id 自己收手。
       const [apiKeyState, setApiKeyState] = useState(undefined)
       const [apiKeyText, setApiKeyText] = useState('')
       const [apiKeyNote, setApiKeyNote] = useState('')
@@ -4467,8 +4048,7 @@ function sameChannelTransport(left, right) {
           .catch(() => { if (alive) setApiKeyState({ has: false, prefix: '', length: 0, path: '', error: '' }) })
         return () => { alive = false }
       }, [channel.id, rpc])
-      // 三条动作共用一条通道：保存 / 用登录态自动生成 / 清除。失败一律落在输入框
-      // 下面那句人话里（宿主已经翻好了），不弹「操作失败」把理由吞掉。
+// 下面那句人话里（宿主已经翻好了），不弹「操作失败」把理由吞掉。
       const runApiKeyAction = useCallback(async (action, payload) => {
         if (apiKeyBusy !== '') return
         setApiKeyBusy(action); setApiKeyNote('')
@@ -4491,8 +4071,7 @@ function sameChannelTransport(left, right) {
           setApiKeyNote(t('chan.meooweb.apikey.failed').replace('{reason}', String(error?.message ?? error).slice(0, 160)))
         } finally { setApiKeyBusy('') }
       }, [apiKeyBusy, rpc, channel.id, t, onChanged])
-      // 每日登录积分那一行：只在 meoo-web 上取状态。宿主没有这件事时 supported:false，
-      // 那一行由 DailyLoginRow 自己返回 null（整块不渲染），这里不做任何报错。
+// 每日登录积分那一行：只在 meoo-web 上取状态。宿主没有这件事时 supported:false，
       const [daily, setDaily] = useState(undefined)
       const [dailyBusy, setDailyBusy] = useState('')
       useEffect(() => {
@@ -4504,14 +4083,12 @@ function sameChannelTransport(left, right) {
           .catch(() => { if (alive) setDaily({ supported: false, auto: false, last: null }) })
         return () => { alive = false }
       }, [channel.id, rpc])
-      // 领完就地改那一行：不重拉整页、也不触发全局刷新 —— 变的只有 last 与 today，
-      // 卡片上别的一句话都不该跟着动。
       const runDailyLogin = useCallback(async () => {
         if (dailyBusy !== '') return
         setDailyBusy('run')
         try {
           const value = await rpc('dailyLogin.run', { provider: channel.id }, 120_000)
-          // 老宿主：方法缺失。整行收起，不留一句「操作失败」。
+// 老宿主：方法缺失。整行收起，不留一句「操作失败」。
           if (value?.unsupported === true) { setDaily({ supported: false, auto: false, last: null }); return }
           setDaily(current => ({
             ...(current ?? { supported: true, auto: false, amount: 2000 }),
@@ -4526,8 +4103,7 @@ function sameChannelTransport(left, right) {
           }))
         } finally { setDailyBusy('') }
       }, [dailyBusy, rpc, channel.id])
-      // 自动领取开关：写 state.dailyLoginAuto（provider 落盘）。成功就地改开关与那一行；
-      // 只有真写失败才冒到卡片顶上的错误条 —— 老宿主缺方法算 unsupported，不算失败。
+// 只有真写失败才冒到卡片顶上的错误条 —— 老宿主缺方法算 unsupported，不算失败。
       const toggleDailyAuto = useCallback(async enabled => {
         if (dailyBusy !== '') return
         setDailyBusy('auto')
@@ -4538,8 +4114,7 @@ function sameChannelTransport(left, right) {
           else setDaily(current => ({ ...(current ?? {}), auto: value?.auto === true }))
         } catch (error) { onError(channel, error) } finally { setDailyBusy('') }
       }, [dailyBusy, rpc, channel.id, channel, onError])
-      // 降智测试：让这个模型在极简模式（不调任何工具）下用 ASCII 画「测试」两个字。
-      // 不看它嘴上说自己是什么，看它到底能不能照着简单指令动手。
+// 不看它嘴上说自己是什么，看它到底能不能照着简单指令动手。
       const [degrade, setDegrade] = useState(null)
       const runDegrade = useCallback(async (model) => {
         const name = model.name ?? model.id
@@ -4558,21 +4133,15 @@ function sameChannelTransport(left, right) {
       const balanceGeneration = useRef(0)
       const claimPending = useRef(false)
       const creditCapability = CHANNEL_CREDITS[channel.id]
-      // 端点选择器已经删掉：zcode 一律走国内 bigmodel 端点，不再读写偏好。
       const zcodeProvider = 'bigmodel'
       const loginAttempt = useRef(null)
       const balanceLabel = creditCapability?.unit === 'tokens' ? t('chan.credits.tokens')
         : creditCapability?.unit === 'dollars' ? t('chan.credits.dollars')
           : creditCapability?.quota ? t('chan.credits.quota') : t('chan.credits.left')
-
       const accountsCount = status?.accounts?.total ?? 0
       const enabledCount = status?.accounts?.enabled ?? 0
       const modelsTotal = status?.models?.total ?? 0
       const modelsOff = status?.models?.disabled ?? 0
-      // `/channels` 里的 models.total 是**黑名单条数**（不是渠道目录里的模型总数），
-      // 拿它算比例会得到「全关 0/7、开一个变 0/6」这种越开越小的怪数字。真正的
-      // 目录要问 model.list（它返回完整模型表，每个带 disabled 标记），所以卡片
-      // 自己拉一次目录来算「已启用/总数」；还没拿到时显示省略号，不显示错的数。
       const catalogue = Array.isArray(models) ? models : models === null ? null : undefined
       const catalogueTotal = Array.isArray(catalogue) ? catalogue.length : undefined
       const catalogueOn = Array.isArray(catalogue) ? catalogue.filter(row => row?.disabled !== true).length : undefined
@@ -4580,15 +4149,10 @@ function sameChannelTransport(left, right) {
         ? (catalogueTotal === 0 ? '—' : `${catalogueOn}/${catalogueTotal}`)
         : modelsTotal > 0 ? `${modelsTotal - modelsOff}/${modelsTotal}` : '…'
       const connected = enabledCount > 0
-      // 「有账号」优先于「被关闭」：账号池里还有启用的账号就是已接入。
-      // 反过来，「已关闭」只由账号决定（有账号且全部停用）——与模型开关无关。
-      // 判据直接从这里算，不再读 status.closed：宿主 REST 与兜底 RPC 两条取数
-      // 路径对 closed 的口径历史上并不一致（前者按账号、后者按模型全关），
-      // 只认一个来源才能保证文案、圆点、置灰永远同源。
+// 判据直接从这里算，不再读 status.closed：宿主 REST 与兜底 RPC 两条取数
       const closedByAccounts = accountsCount > 0 && enabledCount === 0
       const chanState = connected ? 'on' : closedByAccounts ? 'off' : 'idle'
       const stateText = connected ? t('chan.state.on') : closedByAccounts ? t('chan.state.closed') : t('chan.state.off')
-
       const loadAccounts = useCallback(async () => {
         try {
           const value = await rpc('account.list', { provider: channel.id })
@@ -4601,10 +4165,6 @@ function sameChannelTransport(left, right) {
             const stamp = AUTO_MODEL_REFRESH.get(channel.id) ?? 0
             if (Date.now() - stamp > AUTO_MODEL_REFRESH_MS) {
               AUTO_MODEL_REFRESH.set(channel.id, Date.now())
-              // 这里的静默是**只给自动刷新**用的：TTL 到期顺带换一次目录，失败就沿用
-              // 旧目录，不拿一个后台动作去弹红盖住页面。手点「刷新模型」走按钮自己的
-              // onClick（先 await rpc('model.refresh')，出错直接 onError），不经过这支
-              // catch —— 所以这里吞不掉用户主动发起的失败。
               try { await rpc('model.refresh', { provider: channel.id }, 60_000) } catch { /* keep old catalog */ }
             }
           }
@@ -4648,9 +4208,6 @@ function sameChannelTransport(left, right) {
         void loadBalances()
         return () => { balanceGeneration.current++; balancePending.current = null }
       }, [loadBalances])
-      // A slow heartbeat keeps the numbers honest while the page sits open:
-      // balances move whenever a model is used elsewhere, and a stale credit
-      // count reads as "I have more quota than I do".
       useEffect(() => {
         if (!CHANNEL_CREDITS[channel.id]) return undefined
         const timer = setInterval(() => { void loadBalances() }, 90_000)
@@ -4663,10 +4220,6 @@ function sameChannelTransport(left, right) {
       const balancesTotal = (balances ?? []).reduce((sum, row) => sum + (Number.isFinite(row.balance?.total) ? row.balance.total : 0), 0)
       const balancesKnown = (balances ?? []).some(row => Number.isFinite(row.balance?.total))
       const balanceFailures = (balances ?? []).filter(row => row.error || !Number.isFinite(row.balance?.total)).length
-
-      // Refetch what is on screen whenever the pack reports a change for this
-      // channel: an account added in another tab, a completed background login,
-      // a claim that moved the numbers.
       useEffect(() => {
         const onEvent = () => {
           if (open === 'accounts') { void loadAccounts(); void loadCredits() }
@@ -4676,30 +4229,22 @@ function sameChannelTransport(left, right) {
         window.addEventListener('ofm:channels', onEvent)
         return () => window.removeEventListener('ofm:channels', onEvent)
       }, [open, loadAccounts, loadModels, loadCredits, loadBalances])
-
-      // 卡片不展开也要显示模型比例，所以进页面就把目录拉一次（本地 RPC，很快）。
       useEffect(() => {
         const timer = setTimeout(() => { void loadModels() }, 120)
         return () => clearTimeout(timer)
       }, [loadModels])
 
-      // 账号区默认是展开的，所以进页面就得把账号拉一次：只有点折叠开关的那条
-      // 路径会加载账号，光把初始状态设成展开会一直停在占位骨架上。
+// 账号区默认是展开的，所以进页面就得把账号拉一次：只有点折叠开关的那条
       useEffect(() => {
         if (open !== 'accounts') return
         if (accounts !== undefined) return
         void loadAccounts()
         void loadCredits()
       }, [open, accounts, loadAccounts, loadCredits])
-
-      // 未接入（一条账号都没有）的渠道：模型自动全部关掉。这些模型本来也选不到，
-      // 留着只会让「模型」栏里挂一堆还能点的开关，容易让人以为渠道能用。
-      // 每个挂载周期只尝试一次；失败就放弃，不重试、不刷屏。
       const autoClosed = useRef(false)
       useEffect(() => {
         if (autoClosed.current) return
-        // 必须确认渠道状态真的加载过：status 还没到时 accountsCount 也是 0，
-        // 直接判「没账号」会把有账号渠道的模型全部关掉（实测误关过 buddy/trae）。
+// 必须确认渠道状态真的加载过：status 还没到时 accountsCount 也是 0
         if (!status || !status.accounts || typeof status.accounts.total !== 'number') return
         if (!Array.isArray(catalogue) || accountsCount !== 0) return
         if (!catalogue.some(row => row?.disabled !== true)) { autoClosed.current = true; return }
@@ -4710,24 +4255,16 @@ function sameChannelTransport(left, right) {
             await loadModels()
             onChanged()
           } catch (error) {
-            // 失败也把标记留住：这类失败通常来自适配器没有目录，重试只会反复报错。
             onError(channel, error)
           }
         })()
       }, [status, catalogue, accountsCount, rpc, channel.id, loadModels, onChanged, onError])
-
       const toggle = async fold => {
         if (open === fold) { setOpen(null); return }
         setOpen(fold)
         if (fold === 'accounts') { setAccounts(undefined); await loadAccounts(); void loadCredits(); void loadBalances() }
         if (fold === 'models') { setModels(undefined); await loadModels() }
       }
-
-      // The pack's login is two-phase: `account.create` returns the URL to open
-      // *immediately* (a popup opened after a 30-second await is blocked), then
-      // the browser flow finishes in the background and `login.poll` sees the
-      // credential appear. The placeholder account is real from the first
-      // moment, so the card can poll against it.
       useEffect(() => {
         if (loginAttempt.current?.cancelled) {
           loginAttempt.current = null
@@ -4747,8 +4284,6 @@ function sameChannelTransport(left, right) {
         setBusy(value => value === 'add' ? '' : value)
       }, [rpc])
       const startLogin = async () => {
-        // 浏览器登录窗：插件自己开一个干净窗口，人在里面登一次就行，不碰 Cookie。
-        // 已经登录着也要开：这里是「再加一个账号」，不是「重新登录」。
         if (channel.login === 'window') {
           if (busy !== '') return
           setBusy('add'); setNotice(t('chan.login.window')); setOpen('accounts')
@@ -4771,7 +4306,6 @@ function sameChannelTransport(left, right) {
         const current = () => !attempt.cancelled && sameChannelTransport(attempt.transport, channelTransport(rpc))
         loginAttempt.current = attempt
         setBusy('add'); setNotice('')
-        // Reserve inside the click; a delayed RPC would lose transient activation.
         try {
           attempt.popup = window.open('about:blank', '_blank')
           if (attempt.popup) attempt.popup.opener = null
@@ -4817,9 +4351,6 @@ function sameChannelTransport(left, right) {
           }
         }
       }
-
-      // 渠道页底部点「未接入」的 chip 时，这张卡是临时摆进网格的：进来立刻走一次
-      // 上面那条登录路径（不另写一套登录逻辑），收尾之后让页面把临时卡撤掉。
       const autoRan = useRef(false)
       const autoRunning = useRef(false)
       const autoSettled = useRef(false)
@@ -4828,23 +4359,17 @@ function sameChannelTransport(left, right) {
         if (autoLogin !== true || autoRan.current) return
         autoRan.current = true
         autoRunning.current = true
-        // startLogin 自己会弹窗、报错、写 notice，这里只负责等它落地。
         Promise.resolve()
           .then(() => startLogin())
           .catch(() => { /* 失败原因已由 startLogin 走 onError */ })
           .finally(() => { autoRunning.current = false; setAutoTick(value => value + 1) })
-        // 只认第一次 autoLogin=true；startLogin 每次渲染都是新函数，不能进依赖。
+// 只认第一次 autoLogin=true；startLogin 每次渲染都是新函数，不能进依赖。
       }, [autoLogin])
       useEffect(() => {
         if (autoRan.current !== true || autoSettled.current || typeof onAutoSettled !== 'function') return
-        // 登录面板还开着：等用户自己取消或等轮询收尾，别把卡撤在半路上。
         if (login !== null) return
         if (autoRunning.current || busy === 'add') return
-        // 已经接上了：这张卡此刻已经由主网格按「有账号」重排进去了，临时卡当场撤掉，
-        // 不留两张同名卡。判断条件与主网格挑卡的条件同一个，不会撤早了。
         if ((status?.accounts?.enabled ?? 0) > 0) { autoSettled.current = true; onAutoSettled(); return }
-        // 失败或用户取消：稍等一下再撤，给页面那边的账号重读留个时间差，
-        // 免得刚接上的那一瞬间先空白一下。
         const timer = setTimeout(() => {
           if (autoSettled.current) return
           autoSettled.current = true
@@ -4852,9 +4377,6 @@ function sameChannelTransport(left, right) {
         }, 1200)
         return () => clearTimeout(timer)
       }, [login, busy, status, autoTick, onAutoSettled])
-
-      // Poll the placeholder until its credential lands. Ten minutes matches the
-      // window the pack keeps a pending login link alive for.
       useEffect(() => {
         if (login === null) return undefined
         let alive = true
@@ -4885,12 +4407,10 @@ function sameChannelTransport(left, right) {
         }, 3000)
         return () => { alive = false; clearInterval(timer) }
       }, [login, rpc, channel.id, t, onChanged, loadAccounts, loadCredits, loadBalances])
-
       const accountAction = async (key, accountId, fn) => {
         setBusy(key); setNotice('')
         try { await fn() } catch (error) { onError(channel, error) } finally { setBusy('') }
       }
-
       const setAllModels = async disabled => {
         if (busy !== '' || modelBatchPending.current || !rpc || !models?.length) return
         modelBatchPending.current = true
@@ -4902,7 +4422,6 @@ function sameChannelTransport(left, right) {
           })
         } finally { modelBatchPending.current = false }
       }
-
       const removeAccount = async accountId => {
         const entry = (accounts ?? []).find(row => row.id === accountId)
         if (typeof window !== 'undefined' && typeof window.confirm === 'function'
@@ -4912,7 +4431,6 @@ function sameChannelTransport(left, right) {
           onChanged(); await loadAccounts(); void loadBalances(true)
         })
       }
-
       const claim = async () => {
         if (!creditCapability?.claim || busy !== '' || claimPending.current) return
         claimPending.current = true
@@ -4923,8 +4441,7 @@ function sameChannelTransport(left, right) {
           const claimed = Number(summary?.claimed ?? 0)
           const credit = Number(summary?.totalCredit ?? 0)
           const failed = (value?.results ?? []).filter(row => row.outcome?.kind === 'failed')
-          // 官方政策取消资格（qoder 体验版 2026-11-19 起）不是失败也不是「没活动」，
-          // 单独一档把原因说清，别让用户照着空文案反复点重试。
+// 官方政策取消资格（qoder 体验版 2026-11-19 起）不是失败也不是「没活动」，
           const ineligible = (value?.results ?? []).filter(row => row.outcome?.kind === 'ineligible')
           const successText = t('chan.claim.result').replace('{count}', String(claimed)).replace('{credit}', String(credit))
           const failureText = t('chan.claim.failed').replace('{reason}', failed.map(row => row.outcome.message).join('；'))
@@ -4937,9 +4454,7 @@ function sameChannelTransport(left, right) {
           void loadCredits(); void loadBalances(true)
         } catch (error) { onError(channel, error) } finally { claimPending.current = false; setBusy('') }
       }
-
       const creditFor = accountId => (credits ?? []).find(row => row.accountId === accountId)?.status ?? null
-
       const card = h('article', {
         className: `ofm_chan ofm_glass${chanState === 'off' ? ' off' : ''}`,
         'data-state': chanState,
@@ -4952,7 +4467,6 @@ function sameChannelTransport(left, right) {
           h('span', { className: 'ofm_chanstate' },
             h('span', { className: `ofm_dot ${connected ? 'ok' : closedByAccounts ? 'err' : ''}` }),
             stateText),
-          // 收起来 ≠ 移除账号：点它只是把这张卡从这一页挪走，底部「＋」能加回来。
           typeof onRemove === 'function'
             ? h('button', {
               type: 'button',
@@ -4989,13 +4503,9 @@ function sameChannelTransport(left, right) {
             type: 'button', className: 'ofm_btn ghost', disabled: busy !== '' || !rpc,
             'aria-busy': busy === 'refreshModels' ? 'true' : undefined,
             onClick: async () => {
-              // 上一轮的回执先撤掉：这次点了，旧结论就不该再挂在按钮旁边。
               setBusy('refreshModels')
               setNotice('')
               try {
-                // 先清宿主的进程内目录缓存，再重拉：只调 model.list 拿到的还是旧缓存。
-                // 这里必须 await 且不能 catch —— 刷新失败要冒到下面走 onError 弹红，
-                // 否则「点了没反应」会变成「点了说已刷新，目录却没变」。
                 await rpc('model.refresh', { provider: channel.id }, 60_000)
                 await loadModels()
                 flashNotice(t('chan.models.refreshed'))
@@ -5013,8 +4523,6 @@ function sameChannelTransport(left, right) {
             h('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' }, h('path', { d: 'M3 1.5l6 4.5-6 4.5z' })),
             t('chan.fold.models'), models === undefined ? null : ` (${models.length})`)),
         channel.id === 'meoo-web' ? h('div', { className: 'ofm_apikey' },
-          // 这一栏默认收起：卡片上已经有账号区、模型区、积分、每日登录，再摊开一整块
-          // 输入框就太长了。收起时这一行仍然写清「配没配 / 前缀几位」，点了才展开。
           h('button', {
             type: 'button',
             className: 'ofm_apikeyhead ofm_foldtoggle',
@@ -5081,8 +4589,6 @@ function sameChannelTransport(left, right) {
               : h('div', { className: 'ofm_acctlist' }, accounts.map(row => {
                 const credit = creditFor(row.id)
                 const pending = row.refreshable !== true && !Number.isFinite(row.expiresAt)
-                // row.active 只有多账号渠道（千问办公）会给：undefined 表示这条渠道
-                // 没有「当前账号」这个概念，别给它凭空加标记。
                 const multi = row.active !== undefined
                 return h('div', { className: 'ofm_acct' + (pending ? ' pending' : '') + (multi && row.active ? ' current' : ''), key: row.id },
                   h('span', { className: 'ofm_acctname', title: row.nickname ?? row.id }, row.nickname ?? row.id),
@@ -5095,20 +4601,15 @@ function sameChannelTransport(left, right) {
                     }),
                   }, t('chan.act.use')) : null,
                   h('span', { className: 'ofm_acctmeta' }, row.enabled === false ? t('chan.disabled') : t('chan.enabled'), ' · ', expiryText(row, t)),
-                  // 上游判死（cookie 过期 / 换了设备）的账号标红，并说明要做什么。
-                  // 只有授权类失败才会被标死，断网、超时、5xx 都不算。
+// 只有授权类失败才会被标死，断网、超时、5xx 都不算。
                   row.dead === true ? h('span', {
                     className: 'ofm_tagpill dead',
                     title: typeof row.deadReason === 'string' ? row.deadReason : '',
                   }, t('chan.acct.dead')) : null,
-                  // 有的渠道只回「今天签过」不回数额（TRAE / LobsterAI / ZCode 的
-                  // 状态端点都可能是 0 或不给数）。此时只显示「今日已领」，
-                  // 不要拼出「今日已领 0」这种看着像没领到的字样。
                   credit?.todayCheckedIn === true ? h('span', { className: 'ofm_creditbadge' },
                     Number.isFinite(credit.todayCredit) && credit.todayCredit > 0
                       ? t('chan.credit.today').replace('{credit}', String(credit.todayCredit))
                       : t('chan.credit.todayPlain')) : null,
-                  // 官方政策取消资格：灰牌＋原话 tooltip，和「今日已领」区分开。
                   credit?.ineligible === true ? h('span', {
                     className: 'ofm_tagpill',
                     title: typeof credit.message === 'string' ? credit.message : '',
@@ -5128,12 +4629,10 @@ function sameChannelTransport(left, right) {
                       `${balanceLabel} ${reading}`)
                   })(),
                   h('span', { className: 'ofm_acctacts' },
-                    // 判死的账号才摆「重登」：开它自己的 profile 分区，人在窗口里登一次就修好。
                     row.dead === true ? h('button', {
                       type: 'button', className: 'ofm_minibtn', disabled: busy !== '' || !rpc,
                       onClick: () => accountAction('relogin:' + row.id, row.id, async () => {
-                        // 登录窗最长要等 5 分钟，这期间得有一句话说明在等什么，
-                        // 否则按钮只是变灰，用户以为点坏了。
+// 否则按钮只是变灰，用户以为点坏了。
                         setNotice(t('chan.login.window'))
                         const value = await rpc('login.window', { accountId: row.id, clear: true }, 360_000)
                         if (value?.ok !== true) throw new Error(String(value?.error ?? '登录窗没完成'))
@@ -5144,8 +4643,6 @@ function sameChannelTransport(left, right) {
                       type: 'button', className: 'ofm_minibtn', disabled: busy !== '' || !rpc,
                       onClick: () => accountAction('test:' + row.id, row.id, async () => {
                         const value = await rpc('account.test', { accountId: row.id }, 90_000)
-                        // testAccount 回的字段叫 message；这里原来读 error，于是每次
-                        // 失败都只剩一句没有理由的「操作失败」，把真实原因吞掉了。
                         const reason = value?.message ?? value?.error ?? ''
                         setNotice(value?.ok === false
                           ? t('chan.test.failed').replace('{reason}', reason)
@@ -5195,20 +4692,13 @@ function sameChannelTransport(left, right) {
               },
                 h('span', { className: 'ofm_id', title: model.id }, model.name ?? model.id),
                 model.isFree === true ? h('span', { className: 'ofm_tagpill free' }, t('chan.model.free')) : null,
-                // 路标记：Kimi / GLM 走网页 cookie 通道，其余走开放平台 Agent API。
-                // 只有秒悟的目录行带 route，别的渠道不会凭空多出一个标记。
                 model.route === 'cookie' ? h('span', { className: 'ofm_tagpill' }, t('chan.meooweb.route.web'))
                   : model.route === 'agent' ? h('span', { className: 'ofm_tagpill' }, t('chan.meooweb.route.api')) : null,
                 model.dead === true ? h('span', { className: 'ofm_tagpill dead' }, t('chan.model.dead')) : null,
-                // 「上游今天判定这个账号无权调用该模型」。与「已下架」分开：这不是模型没了，
-                // 是租户侧的授权还没开（或这个号没被授权）；明天会重新判一次。
-                // 只标不关 —— 用户自己关掉的模型是另一件事（disabled）。
                 typeof model.forbiddenReason === 'string' && model.forbiddenReason !== ''
                   ? h('span', { className: 'ofm_tagpill dead', title: model.forbiddenReason }, t('chan.model.forbidden'))
                   : null,
-                // 上游把这条标成 `enable: false`：这个账号当前用不了（千问办公实测
-                // 就是免费额度耗尽，三个号一起回 402）。照样列出、只标不关 ——
-                // 额度恢复后上游自己会改回 true。
+// 上游把这条标成 `enable: false`：这个账号当前用不了（千问办公实测
                 model.quotaBlocked === true
                   ? h('span', { className: 'ofm_tagpill dead', title: t('chan.model.quotaBlockedHint') }, t('chan.model.quotaBlocked'))
                   : null,
@@ -5226,7 +4716,6 @@ function sameChannelTransport(left, right) {
                     await loadModels(); onChanged()
                   }),
                 }, model.dead === true ? t('chan.model.restore') : model.disabled === true ? t('chan.model.on') : t('chan.model.off'))))))) : null)
-
       const modal = login === null ? null
         : h('div', { className: 'ofm_scrim' },
         h('div', { className: 'ofm_modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('chan.login.title').replace('{name}', channel.name) },
@@ -5239,7 +4728,6 @@ function sameChannelTransport(left, right) {
           h('div', { className: 'ofm_modalfoot' },
             login.url === '' ? null : h('a', { className: 'ofm_btn primary', href: login.url, target: '_blank', rel: 'noreferrer noopener' }, t('chan.login.open')),
             h('button', { type: 'button', className: 'ofm_btn ghost', onClick: () => setLogin(null) }, t('chan.login.cancel')))))
-
       const degradeModal = degrade === null ? null : h('div', { className: 'ofm_scrim' },
         h('div', { className: 'ofm_modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('chan.degrade.title').replace('{name}', degrade.name ?? '') },
           h('div', { className: 'ofm_modalhead' }, t('chan.degrade.title').replace('{name}', degrade.name ?? '')),
@@ -5263,39 +4751,13 @@ function sameChannelTransport(left, right) {
               onClick: () => { void runDegrade({ id: degrade.modelId, name: degrade.name }) },
             }, t('chan.degrade.retry')),
             h('button', { type: 'button', className: 'ofm_btn ghost', onClick: () => setDegrade(null) }, t('chan.degrade.close')))))
-
       return h(Fragment, null, card, modal, degradeModal)
     }
 
-
-    /**
-     * The MiMo lane's card.
-     *
-     * MiMo has no account pool: its credential is the cookie the Xiaomi MiMo
-     * desktop app already holds, so there is nothing to add or remove here and
-     * nothing to sign in through. The card therefore shows only what the lane
-     * can answer on its own — whether a desktop session was found, how much of
-     * the daily allowance is left, and how many models the gateway advertises.
-     */
-    /**
-     * 本机 API 网关（OpenAI 兼容）的卡片。
-     *
-     * 后端一直有这个网关（`vendor/channel-pack/src/openai-gateway/`）：第一次启用
-     * 就自动生成密钥（`~/.dsh/openai-gateway/api-key`，权限 0600），模型清单来自
-     * 各渠道适配器的目录，`/v1/models`、`/v1/chat/completions`、`/v1/responses`
-     * 三条路由都在。缺的从来只是这一块面板——没有它，开关没人点，8326 从没监听，
-     * 「九个渠道九个账号合成一个 key」这件事在界面上等于不存在。
-     *
-     * 走客户端的 `rpc()`（三级回落：`/rpc` 桥 → 浏览器 connection → 直接打
-     * `/api/channel-pack`），不新增宿主路由：宿主只要多一条直调 pack 内部函数的
-     * 路径，就得导出那个处理器，而它不是模块顶层函数（导出会让整包加载失败）。
-     */
+// 本机 API 网关（OpenAI 兼容）的卡片。
 
     function GatewayCard(props) {
       const { t } = props
-      // 走 pack 自己注册的 `/api/channel-pack`（客户端的 rpc() 三级回落里最后那一级），
-      // 不新增宿主路由：宿主只要多一条调用 pack 内部函数的路径，就得把 pack 的私有
-      // 处理器导出，而它在包里并不是模块顶层函数（导出会让整包加载失败）。
       const rpc = typeof props.rpc === 'function' ? props.rpc : null
       const [state, setState] = useState(undefined)
       const [busy, setBusy] = useState('')
@@ -5307,7 +4769,6 @@ function sameChannelTransport(left, right) {
         catch (error) { setState({ error: String(error?.message ?? error) }) }
       }, [rpc, t])
       useEffect(() => { void load() }, [load])
-      // 一个动作一个 busy 值：开关、换密钥、自检三条互斥，避免连点把状态写乱。
       const act = useCallback(async (method, payload, timeout) => {
         if (rpc === null) return undefined
         setBusy(method)
@@ -5328,7 +4789,6 @@ function sameChannelTransport(left, right) {
           showToast({ title: String(error?.message ?? error).slice(0, 160), body: label, tone: 'warn' })
         }
       }, [t])
-
       const info = state ?? {}
       const failure = typeof info.error === 'string' ? info.error : ''
       const enabled = info.enabled === true
@@ -5342,7 +4802,6 @@ function sameChannelTransport(left, right) {
       const models = Array.isArray(info.models) ? info.models : []
       const tone = blocked ? 'warn' : running ? 'ok' : ''
       const stateText = blocked ? t('gw.envBlocked') : running ? t('gw.running') : t('gw.stopped')
-
       return h('div', { className: `ofm_chan ofm_glass${enabled ? '' : ' off'}`, 'data-state': enabled ? 'on' : 'off' },
         h('div', { className: 'ofm_chanhead' },
           h('span', { className: 'ofm_chanid' },
@@ -5399,7 +4858,6 @@ function sameChannelTransport(left, right) {
           typeof test?.chat?.status === 'number' ? h(Pill, { tone: test.chat.status === 200 ? 'ok' : 'err' },
             `${t('gw.testChat')} HTTP ${test.chat.status}`) : null))
     }
-
     function MiMoCard(props) {
       const { t, onRemove } = props
       const [state, setState] = useState(undefined)
@@ -5450,34 +4908,44 @@ function sameChannelTransport(left, right) {
             onClick: () => { setBusy(true); void load(true).finally(() => setBusy(false)) },
           }, busy ? '…' : '刷新额度')))
     }
-
-    /**
-     * The CodeBuddy CLI lane's card.
-     *
-     * Same company, second route: instead of this plugin building HTTP requests
-     * that only pretend to be the vendor's IDE, it drives the official CLI the
-     * user already signed into. That traffic looks like any other CLI user's,
-     * which is why it lasts longer — at the cost of answering in one batch
-     * instead of streaming.
-     *
-     * Nothing here installs anything: when no CLI is found the card just says so
-     * and the route never appears in the model picker.
-     */
+    // 两家 CLI 通道共用这一张卡片：它只负责「探测 / 自检 / 开关」，厂商差异在 spec 里。
+    const CLI_SPECS = {
+      codebuddy: {
+        id: 'cli-lane',
+        title: 'CodeBuddy CLI',
+        org: '腾讯 · 官方客户端通道',
+        status: '/cli-lane/status',
+        selfTest: '/cli-lane/self-test',
+        flag: 'cliLaneEnabled',
+        accountNote: names => names.length === 0
+          ? '现在用本机 codebuddy 登录的那个账号。'
+          : `正在用 ${names.length} 个腾讯账号：${names.join('、')}。每个账号各自一份额度，请求会在它们之间轮着走；模型选择器里只列模型本身，不显示账号。`,
+        missing: '想在 DSH 里用官方客户端通道，先在终端里装好并登录 codebuddy（npm 包 @tencent-ai/codebuddy-code）。装好后这条通道会自己出现在模型选择器里，和现有渠道并存。',
+      },
+      antigravity: {
+        id: 'antigravity',
+        title: 'Antigravity CLI',
+        org: 'Google · 官方客户端通道',
+        status: '/antigravity/status',
+        selfTest: '/antigravity/self-test',
+        flag: 'antigravityEnabled',
+        accountNote: () => '用的是 agy 自己缓存的 Google 登录态；换账号在终端里重新跑一次 agy 登录即可。',
+        missing: '想在 DSH 里用反重力，先在终端里装好并登录 agy（官方安装脚本见 antigravity.google/cli）。装好后这条通道会自己出现在模型选择器里。',
+      },
+    }
     function CliLaneCard(props) {
-      const { t, onRemove } = props
+      const { t, onRemove, spec } = props
       const [state, setState] = useState(undefined)
       const [busy, setBusy] = useState(false)
       const [check, setCheck] = useState(undefined)
       const load = useCallback(async force => {
-        try { setState(await api(`/cli-lane/status${force ? '?refresh=1' : ''}`, { timeout: 25_000 })) }
+        try { setState(await api(`${spec.status}${force ? '?refresh=1' : ''}`, { timeout: 25_000 })) }
         catch (error) { setState({ installed: false, error: String(error?.message ?? error) }) }
-      }, [])
-      // 一次最小的真实请求：失败时给出的原因比「本轮运行失败」有用得多，
-      // 也不用为了看原因白花一轮对话。
+      }, [spec])
       const runCheck = useCallback(async () => {
         setCheck({ running: true })
         try {
-          const reply = await api('/cli-lane/self-test', { timeout: 120_000 })
+          const reply = await api(spec.selfTest, { timeout: 120_000 })
           setCheck({
             running: false,
             ok: reply?.ok === true,
@@ -5487,8 +4955,6 @@ function sameChannelTransport(left, right) {
           })
         } catch (error) {
           const message = String(error?.message ?? error)
-          // 只有一种情况会走到这里：后端还没跑上这段新代码（插件路由在 Host 进程里，
-          // 页面刷新换不掉它）。把「该重启」直接说在脸上，别让用户以为是 CLI 坏了。
           const stale = message.toLowerCase().includes('not found') || message.toLowerCase().includes('404')
           setCheck({
             running: false,
@@ -5496,41 +4962,39 @@ function sameChannelTransport(left, right) {
             code: 'REQUEST_FAILED',
             stale,
             message: stale
-              ? '后端跑的还是旧版插件（自检接口不存在）。要完全退出 DeepSeek Harness 再打开，只刷新这个页面不够。'
+              ? '后端跑的还是旧版插件（自检接口不存在）。要完全退出 DeepSeek 再打开，只刷新这个页面不够。'
               : message,
             durationMs: 0,
           })
         }
-      }, [])
+      }, [spec])
       useEffect(() => { void load(false) }, [load])
       const installed = state?.installed === true
       const models = Array.isArray(state?.models) ? state.models.length : 0
       const version = typeof state?.version === 'string' ? state.version : ''
       const accounts = Array.isArray(state?.accounts) ? state.accounts : []
       const nicknames = accounts.map(row => row?.nickname).filter(name => typeof name === 'string' && name !== '')
-      // CLI 车道的开关走设置页同一条 POST：关掉只是不投放模型，CLI 与账号都不动。
       const toggleEnabled = useCallback(async () => {
         const wanted = state?.enabled === false
         setBusy(true)
         try {
-          await post('/settings', { cliLaneEnabled: wanted })
+          await post('/settings', { [spec.flag]: wanted })
           await load(true)
-          showToast({ title: wanted ? '已打开 CLI 通道' : '已关闭 CLI 通道' })
+          showToast({ title: wanted ? '已打开通道' : '已关闭通道' })
         } catch (error) {
           showToast({ title: String(error?.message ?? error).slice(0, 160), tone: 'warn' })
         } finally {
           setBusy(false)
         }
-      }, [load, state])
-
+      }, [load, spec, state])
       return h('div', {
         className: `ofm_chan ofm_glass${installed ? '' : ' off'}`,
         'data-state': installed ? 'on' : 'off',
       },
         h('div', { className: 'ofm_chanhead' },
           h('span', { className: 'ofm_chanid' },
-            h('b', null, 'CodeBuddy CLI'),
-            h('span', null, '腾讯 · 官方客户端通道')),
+            h('b', null, spec.title),
+            h('span', null, spec.org)),
           h('span', { className: 'ofm_chanstate' },
             h('span', { className: `ofm_dot ${installed ? 'ok' : ''}` }),
             state === undefined ? '…' : installed ? '已找到 CLI' : '未安装'),
@@ -5540,7 +5004,7 @@ function sameChannelTransport(left, right) {
               className: 'ofm_chanclose',
               title: t('chan.hide'),
               'aria-label': t('chan.hide'),
-              onClick: () => onRemove({ id: 'cli-lane', name: 'CodeBuddy CLI' }),
+              onClick: () => onRemove({ id: spec.id, name: spec.title }),
             }, '×')
             : null),
         h('div', { className: 'ofm_chanmeta' },
@@ -5562,12 +5026,8 @@ function sameChannelTransport(left, right) {
         typeof state?.error === 'string' && state.error !== ''
           ? h('p', { className: 'ofm_note' }, `检测失败：${state.error}（刚升级完插件的话，需要重启 DSH 让后端接口生效）`)
           : installed
-            ? h('p', { className: 'ofm_note' },
-              nicknames.length === 0
-                ? '现在用本机 codebuddy 登录的那个账号。'
-                : `正在用 ${nicknames.length} 个腾讯账号：${nicknames.join('、')}。每个账号各自一份额度，请求会在它们之间轮着走；模型选择器里只列模型本身，不显示账号。`)
-            : state === undefined ? null : h('p', { className: 'ofm_note' },
-              '想在 DSH 里用官方客户端通道，先在终端里装好并登录 codebuddy（npm 包 @tencent-ai/codebuddy-code）。装好后这条通道会自己出现在模型选择器里，和现有渠道并存。'),
+            ? h('p', { className: 'ofm_note' }, spec.accountNote(nicknames))
+            : state === undefined ? null : h('p', { className: 'ofm_note' }, spec.missing),
         check !== undefined && check.running !== true
           ? h('p', { className: 'ofm_note' },
             check.ok
@@ -5589,25 +5049,11 @@ function sameChannelTransport(left, right) {
             onClick: () => { void runCheck() },
           }, check?.running === true ? '自检中…' : '自检一次')))
     }
-
-
-    /**
-     * 首次使用前的风险告知。
-     *
-     * 这是一个必须显式越过的门：主按钮是「删除该插件并退出」，只有右下角
-     * 那个几乎看不见的次要按钮表示「我知道后果，继续用」。
-     *
-     * 文案写的是**必然发生**的后果，不是编造的恐吓：这些渠道用的是厂商给
-     * 自己客户端的免费额度，用第三方插件调用本来就不在授权范围内，封号、
-     * 限流、随时断供都是这条路的固有风险。把话说死，是为了让不接受的人
-     * 现在就退出——留在这里的人，至少是知情之后自己选的。
-     */
     const RISK_LINES = [
       '官方从不支持代理链接行为，随时可判定违规并永久封禁相关账号。软件内部余额、会员权益全部清空，不会保留。',
       '同时也可能会对相关使用者进行进一步的追究（本插件完全开源，作者不负任何责任）。',
       '若在使用本插件过程中相关损失实有发生，损失应由使用者全权承担。',
     ]
-
     function RiskNotice(props) {
       const { onAccept } = props
       const [busy, setBusy] = useState(false)
@@ -5637,20 +5083,14 @@ function sameChannelTransport(left, right) {
               onClick: onAccept,
             }, '无视风险继续使用。'))))
     }
-
-    /** 被收起的渠道卡片名单：只认小写渠道 id，去重、限量。读到坏数据当「都没收起」，
-     *  免得一条脏数据把整页卡片全藏起来。 */
     function normalizeHiddenChannels(value) {
       if (!Array.isArray(value)) return []
       const ids = value.filter(id => typeof id === 'string' && /^[a-z][a-z0-9_-]{1,39}$/.test(id))
       return [...new Set(ids)].slice(0, 64)
     }
-
     function ChannelsPage(props) {
       const { t, ctx, summary } = props
       const { available, rpc } = useChannelRpc(ctx)
-      // The pack runs a daily auto check-in engine across the credit channels;
-      // this page is where it is switched and watched (usage.autoCheckin).
       const [auto, setAuto] = useState(undefined)
       const loadAuto = useCallback(async () => {
         if (!available) return
@@ -5661,7 +5101,6 @@ function sameChannelTransport(left, right) {
         try { const value = await rpc('usage.autoCheckin', { enabled: auto?.enabled !== true }, 60_000); setAuto(value?.autoCheckin ?? null) } catch { /* the status refresh tells */ }
       }
       const [statuses, setStatuses] = useState(undefined)
-      // 豆包不经过 pack，所以它那一格的计数由自己这条 REST 单独喂给 ChannelCard。
       const doubaoRpc = useMemo(() => createDoubaoRpc(), [])
       const [doubaoStatus, setDoubaoStatus] = useState(undefined)
       const loadDoubao = useCallback(async () => {
@@ -5685,7 +5124,6 @@ function sameChannelTransport(left, right) {
         }
       }, [])
       useEffect(() => { void loadDoubao() }, [loadDoubao])
-      // 千问办公同样不经 pack：计数由它自己的 /qwenwork/status 喂给同一张 ChannelCard。
       const qwenRpc = useMemo(() => createQwenWorkRpc(), [])
       const [qwenStatus, setQwenStatus] = useState(undefined)
       const loadQwen = useCallback(async () => {
@@ -5693,8 +5131,7 @@ function sameChannelTransport(left, right) {
           const data = await api('/qwenwork/status', { timeout: 30_000 })
           const signedIn = data?.signedIn === true
           const models = qwenworkModelsOf(data)
-          // 多账号：status 的 accounts 是后端 accountList() 给的真实行（不带 token）。
-          // 老宿主没有这个字段时退回「登录了就算 1 个」，别把卡片显示成 0。
+// 老宿主没有这个字段时退回「登录了就算 1 个」，别把卡片显示成 0。
           const rows = Array.isArray(data?.accounts) ? data.accounts : []
           const total = rows.length > 0 ? rows.length : (signedIn ? 1 : 0)
           const enabled = rows.length > 0 ? rows.filter(row => row?.enabled !== false).length : (signedIn ? 1 : 0)
@@ -5707,7 +5144,6 @@ function sameChannelTransport(left, right) {
         }
       }, [])
       useEffect(() => { void loadQwen() }, [loadQwen])
-      // 秒悟 · 网页版：同一张 ChannelCard，计数由 /meooweb/status 喂。
       const meooWebRpc = useMemo(() => createMeooWebRpc(), [])
       const [meooWebStatus, setMeooWebStatus] = useState(undefined)
       const loadMeooWeb = useCallback(async () => {
@@ -5715,14 +5151,12 @@ function sameChannelTransport(left, right) {
           const data = await api('/meooweb/status', { timeout: 30_000 })
           const signedIn = data?.signedIn === true
           const models = qwenworkModelsOf(data)
-          // 账号条数读后端真行；老宿主没有 accounts 字段时才退回「登录了就是 1 条」。
+// 账号条数读后端真行；老宿主没有 accounts 字段时才退回「登录了就是 1 条」。
           const accountRows = Array.isArray(data?.accounts) ? data.accounts : []
           const total = accountRows.length > 0 ? accountRows.length : (signedIn ? 1 : 0)
           const enabled = accountRows.length > 0
             ? accountRows.filter(row => row?.enabled !== false).length
             : (signedIn ? 1 : 0)
-          // signedIn/error 一起带出来：卡片「＋」要靠它判断「已经登录着就别弹粘贴框」，
-          // 也要靠 error 区分「登录有效」和「凭据被上游判死」。
           setMeooWebStatus({
             signedIn,
             error: String(data?.error ?? ''),
@@ -5730,17 +5164,12 @@ function sameChannelTransport(left, right) {
             models: { total: models.length, disabled: models.filter(model => model.disabled === true).length },
           })
         } catch {
-          // 一次取数失败（老宿主 404、网关抖动）不能把「已经登录着」擦成未登录：
-          // 那样 startLogin 会退到粘贴框，用户看到的就是「明明登录着还让我贴 Cookie」。
-          // 只有从来没拿到过状态时才写零值。
+// 一次取数失败（老宿主 404、网关抖动）不能把「已经登录着」擦成未登录：
           setMeooWebStatus(previous => previous ?? { signedIn: false, error: '', accounts: { total: 0, enabled: 0 }, models: { total: 0, disabled: 0 } })
         }
       }, [])
       useEffect(() => { void loadMeooWeb() }, [loadMeooWeb])
       const [error, setError] = useState('')
-      // 卡片右上角的「×」把这张卡从这一页收起来，底部的「＋」加回来。
-      // 名单存在插件设置里（换台机器、重开 App 都是同样的排列）；账号、令牌、
-      // 模型开关一个都不动 —— 收起一张卡不等于退出登录。
       const [hiddenChannels, setHiddenChannels] = useState(undefined)
       const [adding, setAdding] = useState(false)
       useEffect(() => {
@@ -5751,34 +5180,21 @@ function sameChannelTransport(left, right) {
         return () => { alive = false }
       }, [])
       const hidden = hiddenChannels ?? []
-      // 有账号的渠道排前面：十几个空渠道卡压在顶上，每次都得往下扒拉才找得到
-      // 自己在用的那几张。statuses 还没回来时保持原顺序，免得卡片先乱跳一遍；
-      // Array.prototype.sort 是稳定的，同组内仍是固定顺序。
       const hasAccount = row => (statuses?.[row.id]?.accounts?.enabled ?? 0) > 0
       const visibleProviders = CHANNEL_PROVIDERS
         .filter(row => !hidden.includes(row.id))
         .sort((a, b) => Number(hasAccount(b)) - Number(hasAccount(a)))
-      // 没接账号的渠道默认不占版面：渠道包自带十来个渠道，空卡跟已登录的同类
-      // 渠道（WorkBuddy 国内/国际版这种）长得一样，摆在一起就是「重复的空卡」。
-      // 它们统一收进页面底部的「＋ 添加渠道」，点一下直接去登录——想接新的随时
-      // 能接，平时不碍事。statuses 还没回来时先全摆出来，否则首屏会像卡全丢了。
+// 能接，平时不碍事。statuses 还没回来时先全摆出来，否则首屏会像卡全丢了。
       const filledProviders = statuses === undefined ? visibleProviders : visibleProviders.filter(hasAccount)
       const emptyProviders = statuses === undefined ? [] : visibleProviders.filter(row => !hasAccount(row))
-      // 点了「未接入」的 chip 之后，这张卡临时摆回网格并自动走登录；登录收尾
-      // （接上了、失败、用户取消）就把它撤掉。只存 id：账号状态一变，卡片属性
-      // 得跟着重算，存对象会把旧快照钉死。
       const [pendingLogin, setPendingLogin] = useState(null)
-      // 「＋ 添加渠道」列的是所有可收起的卡：两张固定卡 + 每个渠道。
       const hideableCards = [...FIXED_CARDS, ...CHANNEL_PROVIDERS]
       const hiddenProviders = hideableCards.filter(row => hidden.includes(row.id))
-      // 底部 chip 区把两类合成一排：被收起的（点一下放回页面）和还没接账号的
-      // （点一下直接去登录）。按 id 兜一层去重，别让同一张出现两次。
       const addCandidates = []
       for (const row of [...hiddenProviders, ...emptyProviders]) {
         if (!addCandidates.some(item => item.id === row.id)) addCandidates.push(row)
       }
-      // 登录成功后这张渠道会立刻进 filledProviders，临时卡要当场让位，否则同一张
-      // 卡会在网格里出现两次：所以已经有账号时不渲染临时卡（状态稍后由收尾清掉）。
+// 登录成功后这张渠道会立刻进 filledProviders，临时卡要当场让位，否则同一张
       const pendingChannel = pendingLogin === null || hasAccount({ id: pendingLogin })
         ? null
         : hideableCards.find(row => row.id === pendingLogin) ?? null
@@ -5788,7 +5204,6 @@ function sameChannelTransport(left, right) {
         const before = hiddenChannels ?? []
         setHiddenChannels(list)
         try {
-          // 整张名单一起发：两个窗口同时改，后到的那个不会把别人的卡加回来。
           await post('/settings', { hiddenChannels: list }, 8_000)
         } catch (err) {
           setHiddenChannels(before)
@@ -5797,16 +5212,7 @@ function sameChannelTransport(left, right) {
       }, [hiddenChannels, t])
       const onRemove = useCallback(channel => { void saveHidden([...(hiddenChannels ?? []), channel.id]) }, [saveHidden, hiddenChannels])
       const pack = summary?.channels ?? { state: 'pending', error: '' }
-      // The pack is what answers this page's RPC, so *the RPC answering* is the
-      // readiness signal — the summary's `channels` bit can be a step behind:
-      // it is read when the page mounts, while the pack's dynamic import may
-      // still be in flight, and a page that trusted it would show an empty grid
-      // for as long as that stale read lasted. The summary state is then only
-      // the failure *reason* when the probes never come back.
-      // 渠道卡片先渲染，RPC 状态稍后回填：宁可显示「未连接」的卡片，
-      // 也不要在 RPC 慢一拍时整页空白（这就是「渠道一个都看不见」的成因）。
       const [ready, setReady] = useState(true)
-
       const statusGeneration = useRef(0)
       const statusRetry = useRef(null)
       const statusRequest = useRef(0)
@@ -5819,8 +5225,7 @@ function sameChannelTransport(left, right) {
         const current = () => generation === statusGeneration.current && request >= statusApplied.current
           && sameChannelTransport(transport, channelTransport(rpc))
         try {
-          // 桌面端的宿主 RPC 会挂起不返回（provider.status 永远 pending），
-          // 所以账号/模型计数改走插件自己的 REST 路由，RPC 仅作兜底。
+// 桌面端的宿主 RPC 会挂起不返回（provider.status 永远 pending），
           let value
           try {
             const listed = await api('/channels', { timeout: 15_000 })
@@ -5828,8 +5233,6 @@ function sameChannelTransport(left, right) {
           } catch (restError) {
             value = await rpc('provider.status', { providers: CHANNEL_PROVIDERS.map(row => row.id) }, 8_000)
           }
-          // 只按「请求序号」判新旧：effect 每轮重建会导致 generation 一直变，
-          // 旧实现会把刚拿到的好数据丢掉，页面永远停在初始态。
           if (request < statusApplied.current) return
           statusApplied.current = request
           diagApplies++
@@ -5838,8 +5241,6 @@ function sameChannelTransport(left, right) {
           setError('')
         } catch (err) {
           if (request < statusApplied.current) return
-          // The pack imports asynchronously on a cold start; retry a bounded
-          // few times before believing the failure and surfacing the reason.
           if (attempt < 4) {
             clearTimeout(statusRetry.current)
             statusRetry.current = setTimeout(() => { if (current()) void loadStatus(attempt + 1, generation) }, 4000)
@@ -5848,21 +5249,16 @@ function sameChannelTransport(left, right) {
           setError(String(err?.message ?? err))
         }
       }, [available, rpc])
-
       useEffect(() => {
         diagMounts++
         void loadStatus()
         return () => { statusGeneration.current++; clearTimeout(statusRetry.current); statusRetry.current = null }
       }, [loadStatus])
-      // A second poll loop, slow: the pack pushes nothing for accounts changed
-      // in another window, and a stale count on this page is the kind of quiet
-      // wrongness that reads as a bug. Local actions refresh immediately.
       useEffect(() => {
         if (!available) return undefined
         const timer = setInterval(() => { void loadStatus() }, 45_000)
         return () => clearInterval(timer)
       }, [available, loadStatus])
-
       const onChanged = useCallback(() => {
         void loadStatus()
         void loadDoubao()
@@ -5870,18 +5266,14 @@ function sameChannelTransport(left, right) {
         void loadMeooWeb()
         try { window.dispatchEvent(new CustomEvent('ofm:channels')) } catch { /* no window */ }
       }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb])
-
       const onError = useCallback((channel, err) => {
         const reason = String(err?.message ?? err)
         showToast({ title: t('chan.error').replace('{reason}', reason).slice(0, 120), body: channel.name, tone: 'warn' })
       }, [t])
 
-      // 计数只数页面上还在的卡：收起的那几张不参与分母，否则会出现「4/11」这种
-      // 永远补不齐的数字。两张固定卡（MiMo、CodeBuddy CLI）也只在没被收起时算。
+// 计数只数页面上还在的卡：收起的那几张不参与分母，否则会出现「4/11」这种
       const connected = statuses === undefined ? 0 : filledProviders.length
       const failed = !ready && pack.state === 'failed'
-
-      // 风险告知：没接受过就先把整页挡住。接受后写进设置，之后不再打扰。
       const [riskAccepted, setRiskAccepted] = useState(undefined)
       useEffect(() => {
         let alive = true
@@ -5893,7 +5285,6 @@ function sameChannelTransport(left, right) {
         setRiskAccepted(true)
         void post('/settings', { riskAccepted: true }).catch(() => {})
       }, [])
-
       if (riskAccepted === false) {
         return h('div', { className: 'ofm_page' }, h(RiskNotice, { onAccept: acceptRisk }))
       }
@@ -5917,7 +5308,7 @@ function sameChannelTransport(left, right) {
         !available ? h('div', { className: 'ofm_callout' }, h('div', null, t('chan.rpc.unavailable'))) : null,
         !ready && available ? h('div', { className: 'ofm_chanwrap' },
           [0, 1, 2].map(index => h('div', { className: 'ofm_skel', key: index, style: { minHeight: 168 } }))) : null,
-        ready ? h('div', { className: 'ofm_chanwrap' }, [hidden.includes('mimo') ? null : h(MiMoCard, { key: 'mimo', t, onRemove }), hidden.includes('cli-lane') ? null : h(CliLaneCard, { key: 'cli-lane', t, onRemove }), h(GatewayCard, { key: 'gateway', t, rpc: available ? rpc : null }), hidden.includes('doubao') ? null : h(ChannelCard, { key: 'doubao', channel: DOUBAO_CHANNEL, status: doubaoStatus, rpc: doubaoRpc, t, onError, onChanged, onRemove }), ...filledProviders.map(channel => h(ChannelCard, {
+        ready ? h('div', { className: 'ofm_chanwrap' }, [hidden.includes('mimo') ? null : h(MiMoCard, { key: 'mimo', t, onRemove }), hidden.includes('cli-lane') ? null : h(CliLaneCard, { key: 'cli-lane', spec: CLI_SPECS.codebuddy, t, onRemove }), hidden.includes('antigravity') ? null : h(CliLaneCard, { key: 'antigravity', spec: CLI_SPECS.antigravity, t, onRemove }), h(GatewayCard, { key: 'gateway', t, rpc: available ? rpc : null }), hidden.includes('doubao') ? null : h(ChannelCard, { key: 'doubao', channel: DOUBAO_CHANNEL, status: doubaoStatus, rpc: doubaoRpc, t, onError, onChanged, onRemove }), ...filledProviders.map(channel => h(ChannelCard, {
           key: channel.id,
           channel,
           status: statuses?.[channel.id],
@@ -5927,7 +5318,6 @@ function sameChannelTransport(left, right) {
           onChanged,
           onRemove,
         })), hidden.includes('qwenwork') ? null : h(ChannelCard, { key: 'qwenwork', channel: QWENWORK_CHANNEL, status: qwenStatus, rpc: qwenRpc, t, onError, onChanged, onRemove }), hidden.includes('meoo-web') ? null : h(ChannelCard, { key: 'meoo-web', channel: MEOOWEB_CHANNEL, status: meooWebStatus, rpc: meooWebRpc, t, onError, onChanged, onRemove }),
-        // 从底部 chip 点进来的「未接入」渠道：临时摆一张卡，进去自己走登录。
         pendingChannel === null ? null : h(ChannelCard, {
           key: `pending-${pendingChannel.id}`,
           channel: pendingChannel,
@@ -5940,8 +5330,6 @@ function sameChannelTransport(left, right) {
           autoLogin: true,
           onAutoSettled: closePendingLogin,
         })]) : null,
-        // 页面最底下只有一个「＋ 添加渠道」：被收起的卡（点一下放回页面）和还没
-        // 接账号的渠道（点一下直接去登录）合成同一排 chip，名字一眼看清。
         ready ? h('div', { className: 'ofm_addzone' },
           h('button', {
             type: 'button',
@@ -5953,9 +5341,6 @@ function sameChannelTransport(left, right) {
           }, addCandidates.length === 0 ? t('chan.add.none') : `＋ ${t('chan.add.title')} (${addCandidates.length})`),
           adding && addCandidates.length > 0 ? h('div', { className: 'ofm_addlist' },
             addCandidates.map(channel => {
-              // 两种 chip：接好了只是被收起的（点一下放回页面）、还没接账号的
-              // （点一下直接去登录）。固定卡（MiMo/CLI/豆包/千问办公/秒悟）走的是
-              // 各自的状态源，只有渠道包里的渠道才谈得上「未接入」。
               const needsLogin = !hasAccount(channel) && CHANNEL_PROVIDERS.some(row => row.id === channel.id)
               return h('button', {
                 key: channel.id,
@@ -5968,8 +5353,7 @@ function sameChannelTransport(left, right) {
                     void saveHidden((hiddenChannels ?? []).filter(id => id !== channel.id))
                     return
                   }
-                  // 未接入：先把这张从收起名单里放出来（否则登录成功了它还挂在
-                  // 收起里），再临时摆一张卡并自动走它自己的登录路径。
+// 未接入：先把这张从收起名单里放出来（否则登录成功了它还挂在
                   if (hidden.includes(channel.id)) {
                     void saveHidden((hiddenChannels ?? []).filter(id => id !== channel.id))
                   }
@@ -5980,207 +5364,6 @@ function sameChannelTransport(left, right) {
             })) : null) : null,
         error !== '' && !failed ? h('p', { className: 'ofm_note' }, `${t('chan.error').replace('{reason}', error)}`) : null)
     }
-
-    // ── 数据看板 / 运行日志 / 网关设置 ────────────────────────────────────────
-    // The absorbed pack keeps a per-request token ledger (channel → provider →
-    // account → model trees, plus a ring of individual requests). These three
-    // pages are its reading surface, modelled on the standalone gateway
-    // consoles users already know: KPI cards, an account pivot, a model
-    // performance table, a paginated request log and the gateway's switches.
-
-
-    /** Weighted merge of tree rows: averages are re-weighted by request count
-     *  so a cross-day or cross-account merge never pretends a heavy day and a
-     *  light day average to their mean. */
-
-
-    /** Flatten the channel→provider→account tree into account rows. */
-
-
-    /** Aggregate the same tree into per-model rows (across accounts). */
-
-
-    /** Flatten history days into one merged tree (the 全部历史 view). */
-
-
-
-
-
-
-
-
-
-
-
-    /** KPI cards: one reading per card, exactly like the gateway consoles. */
-
-
-
-
-    /** The log page: the same request ring, at full width and full detail. */
-
-
-    /** The gateway page: the pack's OpenAI endpoint plus this plugin's relay. */
-
-
-    /** Shared page hero for the three gateway-console pages. The caller
-     *  renders the copy: literal t() calls stay visible to the copy lint. */
-
-
-    // ── 聚合渠道 / 省 Token / 路由 ─────────────────────────────────────────────
-    /**
-     * One panel fetch per page, plus the merge for what a write answers with.
-     *
-     * `useAsync` above re-reads the whole payload after a write. These three
-     * pages must not do that: every control's POST already answers with the state
-     * the host stored, and a re-read would either double the round trips or open a
-     * window where a switch shows what was *clicked* rather than what was saved.
-     * So the payload lives here and the caller merges the POST answer in through
-     * `patch`. The shimmer is for the first answer only — a reload after a write
-     * keeps the current panel on screen instead of collapsing it back.
-     */
-
-
-    /** First-fetch placeholder: three shimmering cards, not one grey line. */
-
-
-    /**
-     * A load failure that names what failed and offers the retry.
-     *
-     * The older pages render nothing at all when a route refuses, which reads as
-     * "this plugin has no such feature". Each of the three new pages passes its
-     * own title, because "cannot read the provider registry" and "cannot read the
-     * chain settings" are different sentences to act on.
-     */
-
-
-    /** Copy-to-clipboard that answers the click, so a copy is never silent. */
-
-
-    /** A switch with its one-line explanation underneath. */
-
-
-    // Labels for the ids the host serves. Literal t() calls inside an object
-    // literal rather than a key table, because a key the copy lint cannot see is
-    // a key it reports as unused (the same shape the pool-reason table uses).
-
-
-
-
-
-    /**
-     * Auth kinds this lane cannot drive.
-     *
-     * `oauth` needs an interactive login and `adc` a cloud-side credential, so
-     * the aggregate lane skips them when it builds the catalog. Offering one in
-     * the picker would be offering a provider whose key field can never work, so
-     * they are shown and marked instead of hidden — "this exists and this lane
-     * will not call it" is the honest sentence.
-     */
-
-
-    /** `a, b` / `a\nb` -> `['a','b']`, the shape POST /providers stores. */
-
-
-    /** How many catalog rows one provider contributes right now, read from
-     *  /summary: "configured" must never imply "in the model picker". */
-
-
-
-
-    /**
-     * The add-provider picker: the whole registry, filtered.
-     *
-     * Every row carries what the decision needs — category, wire format, auth
-     * kind, how many models ship with it, where to get a key and the free-tier
-     * note — because "which of these 76 is worth a key" is the actual question.
-     * Rows are capped; the counts say how many matched.
-     */
-
-
-    /**
-     * One provider's editor, shared by "configure" and "add".
-     *
-     * The key box starts empty on purpose and an empty box means *keep*: the host
-     * distinguishes an absent field from an empty string, and conflating them is
-     * what silently kept a key the user believed they had deleted. Deleting one
-     * is therefore its own button, and it says what it does.
-     */
-
-
-    /** A configured provider as one card: identity, what it contributes, and its
-     *  editor. The editor is inline rather than behind a fold because every field
-     *  on it is something the card's own state can disagree with. */
-
-
-    /**
-     * 聚合渠道: the registry, the configured providers and their editors.
-     *
-     * The catalog is read from the summary the shell already holds, so the
-     * "contributes N models" line is the picker's own view rather than a second
-     * derivation — and every write asks the shell to re-read it, because saving a
-     * provider changes what the model picker offers.
-     */
-
-
-    /** The segmented level picker the two prompt savers share. */
-
-
-    /** The savings bar: it grows into place once the first measurement lands, so
-     *  the number reads as a measurement rather than as decoration. */
-
-
-    /**
-     * 省 Token: the three savers and what they have actually saved.
-     *
-     * Every control posts and then renders the host's own answer; nothing here
-     * shows a switch state the settings file does not have. The dashboard reads
-     * the measurement the host keeps, and says so explicitly when there is none —
-     * an empty meter is not a claim that nothing was saved, it is the absence of a
-     * measurement.
-     */
-
-
-    /** The chain editor's member picker: searchable, and it shows the lane and
-     *  the vision flag, because those are what decide a chain's order. */
-
-
-
-
-    /**
-     * The chain editor.
-     *
-     * The member list is ordered and the order is the chain, so it is edited in
-     * place (add / remove / move) rather than through a free-text field: a typo in
-     * a text field is a link that silently never resolves, and the host has no way
-     * to tell "you meant this model" from "this model is gone".
-     */
-
-
-    /**
-     * One stored chain.
-     *
-     * A chain that resolves to nothing right now is *not* an error state: the host
-     * keeps such a chain on purpose, because a link that reaches an EAC model is
-     * still correct on a day that lane is closed, and rewriting the user's chain
-     * for them is worse than showing it as unavailable. So the card names the
-     * members that are not in the roster and says the chain is kept as written —
-     * which is the difference between "your chain is fine" and "your chain is
-     * broken", and the user is the only one who can tell which one it is.
-     */
-
-
-    /**
-     * 路由: the stored fallback chains and their editor.
-     *
-     * The resolution shown per chain is derived from the model list this page
-     * already holds — the same intersection the host uses to build the virtual
-     * catalog row — so it survives a reload, and the `usable` array a save answers
-     * with is preferred when it is there.
-     */
-
-
-    // ── settings page ─────────────────────────────────────────────────────────
     function SettingsPage(props) {
       const tagged = props.locale === undefined ? props.t : Object.assign(x => props.t(x), { locale: props.locale })
       const t = tagged
@@ -6188,8 +5371,7 @@ function sameChannelTransport(left, right) {
       const [benches, setBenches] = useState({})
       const summary = useAsync(() => api('/summary'), [])
       const stats = useAsync(() => api('/stats'), [])
-      // GitHub 授权状态由这一层持有：模型卡的锁标记与 EAC 面板必须看到同一个
-      // 判定，登录 / 退出后两边同时更新；60 秒轮询兜住别处（另一台机器）的变动。
+// GitHub 授权状态由这一层持有：模型卡的锁标记与 EAC 面板必须看到同一个
       const [eacAuth, setEacAuth] = useState(undefined)
       useEffect(() => {
         let alive = true
@@ -6200,28 +5382,20 @@ function sameChannelTransport(left, right) {
         const timer = setInterval(load, 60_000)
         return () => { alive = false; clearInterval(timer) }
       }, [])
-      // 登录流只有这一份：EAC 面板、页头的未授权按钮、上锁模型卡的「去授权」
-      // 共享同一个进行中的会话（同一轮询、同一条提示），见 useEacLogin。
       const eacLogin = useEacLogin({ t, summary, onAuth: setEacAuth })
-
       const apply = async patch => {
         setBusy(true)
         try {
           await post('/settings', patch)
           summary.reload(); stats.reload()
         } catch (error) {
-          // The route can refuse a patch — a routable forward bind, for one — and a
-          // rejection nobody shows is a button that appears to do nothing.
           showToast({ title: t('settings.failed'), body: String(error?.message ?? error), tone: 'warn' })
         } finally { setBusy(false) }
       }
       const bench = async model => {
         setBenches(current => ({ ...current, [model.id]: { running: true } }))
         try {
-          // 默认档（balanced）而不是 deep：测速要回答的是“这个模型日常多快”，
-          // 默认档就是日常档；deep 每次最多烧 32K 输出 token，且经常把固定
-          // bench 会话自己打到 429。
-          // The backend owns the 300s total budget; leave 30s for its final response.
+// 默认档（balanced）而不是 deep：测速要回答的是“这个模型日常多快”
           const result = await post('/bench', { model: model.id }, 330_000)
           setBenches(current => ({ ...current, [model.id]: { running: false, result: t('bench.result').replace('{ttft}', result.ttftMs).replace('{tps}', result.tokensPerSecond ?? '—').replace('{reasoning}', result.reasoningTokens ?? '—') + (result.persisted === false ? ' · ' + t('bench.notSaved') : '') } }))
           summary.reload()
@@ -6230,7 +5404,6 @@ function sameChannelTransport(left, right) {
           summary.reload()
         }
       }
-
       if (summary.status === 'loading' && summary.data === undefined) return h('div', { className: 'ofm_root' }, h('p', { className: 'ofm_note' }, t('loading')))
       if (summary.status === 'error') {
         return h('div', { className: 'ofm_root' },
@@ -6238,54 +5411,18 @@ function sameChannelTransport(left, right) {
           h('div', null, h(Button, { onClick: () => summary.reload() }, t('retry'))))
       }
       const data = summary.data
-      // The tank and the stat chips describe the free lane's health, so the
-      // absorbed channels stay out of the tally — their cards carry their own
-      // availability badge, and a lane that is never probed would otherwise
-      // read as a permanently green slice of this gauge.
       const counts = data.catalog.filter(m => !m.channel).reduce((acc, m) => ({ ...acc, [m.availabilitySource === 'listing' ? 'unknown' : m.availability]: (acc[m.availabilitySource === 'listing' ? 'unknown' : m.availability] ?? 0) + 1 }), {})
       return h(Shell, {
         t: tagged, data, counts, summary, stats, eacAuth, setEacAuth, eacLogin,
         busy, setBusy, apply, bench, benches, ctx: props.ctx,
       })
     }
-
-    // ── the three-page shell ──────────────────────────────────────────────────
-    // The settings section used to be one long scroll. It is now three pages
-    // behind one glass navigation bar, because the three lanes answer three
-    // different questions and mixing them pushed the model roster — the thing
-    // people actually open this page for — below the fold:
-    //   免费模型       the no-account lane (this plugin's own gateway),
-    //   EAC 模型       the desktop co-paid lane behind GitHub auth,
-    //   渠道接入   the thirteen enabled account channels and their logins.
-    // The active page lives in localStorage so a reload — or the hot reload the
-    // upgrader triggers — comes back to the page the user was reading.
     function Shell(props) {
       const { t, summary, ctx } = props
       return h('div', { className: 'ofm_root ofm_shell' },
         h('div', { className: 'ofm_aurora', 'aria-hidden': 'true' }, h('i'), h('i'), h('i')),
         h(ChannelsPage, { t, ctx, summary }))
     }
-
-
-
-
-
-
-
-    // ── announcement ──────────────────────────────────────────────────────────
-
-
-
-
-
-
-
-
-
-
-    // ── registration ──────────────────────────────────────────────────────────
-    // The shell mirrors the active language onto <html lang>, so a render-time
-    // read survives a language switch without owning a subscription.
     function localeTag(ctx) {
       try {
         const snapshot = typeof ctx.locale?.getLocale === 'function' ? ctx.locale.getLocale() : ctx.locale?.getSnapshot?.()
@@ -6294,32 +5431,19 @@ function sameChannelTransport(left, right) {
       } catch { return 'en' }
     }
 
-    // ── 模型选择器合并：同一渠道只留「自动识图」那一条 ─────────────────────
-    // 视觉路由（vision-router）会给每个 provider 复制一个 `<id>-vision` 孪生路由，
-    // 名字是「<原名> + 自动识图」，两条路由的模型完全一样，选择器里就成了两份。
-    // 两条路由同账号同模型、纯文本同价，故这里在展示层把原生组藏起来、把孪生组
-    // 改回原名，用户只看到一条。纯展示：路由、会话、默认模型都不动。
+// 改回原名，用户只看到一条。纯展示：路由、会话、默认模型都不动。
     const PICKER_HIDDEN_PROVIDERS = new Set(['raccoon'])
     const PICKER_TWIN_OF = { raccoon: 'raccoon-vision' }
     const PICKER_TWIN_SUFFIX = ' + 自动识图'
     const PICKER_PROVIDER_LABELS = { 'raccoon-vision': 'Raccoon' }
     const pickerStateCache = new WeakMap()
     const pickerDirectoryCache = new WeakMap()
-
-    /**
-     * 投影一份选择器快照：藏掉原生组、孪生组去掉「+ 自动识图」后缀，
-     * 并把指向被藏组的 current 改到孪生组上。
-     * 同一个入参对象必须返回同一个出参对象（React 18 的 useSyncExternalStore
-     * 要求快照引用稳定，否则会无限重渲染把选择器整块打掉）。
-     */
     function projectPickerState(state) {
       if (state === null || typeof state !== 'object' || !Array.isArray(state.groups)) return state
       const cached = pickerStateCache.get(state)
       if (cached !== undefined) return cached
       let changed = false
       const groups = []
-      // 只有「合并目标其实存在」时才隐藏原生组：否则（对端没装/没开 vision-router 时
-      // 孪生组根本不存在）隐藏等于把整家公司从列表里抹掉。
       const twinPresent = new Set()
       for (const group of state.groups) {
         if (group === null || typeof group !== 'object' || typeof group.id !== 'string') continue
@@ -6364,20 +5488,16 @@ function sameChannelTransport(left, right) {
       pickerStateCache.set(state, projected)
       return projected
     }
-
     function projectPickerSelection(selection) {
       if (selection === null || typeof selection !== 'object' || typeof selection.provider !== 'string') return selection
       if (!PICKER_HIDDEN_PROVIDERS.has(selection.provider)) return selection
       const twin = PICKER_TWIN_OF[selection.provider]
       return twin === undefined ? selection : { ...selection, provider: twin }
     }
-
     function projectPickerDirectory(directory) {
       if (directory === null || typeof directory !== 'object') return directory
       const cached = pickerDirectoryCache.get(directory)
       if (cached !== undefined) return cached
-      // 原型链接到真实 directory 上：我们没有显式覆盖的成员仍然可用，
-      // 不会因为少实现一个方法就把调用方打崩。
       const facade = Object.create(directory)
       facade.getSnapshot = () => projectPickerState(directory.getSnapshot())
       facade.subscribe = (listener) => directory.subscribe(listener)
@@ -6395,7 +5515,6 @@ function sameChannelTransport(left, right) {
       pickerDirectoryCache.set(directory, facade)
       return facade
     }
-
     function installProviderLayout(ctx) {
       ctx.inject(['modelDirectories'], (scope) => {
         const models = scope.modelDirectories
@@ -6421,11 +5540,9 @@ function sameChannelTransport(left, right) {
         })
       })
     }
-
     function apply(ctx) {
       const t = ctx.locale.bind(NS)
       ctx.effect(() => ctx.locale.register(NS, { zh: DICT.zh, en: DICT.en }), 'get-it-for-free: dictionaries')
-
       ctx.effect(() => {
         const style = document.createElement('style')
         style.setAttribute('data-plugin', 'dsh-get-it-for-free')
@@ -6433,33 +5550,20 @@ function sameChannelTransport(left, right) {
         document.head.appendChild(style)
         return () => style.remove()
       }, 'get-it-for-free: styles')
-
       installProviderLayout(ctx)
-
-      // ── push subscription ───────────────────────────────────────────────────
-      // One EventSource for the whole app surface: new announcements become
-      // toasts (and OS notifications when opted in), urgent ones open a modal,
-      // update availability and completed upgrades broadcast onto window so
-      // whichever panel is mounted can refresh itself. EventSource reconnects
-      // by itself; the hot reload closes every stream server-side, so a swap
-      // simply shows up as a fresh `hello` a second later.
       ctx.effect(() => {
         if (typeof EventSource !== 'function') return
         let osEnabled = false
         let disposed = false
         let source
         let retryTimer
-        // 重连轮次必须活在 open() 之外：open() 每次重连都会重入，计数器若在里面
-        // 会被清零，退避就永远是第一档而不是 30s 翻倍到 5 分钟。
+// 重连轮次必须活在 open() 之外：open() 每次重连都会重入，计数器若在里面
         let retries = 0
         api('/announcements').then(payload => { osEnabled = payload?.notifyOs === true }).catch(() => {})
         const open = () => {
           if (disposed) return
           source = new EventSource(`${API}/events`)
-          // 断连保护：服务端不可达时 EventSource 默认无限自动重连（持续占连接池）。
-          // 连续失败达到上限先关闭让出连接，但按退避（30s 翻倍、封顶 5 分钟）定时
-          // 重新打开——永久关闭让公告/更新/升级推送在宿主重启或休眠后整体静默失效，
-          // 只有刷新页面才能恢复；退避重连在恢复连接性的同时保住连接池。
+// 连续失败达到上限先关闭让出连接，但按退避（30s 翻倍、封顶 5 分钟）定时
           let errCount = 0
           source.onopen = () => { errCount = 0; retries = 0 }
           source.onerror = () => {
@@ -6521,10 +5625,6 @@ function sameChannelTransport(left, right) {
           try { source?.close() } catch { /* already closed */ }
         }
       }, 'get-it-for-free: push subscription')
-
-      // A hot reload or in-app upgrade swaps this bundle while the page stays
-      // open. The only durable marker across that swap is localStorage, so the
-      // successor announces what happened exactly once.
       ctx.effect(() => {
         void (async () => {
           try {
@@ -6545,7 +5645,6 @@ function sameChannelTransport(left, right) {
         })()
         return () => {}
       }, 'get-it-for-free: reload notice')
-
       ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section',
         id: 'get-it-for-free',
@@ -6553,25 +5652,11 @@ function sameChannelTransport(left, right) {
         label: () => 'Get It For Free',
         locale: NS,
       }, props => h(SettingsPage, { ...props, locale: localeTag(ctx), ctx })))
-
     }
-    /**
-     * Owns the announcement's readiness.
-     *
-     * The onboarding coordinator mounts one ordered step at a time and waits for
-     * the registrant to either show something or call `complete`. This renders
-     * null until the ack state is known — a step that paints a skeleton then
-     * removes it is worse than one that waits — and completes immediately when
-     * the user already acknowledged the current copy version.
-     */
-
     exports.apply = apply
     exports.inject = inject
     exports.name = 'get-it-for-free'
-    // Headless test seams use the same stub React as scripts/client-lint.mjs.
-    // DailyLoginRow 是纯展示组件（不碰 useState / rpc），探针直接拿它渲染四态文案。
     exports.__test = { DailyLoginRow }
-
     return module.exports
   },
 })

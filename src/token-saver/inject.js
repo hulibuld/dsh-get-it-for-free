@@ -1,67 +1,11 @@
-/**
- * System-prompt injection for the three wires this plugin builds.
- *
- * The prompt families in `./prompts.js` only matter once their text is inside
- * the outgoing body, and each wire keeps its system text somewhere else:
- * a `{role:'system'}` message on `chat`, the `system` field on `messages`
- * (a string or a list of blocks), and `instructions` or a system item on
- * `responses`. This module puts one prompt into whichever of those the body
- * has, exactly once, without disturbing anything around it.
- *
- * Idempotency and stripping share one mechanism: the injected text travels as
- * a marker-delimited segment
- *
- *     <!-- ofm-token-saver -->
- *     <prompt text>
- *     <!-- /ofm-token-saver -->
- *
- * The upstream RTK injector deduped on the raw prompt as an exact `\n\n`
- * delimited segment instead (`systemInject.js`, `hasPrompt`), but it never had
- * to take an injection back. This port needs `stripInjected` for the
- * user-facing off switch and for round-trip tests, and a bare prompt cannot be
- * told apart from the user's own system text of the same wording — so the
- * segment carries a marker, and stripping removes exactly the marked region
- * plus the separator that joined it to its neighbours. The exact-segment test
- * itself is kept: a body is "already injected" only when this very segment is
- * present, so two different prompts coexist and a re-injection of either is a
- * no-op.
- *
- * Every failure is fail-open: an unrecognised wire or body shape changes
- * nothing and says so. This module sits between the user's turn and the
- * provider, so its worst acceptable outcome is injecting nothing.
- *
- * @module src/token-saver/inject.js
- */
-
-/** Opens the injected region; its presence is what `hasInjected` reports. */
 export const INJECT_MARKER = '<!-- ofm-token-saver -->'
 
-/** Closes the region {@link INJECT_MARKER} opens; a cut needs both. */
 const MARKER_END = '<!-- /ofm-token-saver -->'
 
-/**
- * Joins prompt segments — the same `\n\n` the project's projectors use
- * (`messages.js` joins system parts with it, and the sealed-lane pacing hint in
- * `adapter.js` appends with it), so one system message reads the same however
- * it was assembled.
- */
 const SEP = '\n\n'
 
 const result = (payload, injected, reason) => ({ payload, injected, reason })
 
-/**
- * Put `text` into the body's system text, once.
- *
- * Mutates `payload` in place; the returned object carries the same reference
- * so a caller can chain without reassigning. `reason` is one of:
- * `'injected'`, `'already-injected'`, `'no-text'`, `'shape-not-recognised'`,
- * `'inject-failed'` (a frozen or proxied body refused the write).
- *
- * @param {object} payload - the request body about to be posted
- * @param {'chat'|'messages'|'responses'} wire - which provider shape it is
- * @param {string} text - the prompt text, verbatim from `./prompts.js`
- * @returns {{payload: object, injected: boolean, reason: string}}
- */
 export function injectSystem(payload, wire, text) {
   try {
     if (payload === null || typeof payload !== 'object') return result(payload, false, 'shape-not-recognised')
@@ -72,23 +16,10 @@ export function injectSystem(payload, wire, text) {
     if (wire === 'responses') return injectResponses(payload, segment)
     return result(payload, false, 'shape-not-recognised')
   } catch {
-    // Fail-open: a frozen body (or one behind a proxy that throws on set) must
-    // never fail the turn over a token-saving nicety.
     return result(payload, false, 'inject-failed')
   }
 }
 
-/**
- * Remove every injected region, restoring what `injectSystem` was given.
- *
- * This is the user-facing off switch and the round-trip half of the tests.
- * `reason` is `'stripped'`, `'not-injected'`, `'shape-not-recognised'` or
- * `'strip-failed'`.
- *
- * @param {object} payload
- * @param {'chat'|'messages'|'responses'} wire
- * @returns {{payload: object, stripped: boolean, reason: string}}
- */
 function stripInjected(payload, wire) {
   try {
     if (payload === null || typeof payload !== 'object') return { payload, stripped: false, reason: 'shape-not-recognised' }
@@ -101,16 +32,6 @@ function stripInjected(payload, wire) {
   }
 }
 
-/**
- * Does the body carry a complete injected region?
- *
- * A lone marker without its end is not a region — it is text someone else
- * wrote, and neither `stripInjected` nor this predicate will touch it.
- *
- * @param {object} payload
- * @param {'chat'|'messages'|'responses'} wire
- * @returns {boolean}
- */
 function hasInjected(payload, wire) {
   try {
     if (payload === null || typeof payload !== 'object') return false
@@ -135,14 +56,11 @@ function hasInjected(payload, wire) {
   }
 }
 
-// ── shared helpers ───────────────────────────────────────────────────────────
-
 const isSystem = message => message !== null && typeof message === 'object'
   && (message.role === 'system' || message.role === 'developer')
 
 const isResponsesSystem = item => isSystem(item) && item.type === 'message'
 
-/** Is the exact segment already present in a message's string or block content? */
 function contentHasSegment(content, segment) {
   if (typeof content === 'string') return content.includes(segment)
   if (Array.isArray(content)) {
@@ -152,7 +70,6 @@ function contentHasSegment(content, segment) {
   return false
 }
 
-/** Is a complete marker region present in a string or block content? */
 function contentHasRegion(content) {
   if (typeof content === 'string') return hasRegion(content)
   if (Array.isArray(content)) {
@@ -168,16 +85,6 @@ function hasRegion(text) {
   return start !== -1 && text.indexOf(MARKER_END, start + INJECT_MARKER.length) !== -1
 }
 
-/**
- * Remove every marker-delimited region from a string.
- *
- * Returns `null` when there is no complete region (nothing to do); otherwise
- * the string with each `INJECT_MARKER … MARKER_END` span gone, including the
- * `\n\n` that joined it to its neighbours — that separator is what makes
- * `stripInjected` restore the body byte-for-byte. A lone marker is left alone:
- * it is not provably ours, and cutting to an assumed boundary could eat user
- * text.
- */
 function cutMarked(content) {
   let next = content
   let cut = false
@@ -196,8 +103,6 @@ function cutMarked(content) {
   return cut ? next : null
 }
 
-// ── chat (OpenAI Chat Completions) ───────────────────────────────────────────
-
 function injectChat(payload, segment) {
   const messages = payload.messages
   if (!Array.isArray(messages)) return result(payload, false, 'shape-not-recognised')
@@ -213,14 +118,6 @@ function injectChat(payload, segment) {
   return result(payload, true, 'injected')
 }
 
-/**
- * The message to append to.
- *
- * `messages[0]` is checked first because that is where `buildPayload` and the
- * sealed-lane pacing hint both keep the system turn; any later system or
- * developer turn is still preferred over adding a second one, which is the
- * upstream behaviour and keeps one system message per body.
- */
 function chatSystemMessage(messages) {
   const first = messages[0]
   if (isSystem(first)) return first
@@ -252,10 +149,6 @@ function stripChat(payload) {
       const cut = cutMarked(content)
       if (cut === null) continue
       stripped = true
-      // An emptied system message is the shell a whole-message injection
-      // leaves behind; removing it restores "no system message" exactly. An
-      // original empty-string system message is indistinguishable, and no
-      // projector in this project emits one.
       if (cut === '') messages.splice(i, 1)
       else message.content = cut
       continue
@@ -278,13 +171,7 @@ function stripChat(payload) {
   return { payload, stripped, reason: stripped ? 'stripped' : 'not-injected' }
 }
 
-// ── messages (Anthropic Messages) ────────────────────────────────────────────
-
 function injectMessages(payload, segment) {
-  // An Anthropic body is identified by its `messages` list; the `system` field
-  // is optional on this wire (`toClaudeMessages` reports `undefined` for an
-  // empty system text), so an absent `system` is a shape to fill, not a
-  // failure — but a body without `messages` is not a Messages body at all.
   if (!Array.isArray(payload.messages)) return result(payload, false, 'shape-not-recognised')
   const system = payload.system
   if (typeof system === 'string') {
@@ -298,13 +185,6 @@ function injectMessages(payload, segment) {
       return result(payload, false, 'already-injected')
     }
     const block = { type: 'text', text: segment }
-    // Insert *before* the last cache_control block, never after it. The
-    // provider caches the prompt prefix up to that breakpoint, so text
-    // appended past it would be the one part of the system prompt processed
-    // and billed uncached on every turn — exactly the cost the injection
-    // exists to avoid. Anchoring the new block inside the cached prefix keeps
-    // the caller's breakpoint as the last block, so it still terminates the
-    // list and the whole system prompt stays cache-eligible.
     let lastCached = -1
     for (let i = system.length - 1; i >= 0; i -= 1) {
       if (system[i]?.cache_control) { lastCached = i; break }
@@ -326,8 +206,6 @@ function stripMessages(payload) {
   if (typeof system === 'string') {
     const cut = cutMarked(system)
     if (cut === null) return { payload, stripped: false, reason: 'not-injected' }
-    // `toClaudeMessages` reports an empty system as `undefined`, never as `''`,
-    // so an emptied field is restored by removing it.
     if (cut === '') delete payload.system
     else payload.system = cut
     return { payload, stripped: true, reason: 'stripped' }
@@ -348,12 +226,7 @@ function stripMessages(payload) {
   return { payload, stripped: false, reason: 'not-injected' }
 }
 
-// ── responses (OpenAI Responses) ─────────────────────────────────────────────
-
 function injectResponses(payload, segment) {
-  // `instructions` is the dedicated field and wins when present, matching the
-  // upstream dispatch: a body carrying both must not have its system text
-  // split across two places.
   if (typeof payload.instructions === 'string') {
     if (payload.instructions.includes(segment)) return result(payload, false, 'already-injected')
     payload.instructions = payload.instructions === '' ? segment : `${payload.instructions}${SEP}${segment}`

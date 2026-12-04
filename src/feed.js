@@ -1,55 +1,15 @@
-/**
- * The remote announcement feed.
- *
- * The repository owner publishes announcements by editing one JSON document in
- * the plugin's own GitHub repository — no server, no deploy step. Every running
- * installation re-reads it on boot, on a fixed poll, and on demand, so pushing
- * to `main` is the whole act of publishing.
- *
- * Sources are tried in order and the fetch is fail-open in both directions: a
- * network failure keeps serving the last cached copy, and a malformed feed is
- * rejected as a whole rather than half-applied (an announcement that renders
- * wrong is worse than one that arrives late).
- *
- * This module is transport and validation only. What a user has acknowledged
- * and what has already raised a toast is state the caller owns, so that a feed
- * refresh never rewrites acknowledgement history.
- *
- * @module src/feed.js
- */
-
 import fs from 'node:fs'
 import path from 'node:path'
 
-// 本地方案不发布远端公告/更新，故不再指向任何上游仓库。
 const REPO = ''
 
-/**
- * Feed locations, in preference order.
- *
- * `raw.githubusercontent.com` is first because it is the repository's own bytes,
- * with no third-party cache in front of it. jsDelivr is the fallback for the
- * networks where raw is TLS-interfered (measured: the connection dies with an
- * unverifiable certificate) and the edge serves the same content there. The
- * repository's default branch is `main`; there is no `master` fallback because
- * GitHub answers that ref with HTTP 422. A minute-
- * resolution cache-buster is appended to jsDelivr URLs at fetch time so an
- * owner's push is never served stale from the CDN (its default cache holds up
- * to 12 hours).
- */
+// networks where raw is TLS-interfered (measured: the connection dies with an
 export const DEFAULT_FEED_SOURCES = [
   `https://raw.githubusercontent.com/${REPO}/main/feed/announcements.json`,
   `https://cdn.jsdelivr.net/gh/${REPO}@main/feed/announcements.json`,
-  // A raw.githubusercontent.com proxy, for the networks where both origins above
-  // are slow or intermittently unreachable (see the note on the updater's
-  // DEFAULT_MANIFEST_SOURCES). The feed is a plain read with no signature of its
-  // own — the client sanitizes every item it renders — so this leg only has to
-  // return the same bytes; the cache-buster below keeps a proxy's edge from
-  // serving a stale copy.
   `https://gh-proxy.com/https://raw.githubusercontent.com/${REPO}/main/feed/announcements.json`,
 ]
 
-/** jsDelivr's edge caches per full URL; a minute-stamp keeps every poll fresh. */
 export function bustCdnCache(url, now = Date.now()) {
   try {
     const parsed = new URL(url)
@@ -66,14 +26,6 @@ const MAX_FEED_BYTES = 512 * 1024
 const MAX_HTML_BYTES = 96 * 1024
 const MAX_ITEMS = 100
 
-/**
- * Validate one raw feed document into the shape the rest of the plugin consumes.
- *
- * @param {unknown} payload - the parsed JSON document
- * @param {number} [now]
- * @returns {{announcements: Array<object>}}
- * @throws {Error} when the document is not a feed at all
- */
 export function parseFeed(payload, now = Date.now()) {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new Error('feed document must be a JSON object')
@@ -92,7 +44,6 @@ export function parseFeed(payload, now = Date.now()) {
   return { announcements: sortItems(announcements) }
 }
 
-/** Validated, normalised single announcement; `undefined` for rows that fail. */
 function parseItem(row, now) {
   if (row === null || typeof row !== 'object' || Array.isArray(row)) return undefined
   const id = typeof row.id === 'string' ? row.id.trim() : ''
@@ -128,7 +79,6 @@ function timestamp(value) {
   return Number.isFinite(ms) ? ms : undefined
 }
 
-/** Pinned first, then newest first; a stable order keeps the UI calm between polls. */
 export function sortItems(items) {
   const stamp = item => (typeof item.createdAt === 'number' ? item.createdAt : Date.parse(item.createdAt) || 0)
   return [...items].sort((a, b) => {
@@ -137,13 +87,6 @@ export function sortItems(items) {
   })
 }
 
-/**
- * Fetch the feed, trying each source in turn.
- *
- * @param {string[]} sources
- * @param {{timeoutMs?: number, fetchImpl?: typeof fetch}} [options]
- * @returns {Promise<{feed: object, source: string}>}
- */
 export async function fetchFeed(sources, { timeoutMs = 15000, fetchImpl = fetch } = {}) {
   const failures = []
   for (const source of sources) {
@@ -166,10 +109,6 @@ export async function fetchFeed(sources, { timeoutMs = 15000, fetchImpl = fetch 
   throw new Error(`no feed source answered (${failures.join('; ')})`)
 }
 
-/**
- * The poll loop's state: last good copy on disk, known ids for arrival
- * detection, and the bookkeeping the settings page reads.
- */
 export class AnnouncementFeed {  /**
    * @param {object} deps
    * @param {() => {feedUrl?: string}} deps.settings
@@ -184,8 +123,6 @@ export class AnnouncementFeed {  /**
     this.polling = null
     this.knownIds = new Set()
   }
-
-  /** Read the cached copy from disk; fresh installs start empty and stay silent on first poll. */
   load(disk = this.readDisk()) {
     let rememberedIds = []
     try {
@@ -204,22 +141,10 @@ export class AnnouncementFeed {  /**
     ])
     return this.cache
   }
-
   readDisk() {
     try { return fs.readFileSync(this.deps.cacheFile, 'utf8') } catch { return '' }
   }
-
-  /** True when the poll has never succeeded on this installation. */
   get neverFetched() { return this.cache.at === 0 }
-
-  /** Sources for this installation: the owner's override first, then the defaults.
-   *
-   * The override must be https and carry no embedded credentials — a plaintext
-   * URL would hand any local writer of settings.json a whisper network to the
-   * LAN. Loopback http stays allowed: those requests never leave the machine,
-   * which keeps a locally-hosted mirror (and the test suites) legitimate. The
-   * update channel deliberately does not read this field at all (see
-   * src/updater.js). */
   sources() {
     const override = typeof this.deps.settings()?.feedUrl === 'string' ? this.deps.settings().feedUrl.trim() : ''
     const defaults = this.deps.defaultSources
@@ -227,8 +152,6 @@ export class AnnouncementFeed {  /**
     const expanded = override.includes('{repo}') ? override.replace('{repo}', REPO) : override
     let parsed = null
     try { parsed = new URL(expanded) } catch { parsed = null }
-    // URL.hostname keeps brackets on IPv6 (`[::1]`); everything loopback never
-    // leaves the machine, so plain http stays acceptable there.
     const host = (parsed?.hostname ?? '').toLowerCase()
     const loopback = host === 'localhost' || host === '[::1]' || host === '::1' || host.startsWith('127.')
     const acceptable = parsed !== null && parsed.username === '' && parsed.password === ''
@@ -239,12 +162,6 @@ export class AnnouncementFeed {  /**
     }
     return [expanded, ...defaults]
   }
-
-  /**
-   * One poll. Concurrent calls share a single in-flight request. A good copy
-   * is persisted to the cache file the moment it is validated.
-   * @returns {Promise<{arrived: Array<object>, total: number, source: string}>}
-   */
   poll() {
     if (this.polling !== null) return this.polling
     this.polling = (async () => {
@@ -253,7 +170,6 @@ export class AnnouncementFeed {  /**
         const hadCache = !this.neverFetched
         const previousIds = new Set(this.knownIds)
         this.cache = { at: Date.now(), source, announcements: feed.announcements }
-        // Mirrors may serve an older subset; seeing an id again is not arrival.
         this.knownIds = new Set([...previousIds, ...feed.announcements.map(item => item.id)])
         this.error = ''
         const arrived = hadCache && this.deps.onArrival !== undefined
@@ -273,8 +189,6 @@ export class AnnouncementFeed {  /**
     })()
     return this.polling
   }
-
-  /** Write the last good copy; a crash mid-poll must not lose the cache. */
   persist() {
     try {
       fs.mkdirSync(path.dirname(this.deps.cacheFile), { recursive: true })
@@ -286,15 +200,8 @@ export class AnnouncementFeed {  /**
       this.deps.log?.(`get-it-for-free: could not persist the feed cache (${error?.message ?? error})`)
     }
   }
-
-  /** Snapshot for the API layer and the first `hello` push. */
   view({ ackedIds = [] } = {}) {
     const acked = ackedIds instanceof Set ? ackedIds : new Set(ackedIds)
-    // Annotate each item with its ack state so the client renders unread
-    // markers from data instead of guessing.
-    // Expired announcements stop rendering the moment they lapse, not whenever
-    // the next poll happens to succeed (parseItem only filters on ingest, and
-    // an unreachable feed source means no next poll for a long time).
     const now = Date.now()
     const items = this.cache.announcements
       .filter(item => item.expiresAt === undefined || item.expiresAt > now)

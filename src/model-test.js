@@ -1,11 +1,9 @@
-/** Text-test validation adapted from upstream PR #491; timing, cancellation and persistence complete issue #462. */
 import { CODE, UpstreamError } from './http.js'
 import { decodeWindow } from './store.js'
 import { windowTokens } from './stream.js'
 
 export const MODEL_TEST_TIMEOUT_MS = 300_000
 
-/** Only a nonempty, normally finished tool-free answer establishes a successful text test. */
 export async function measureModelTest(stream, now = Date.now) {
   const started = now()
   let firstFrame
@@ -42,7 +40,6 @@ export async function measureModelTest(stream, now = Date.now) {
   }
 }
 
-/** Bound the whole test, including a route chain's retries, not just an individual upstream request. */
 export async function runModelTest(createStream, { signal, timeoutMs = MODEL_TEST_TIMEOUT_MS, now = Date.now } = {}) {
   const controller = new AbortController()
   const cancellation = () => signal?.reason instanceof Error ? signal.reason : new UpstreamError('Text test cancelled', CODE.aborted)
@@ -65,20 +62,15 @@ export async function runModelTest(createStream, { signal, timeoutMs = MODEL_TES
     clearTimeout(timer)
     signal?.removeEventListener('abort', forwardAbort)
     if (onAbort) controller.signal.removeEventListener('abort', onAbort)
-    // Adapter.return() aborts its pending next() before awaiting generator cleanup.
     if (controller.signal.aborted) {
       try { Promise.resolve(iterator?.return?.()).catch(() => {}) } catch { /* the original error wins */ }
     }
   }
 }
 
-/** Keep manual samples apart from the automatic round so an older probe cannot erase them. */
 export function modelAvailability(id, snapshot, listed = false) {
   const probe = listed ? undefined : snapshot?.results?.[id]
   const manual = snapshot?.manualResults?.[id]
-  // Compare a probe's request time with the completed manual measurement, so
-  // an older in-flight probe cannot supersede it merely by finishing later.
-  // Older saved snapshots have only `at`, which retains their previous order.
   const measured = manual && (!probe || manual.at >= (probe.startedAt ?? probe.at)) ? manual : probe
   return {
     availabilitySource: measured === manual && manual ? 'manual' : listed ? 'listing' : 'probe',

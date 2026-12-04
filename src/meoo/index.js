@@ -1,19 +1,4 @@
-/**
- * 秒悟（meoo）额度积分。
- *
- * 这条渠道跟别的不同：它不提供模型，提供的是「一键上线」的算力与部署额度。
- * 所以这里没有适配器、也不往模型选择器里投放任何东西 —— 它只是一张卡，
- * 把用户自己的积分、部署用量、计划等级摆出来，免得每次都要开终端敲 meoo。
- *
- * 一切数据都从官方 CLI 读（`meoo account --json`），理由有三：
- *   1. 额度只有一个真源，插件自己拼 HTTP 等于把官方的字段契约抄一份到本地养着；
- *   2. oauth 的 401 自动刷新由 CLI 负责，插件自己去刷会把 refreshToken 用废 ——
- *      那是一个「用一次就废一个」的令牌，谁抢着刷谁把用户的登录弄丢；
- *   3. CLI 未登录时会明确回 NOT_LOGGED_IN，这个状态要原样透出去，
- *      而不是变成一个 500 让人以为插件挂了。
- *
- * 没装 CLI / 没登录 / 网络断，三种都不是异常，是三种可显示的状态。
- */
+// 1. 额度只有一个真源，插件自己拼 HTTP 等于把官方的字段契约抄一份到本地养着；
 
 import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -21,16 +6,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { resolveDshHome } from '../store.js'
 
-/** 官方 CLI 的最低可用版本：低于它就按「该升级了」显示，但不拦着用。 */
 export const MIN_CLI_VERSION = '0.5.8'
 
-/** 秒悟技能的落地目录：~/.dsh/skills 是 DSH 认的技能根，目录名就是技能名。 */
 export const SKILL_NAME = 'meoo-cli'
 
 const STATUS_TTL_MS = 60_000
 const CLI_TIMEOUT_MS = 20_000
 
-/** 跑一次 CLI，永远不抛：超时、非零退码、装都没装，都变成返回结构里的字段。 */
+// 跑一次 CLI，永远不抛：超时、非零退码、装都没装，都变成返回结构里的字段。
 function runCli(bin, args) {
   return new Promise(resolve => {
     execFile(bin, args, { timeout: CLI_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
@@ -44,7 +27,6 @@ function runCli(bin, args) {
   })
 }
 
-/** 从输出里捞一个 JSON 对象：CLI 偶尔会在前面打一行提示，直接 JSON.parse 会炸。 */
 function parseJson(text) {
   const raw = String(text ?? '').trim()
   if (raw === '') return null
@@ -57,11 +39,10 @@ function parseJson(text) {
   return null
 }
 
-/** 在 PATH 里找可执行文件：不认 shell alias，只认真文件。 */
 function whichBin() {
   const exts = process.platform === 'win32' ? ['.cmd', '.exe', ''] : ['']
   const dirs = String(process.env.PATH ?? '').split(path.delimiter).filter(Boolean)
-  // 家目录里的 npm 全局 bin 常常不在宿主进程的 PATH 里（App 从 Finder 起来就有这个坑）。
+// 家目录里的 npm 全局 bin 常常不在宿主进程的 PATH 里（App 从 Finder 起来就有这个坑）。
   const fallback = [
     path.join(os.homedir(), '.local', 'bin'),
     '/opt/homebrew/bin',
@@ -79,7 +60,6 @@ function whichBin() {
   return ''
 }
 
-/** 版本比较只做「差多少」：够不够用看主次版本，补丁号变了不影响。 */
 function isOlder(version, min) {
   const a = String(version ?? '').split('.').map(part => Number.parseInt(part, 10))
   const b = String(min ?? '').split('.').map(part => Number.parseInt(part, 10))
@@ -91,7 +71,6 @@ function isOlder(version, min) {
   return false
 }
 
-/** 凭证文件只读「是谁、什么类型」，token 一个字都不往外带。 */
 function readCredential() {
   const file = path.join(os.homedir(), '.meoo', 'credentials.json')
   try {
@@ -109,7 +88,6 @@ function readCredential() {
   }
 }
 
-/** 插件自己的开关状态（停用后不查额度、不碰 CLI），不写进 ~/.meoo。 */
 function statePath() {
   return path.join(resolveDshHome(), 'get-it-for-free', 'meoo.json')
 }
@@ -134,7 +112,6 @@ function writeState(next) {
   }
 }
 
-/** 读凭据里的令牌：只用来发只读 GET，绝不拿它去刷新（刷新归 CLI）。 */
 function meooToken() {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.meoo', 'credentials.json'), 'utf8'))
@@ -146,12 +123,6 @@ function meooToken() {
   }
 }
 
-/**
- * 一次只读 GET：/open/v1/cli-compat/account/points。
- *
- * 为什么不用 CLI：CLI 没有 points 子命令，而 account --json 只给三个汇总数，
- * 拿不到「今天这笔登录积分到没到账」。这个 GET 不刷新令牌、不改任何状态。
- */
 async function fetchPoints(token) {
   if (typeof fetch !== 'function' || token === '') return null
   const controller = new AbortController()
@@ -209,7 +180,7 @@ function skillInstalled() {
   }
 }
 
-/** `meoo account --json` 的 points 是三个数，全 0 和「没读到」必须分开。 */
+// `meoo account --json` 的 points 是三个数，全 0 和「没读到」必须分开。
 function readPoints(data) {
   const points = data?.points ?? null
   if (points === null || typeof points !== 'object') return null
@@ -227,7 +198,6 @@ function readPoints(data) {
   }
 }
 
-/** 部署额度：limit 为 -1 表示不限额，别渲染成「剩余 -1」。 */
 function readDeployQuota(data) {
   const raw = data?.deployQuota ?? null
   if (raw === null || typeof raw !== 'object') return null
@@ -243,29 +213,20 @@ function readDeployQuota(data) {
   return { static: stat, image }
 }
 
-/**
- * 一条 meoo 通道。
- *
- * @param {{logger?: {info?: Function, warn?: Function}, now?: () => number}} [options]
- */
 export function createMeoo(options = {}) {
   const logger = options.logger ?? null
   const now = typeof options.now === 'function' ? options.now : Date.now
   let memo = null
-  /** 正在跑的那一个 `meoo login`：占着它的回调端口，不能开第二份。 */
+// 正在跑的那一个 `meoo login`：占着它的回调端口，不能开第二份。
   let loginChild = null
-
-  /** 读一次全量状态。force 为真时跳过 60 秒缓存。 */
   async function status({ force = false } = {}) {
     if (force !== true && memo !== null && now() - memo.at < STATUS_TTL_MS) {
       return { ...memo.value, cached: true }
     }
-
     const bin = whichBin()
     const credential = readCredential()
     const skill = { installed: skillInstalled(), target: skillPath(), fileCount: 0 }
     const fetchedAt = new Date(now()).toISOString()
-
     if (bin === '') {
       const value = {
         cli: { installed: false, path: '', version: '', minRequired: MIN_CLI_VERSION, outdated: false },
@@ -283,7 +244,6 @@ export function createMeoo(options = {}) {
       memo = { at: now(), value }
       return value
     }
-
     const versionRun = await runCli(bin, ['--version'])
     const version = (versionRun.stdout.match(/\d+\.\d+\.\d+/g) ?? [''])[0]
     const cli = {
@@ -293,7 +253,6 @@ export function createMeoo(options = {}) {
       minRequired: MIN_CLI_VERSION,
       outdated: version !== '' && isOlder(version, MIN_CLI_VERSION),
     }
-
     const accountRun = await runCli(bin, ['account', '--json'])
     const payload = parseJson(accountRun.stdout)
     const failed = accountRun.code !== 0 || payload === null
@@ -301,9 +260,6 @@ export function createMeoo(options = {}) {
     const errorMessage = typeof payload?.error?.message === 'string' ? payload.error.message : ''
     const errorHint = typeof payload?.error?.hint === 'string' ? payload.error.hint : ''
     const notLoggedIn = errorCode === 'NOT_LOGGED_IN'
-
-    // 未登录不是故障：CLI 回 NOT_LOGGED_IN 就是它本来的回答，
-    // 卡片照实写「还没登录」，别把日志刷成一条警告。
     if (failed) {
       const value = {
         cli,
@@ -329,7 +285,6 @@ export function createMeoo(options = {}) {
       memo = { at: now(), value }
       return value
     }
-
     const data = payload?.data ?? payload
     const warnings = Array.isArray(data?.warnings) ? data.warnings.filter(row => typeof row === 'string') : []
     const plan = data?.plan !== null && typeof data?.plan === 'object'
@@ -358,11 +313,8 @@ export function createMeoo(options = {}) {
       skill,
       partial: data?.partial === true,
       warnings,
-      // 停用只是插件这边不再使用它：凭据、CLI、账号都原样留着，随时能开回来。
       disabled: readState().enabled === false,
-      // CLI 车道单独一个开关：关掉只是这条车道不干活，额度那张卡照常能看。
       cliDisabled: readState().cliEnabled === false,
-      // 卡片上的「积分 / 今日签到」靠这一份实时数（account --json 只有汇总）。
       live: await fetchPoints(meooToken()),
       fetchedAt,
       cached: false,
@@ -371,16 +323,11 @@ export function createMeoo(options = {}) {
     memo = { at: now(), value }
     return value
   }
-
-  /** 登录这一步只能人来做（要开浏览器授权）。这里只给一句能照抄的话。 */
   function login() {
     const bin = whichBin('meoo')
     if (!bin) {
       return { pending: false, started: false, error: 'CLI_MISSING', hint: '先装 CLI：npm i -g @aliyun-meoo/cli@latest' }
     }
-    // CLI 自己会开浏览器（输出「正在打开浏览器…」并打印 authorize 链接），所以
-    // 插件这边只要把它跑起来，授权页就出来了。不 detach、不接管它的回调端口：
-    // 那个 127.0.0.1:随机端口的本地 server 是 CLI 自己起的，插手只会弄坏它。
     if (loginChild !== null) {
       return { pending: true, started: true, running: true, hint: '授权页应该已经开着，去浏览器点「授权」。' }
     }
@@ -399,10 +346,6 @@ export function createMeoo(options = {}) {
       return { pending: false, started: false, error: String(error?.message ?? error) }
     }
   }
-
-  /**
-   * 升级 CLI 本体。只调官方 upgrade 命令，插件不自己下二进制、不自己比版本。
-   */
   async function upgrade() {
     const bin = whichBin()
     if (bin === '') return { ok: false, error: '没找到 meoo 命令：npm i -g @aliyun-meoo/cli@latest' }
@@ -415,8 +358,6 @@ export function createMeoo(options = {}) {
     }
     return { ok: true, output: (run.stdout || run.stderr).trim().slice(0, 2000), ...(await status({ force: true })) }
   }
-
-  /** 卡片上的「测试」：跑一次 whoami，量一个耗时出来。 */
   async function test() {
     const bin = whichBin()
     if (bin === '') return { ok: false, ms: 0, message: '没找到 meoo 命令：npm i -g @aliyun-meoo/cli@latest' }
@@ -432,13 +373,9 @@ export function createMeoo(options = {}) {
     }
     return { ok: false, ms, message: code === 'NOT_LOGGED_IN' ? '还没登录' : (message === '' ? `退出码 ${run.code}` : message) }
   }
-
-  /** 卡片上的「续期」：重新走一次授权（凭证是 CLI 自己保管的，插件只负责触发）。 */
   function renew() {
     return login()
   }
-
-  /** 卡片上的「移除」：调官方 logout 清掉本机凭证，不删任何远端数据。 */
   async function logout() {
     const bin = whichBin()
     if (bin === '') return { ok: false, error: '没找到 meoo 命令' }
@@ -447,16 +384,12 @@ export function createMeoo(options = {}) {
     if (run.code !== 0) return { ok: false, error: run.stderr.trim().slice(0, 300) || `退出码 ${run.code}` }
     return { ok: true, ...(await status({ force: true })) }
   }
-
-  /** 卡片上的「停用 / 启用」：只写插件自己的开关。 */
   async function setEnabled(enabled) {
     const state = readState()
     const ok = writeState({ ...state, enabled: enabled !== false })
     memo = null
     return { ok, enabled: enabled !== false, ...(await status({ force: true })) }
   }
-
-  /** CLI 车道自己的开关（对应卡片上的停用/启用）。 */
   async function setCliEnabled(enabled) {
     const state = readState()
     const ok = writeState({ ...state, cliEnabled: enabled !== false })
@@ -464,14 +397,7 @@ export function createMeoo(options = {}) {
     return { ok, cliEnabled: enabled !== false, ...(await status({ force: true })) }
   }
 
-  /**
-   * 卡片上的「签到」。
-   *
-   * 秒悟没有独立的签到接口：实测 /open/v1/cli-compat 下的 daily-login、
-   * checkin、check-in、benefits/daily_login/claim 全是 404。每日登录积分是
-   * 登录那一刻由服务端发的（points 里 DAILY_LOGIN 这条 grant 就是它）。
-   * 所以这里只做两件事：已经发了就说「今天已领」；还没发就把授权流程再走一次。
-   */
+// 秒悟没有独立的签到接口：实测 /open/v1/cli-compat 下的 daily-login、
   async function claim() {
     const token = meooToken()
     if (token === '') return { ok: false, code: 'NOT_LOGGED_IN', hint: '先点「添加账号」登录。' }
@@ -487,6 +413,5 @@ export function createMeoo(options = {}) {
       ...login(),
     }
   }
-
   return { status, login, upgrade, test, renew, logout, setEnabled, setCliEnabled, claim, dispose() { memo = null } }
 }

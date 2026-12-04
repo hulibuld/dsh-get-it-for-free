@@ -1,22 +1,8 @@
-/**
- * QwenWorkCN 网关 REST 客户端。
- *
- * 全部端点均在 2026-02-21 实测返回 HTTP 200（见 _qwen_probe/探测报告.md）：
- *   GET /api/v2/quota/usage                                                   额度
- *   GET /api/v2/user/plan                                                     套餐
- *   GET /api/v3/user/status                                                   账号状态
- *   GET /api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing
- *   GET /api/v1/adapter/auth/identities                                       身份
- *   GET /algo/api/v1/ping                                                     连通性
- *
- * 注意：/api/v2/model/list 与 /api/v2/service/pro/sse/* 需要 COSY 签名，403，
- * 不属于本模块职责（签名由 signer-session.js 负责）。
- */
+// 全部端点均在 2026-02-21 实测返回 HTTP 200（见 _qwen_probe/探测报告.md）：
 
 import { QwenAuthError, ErrorCode } from './errors.js';
 import { DEFAULT_BASE_URL } from './auth.js';
 
-/** 与 App 1.0.5 保持一致的客户端标识 */
 export const APP_VERSION = '1.0.5';
 export const APP_RELEASE_VERSION = '1.0.5-26090806';
 export const APP_BUILD = '26090806';
@@ -44,9 +30,6 @@ export const ENDPOINTS = {
   identities: '/api/v1/adapter/auth/identities',
 };
 
-/**
- * 低层 GET：统一错误分类。
- */
 export async function apiGet(pathname, token, opts = {}) {
   const baseUrl = opts.baseUrl ?? DEFAULT_BASE_URL;
   const doFetch = opts.fetchImpl ?? globalThis.fetch;
@@ -69,7 +52,6 @@ export async function apiGet(pathname, token, opts = {}) {
   } finally {
     clearTimeout(timer);
   }
-
   const text = await res.text().catch(() => '');
   if (res.status === 401 || res.status === 403) {
     throw new QwenAuthError(
@@ -95,30 +77,19 @@ export async function apiGet(pathname, token, opts = {}) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 业务查询
-// ---------------------------------------------------------------------------
-
-/** 连通性探针 */
 export async function ping(opts = {}) {
   return apiGet(ENDPOINTS.ping, opts.token ?? '', opts);
 }
 
-/**
- * 从 account-context 响应中抽取积分/额度/套餐（主数据源）。
- */
 export function extractAccountContext(payload) {
   const data = payload?.data ?? payload ?? {};
   const quota = data.quota ?? {};
   const plan = data.plan ?? {};
   const user = data.user ?? {};
   const page = data.page ?? {};
-
   const remaining = firstNumber(quota.remaining, quota.remaining_quota, quota.left);
   const total = firstNumber(quota.total, quota.total_quota, quota.limit);
-  // 服务端对 Free 套餐返回 total: null，此时 used 也多为 null（而非 0）
   const used = firstNumber(quota.used, quota.used_quota);
-
   return {
     user: {
       id: user.id ?? null,
@@ -148,11 +119,9 @@ export function extractAccountContext(payload) {
       used,
       unit: quota.unit ?? 'credits',
       exceeded: quota.exceeded ?? null,
-      // 百分比字段缺失时按 remaining/total 推导；Free 套餐 total 为 null 时保持 null
       usedPercentage: firstNumber(quota.used_percentage, quota.total_usage_percentage)
         ?? (total ? Math.round(((used ?? 0) / total) * 100) : null),
     },
-    // page_quota 位于 account-context 的 page 段（不是 plan 段）
     page: {
       quota: page.page_quota ?? null,
       monthRequests: page.month_requests ?? null,
@@ -165,7 +134,6 @@ export function extractAccountContext(payload) {
   };
 }
 
-/** 额度（独立的轻量端点，字段是 snake_case） */
 export function extractQuotaUsage(payload) {
   if (!payload || typeof payload !== 'object') return null;
   return {
@@ -181,21 +149,7 @@ export function extractQuotaUsage(payload) {
   };
 }
 
-/** 套餐 */
-export function extractUserPlan(payload) {
-  if (!payload || typeof payload !== 'object') return null;
-  return {
-    userType: payload.user_type ?? null,
-    planTierName: payload.plan_tier_name ?? null,
-    planTier: payload.plan_tier ?? null,
-    isPersonalVersion: payload.is_personal_version ?? null,
-    organization: payload.organization ?? null,
-  };
-}
-
-/** 打包查询账号概览（设置卡片主数据源） */
 export async function fetchAccountOverview(token, opts = {}) {
-  // account-context 是主数据源；它挂掉时退到轻量端点，保证卡片仍能渲染
   let context = null;
   let contextError = null;
   try {
@@ -204,9 +158,7 @@ export async function fetchAccountOverview(token, opts = {}) {
   } catch (e) {
     contextError = e;
   }
-
   if (!context) {
-    // 降级：额度 + 套餐分开取
     const [usage, plan] = await Promise.all([
       apiGet(ENDPOINTS.quotaUsage, token, opts).catch(() => null),
       apiGet(ENDPOINTS.userPlan, token, opts).catch(() => null),
@@ -223,14 +175,9 @@ export async function fetchAccountOverview(token, opts = {}) {
       rawPlan: plan,
     };
   }
-
   return { ...context, degraded: false, usage: null };
 }
 
-/**
- * 账号信息（阶段 B 交付要求的最小集）。
- * @returns {Promise<{ name: string|null, tier: string|null, planId: string|null, quota: object|null }>}
- */
 export async function fetchAccountInfo(token, opts = {}) {
   const overview = await fetchAccountOverview(token, opts);
   return {
@@ -241,10 +188,6 @@ export async function fetchAccountInfo(token, opts = {}) {
     quota: overview.quota ?? null,
   };
 }
-
-// ---------------------------------------------------------------------------
-// 工具
-// ---------------------------------------------------------------------------
 
 function firstNumber(...vals) {
   for (const v of vals) {

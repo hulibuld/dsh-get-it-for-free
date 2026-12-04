@@ -1,8 +1,3 @@
-/** 恢复缺终帧的纯推理断流，或正常收尾却只有思考的空停；所有模型共用同一策略。
- *
- * 总时限覆盖首段与续写段；传输层另有按字节刷新的空闲截止。
- * 不再为 EAC 增加独立的有效输出截止，允许排队、静默思考和只有心跳的等待。
- */
 export const RECOVERY_DEFAULTS = Object.freeze({
   maxContinuationMs: 1800000,
   totalTimeoutMs: 1800000,
@@ -21,7 +16,6 @@ export function recoveryPolicy(value) {
   return policy
 }
 
-/** 可恢复的共性：策略开启、总时窗未过、纯思考检查点齐备；不问终帧。 */
 function recoverable(outcome, policy, elapsedMs) {
   return policy.enabled && elapsedMs < policy.totalTimeoutMs
     && outcome.sawReasoning === true
@@ -34,11 +28,7 @@ export function canRecover(outcome, policy, elapsedMs) {
   return outcome.sawFinish !== true && recoverable(outcome, policy, elapsedMs)
 }
 
-/**
- * 上游正常发了 stop 终帧却只有思考、没有正文：宿主（pi-ai）会把这种回合判成
- * 空响应，所以同样从检查点续写一次要正文。终帧本身是不是「正常收尾」由调用
- * 方用 finish 归类把关，这里只认「确实收到过终帧」。
- */
+// 上游正常发了 stop 终帧却只有思考、没有正文：宿主（pi-ai）会把这种回合判成
 export function canRecoverSilentStop(outcome, policy, elapsedMs) {
   return outcome.sawFinish === true && recoverable(outcome, policy, elapsedMs)
 }
@@ -62,14 +52,6 @@ export function recoveryMessages(messages, checkpoint) {
   return [...messages, { role: 'user', content: [{ type: 'text', text: instruction }] }]
 }
 
-/**
- * A turn whose answer text hit the output ceiling (finish `length`) was cut
- * mid-answer, not faulted: the harness shows "send 继续 to resume" and the user
- * has to do it by hand (issue #28). Feed the partial answer back as an
- * assistant turn and ask for exactly one continuation with the remaining
- * budget. No checkpoint injection — the draft is already valid assistant
- * output, and the wire's own history carries it.
- */
 export function continuationMessages(messages, partialAnswer) {
   const trimmed = typeof partialAnswer === 'string' ? partialAnswer.trim() : ''
   const history = trimmed === '' ? messages : [...messages, { role: 'assistant', content: trimmed }]
@@ -81,7 +63,6 @@ export function continuationMessages(messages, partialAnswer) {
   return [...history, { role: 'user', content: [{ type: 'text', text: instruction }] }]
 }
 
-/** 文本字节只作保守余量检查，不宣称是模型 tokenizer 的精确计数。 */
 export function checkpointFits(payload, entry, checkpoint, outputBudget) {
   const context = entry.contextWindow
   if (!Number.isFinite(context) || context <= 0) return true
@@ -103,7 +84,6 @@ export function addUsage(total, usage, present) {
   return next
 }
 
-/** 终态异常时关闭已交给消费者的块；工具只组装，不在这里执行。 */
 export function createBlockTracker() {
   const blocks = new Map()
   return {

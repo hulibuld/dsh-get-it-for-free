@@ -1,9 +1,3 @@
-// 豆包工作通道：账号库 + 额度 + 模型目录 + 每日签到。
-//
-// 和 pack.js 里那些渠道不同，这一层完全长在我们自己的插件里（不去动 vendored
-// 的 pack.js），原因很简单：那份文件改坏一次就会整个渠道层加载失败，而豆包
-// 这边每次对接都需要反复试协议，不该拿全渠道的可用性去赌。
-
 import os from 'node:os'
 import path from 'node:path'
 
@@ -31,11 +25,8 @@ const PROBE_TIMEOUT_MS = 20_000
 const DEFAULT_GROUP = 'pc_incentive_task_mvp_v3'
 const CONFIRM_DELAYS = [0, 2_000, 4_000]
 
-// 上次从哪个 profile 目录里读到了豆包登录态。下次先只读它（命中就收工），
-// 免得每次自愈都去解 4 个浏览器的钥匙串、扫 21 个目录。
 let lastBrowserProfile = ''
 
-/** 只认 sessionid：它唯一，能认人；s_v_web_id 每次开页都会重铸，认不了。 */
 function sessionIdOf(cookieHeader) {
   return /(?:^|;\s*)sessionid=([^;]+)/.exec(String(cookieHeader ?? ''))?.[1] ?? ''
 }
@@ -58,24 +49,17 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
   const dir = home ?? defaultDoubaoHome(env)
   const cache = new Map()
 
-  // 任何会改变「选择器里能看到哪些模型」的写入都要广播一次，否则宿主那份
-  // adapters 快照要等到下次重启才更新，用户看到的就是「面板说 12 个模型，
-  // 右下角一个都没有」。
+// 任何会改变「选择器里能看到哪些模型」的写入都要广播一次，否则宿主那份
   function notify() {
     try { onChange?.() } catch { /* 广播失败不影响数据本身 */ }
   }
-
-  // 上次拉到的目录先落盘，下次冷启动直接拿它顶上；上游不可达时也不至于
-  // 让整组模型从选择器里消失。
   async function rememberRoster(models) {
     const rows = (models ?? []).map(item => ({
       id: item.id,
       name: item.name ?? item.id,
       contextWindow: Number(item.contextWindow) || 0,
       ratio: typeof item.ratio === 'string' ? item.ratio : '',
-      // 这两项是选择器元数据的一部分，不是「顺手存的附件」：
-      // reasoning 决定模型有没有思考强度菜单，isTaskMode 决定请求走哪条 agent 模式。
-      // 少了前者，宿主这一组模型永远显示「不支持调思考强度」。
+// 少了前者，宿主这一组模型永远显示「不支持调思考强度」。
       reasoning: Array.isArray(item.reasoning) ? item.reasoning : [],
       isTaskMode: item.isTaskMode === true,
     }))
@@ -91,21 +75,17 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       logger?.warn?.(`[doubao] roster 落盘失败：${String(error?.message ?? error).slice(0, 160)}`)
     }
   }
-
   function cached(id) {
     return cache.get(id) ?? { quota: null, models: null, quotaAt: 0, modelsAt: 0, probe: null, probeAt: 0 }
   }
-
   async function load() {
     return readStore(dir)
   }
-
   async function save(store) {
     return writeStore(dir, store)
   }
 
-  // 面板上四个刷新按钮各自只该动自己那一块：点「刷新模型」不该顺带把余额
-  // 也重拉一遍，否则一次点击就是三个上游请求。
+// 也重拉一遍，否则一次点击就是三个上游请求。
   async function refreshAccount(account, { force = false, only = 'all' } = {}) {
     const row = cached(account.id)
     const now = Date.now()
@@ -145,7 +125,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     cache.set(account.id, next)
     return next
   }
-
   function view(account, row, disabled = new Set()) {
     const quota = row.quota
     const modelList = (row.models ?? []).map(item => ({
@@ -183,11 +162,9 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       lastCheckin: account.lastCheckin ?? null,
     }
   }
-
   function disabledSet(store) {
     return new Set(Array.isArray(store.disabledModels) ? store.disabledModels : [])
   }
-
   async function status({ force = false } = {}) {
     const store = await load()
     const disabled = disabledSet(store)
@@ -199,7 +176,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     )
     return { home: dir, accounts, disabledModels: [...disabled], updatedAt: store.updatedAt }
   }
-
   async function addAccount({ cookie, name } = {}) {
     const cookieHeader = parseCookieText(cookie)
     if (cookieHeader === '' || !hasSession(cookieHeader)) {
@@ -213,7 +189,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       if (info.uid !== '') uid = info.uid
       if (resolvedName === '' && info.name !== '') resolvedName = info.name
     } catch (error) {
-      // 探不到名字不算失败：cookie 可能是刚签的，先存下来，下一次刷新会补上
       logger?.warn?.(`[doubao] account probe failed: ${String(error?.message ?? error).slice(0, 160)}`)
     }
     if (uid === '') uid = `anon_${Date.now().toString(36)}`
@@ -233,17 +208,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     notify()
     return { account: view(account, cached(account.id)), count: next.accounts.length }
   }
-
-  /**
-   * 从本机浏览器直接接入：把每份已登录 profile 建成一条账号。
-   *
-   * 这是**主路**。用户 Chrome 里本来就登着豆包，插件却让他在一个全新的临时
-   * 浏览器里再扫一次码 —— 而自愈（healAccount）天天在读同一个 cookie 库。
-   * 登录与自愈读的是同一个源，就没理由多扫一次码。
-   *
-   * 一条 profile 一份 sessionid → 一份账号；现有库里已有同一 sessionid 的跳过
-   * （同一个人不该出现两行）。返回建了几条、跳过几条，读不到浏览器不算错误。
-   */
   async function importFromBrowser() {
     let snapshot = null
     try {
@@ -259,7 +223,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     }
     if (snapshot === null) return { created: 0, skipped: 0, accounts: [], error: '' }
     lastBrowserProfile = snapshot.profile
-
     const store = await load()
     const seen = new Set(store.accounts.map(row => sessionIdOf(row.cookieHeader)).filter(value => value !== ''))
     const created = []
@@ -273,8 +236,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       }
       seen.add(session)
       try {
-        // 走 addAccount 同一条路径：同样校验 sessionid、同样探账号名、
-        // 同样落盘广播 —— 「浏览器直读」和「手动粘贴」存下来的是同一种记录。
         const saved = await addAccount({ cookie: cookieHeader, name: '' })
         created.push(saved.account ?? null)
         if (typeof candidate.profile === 'string' && candidate.profile !== '') lastBrowserProfile = candidate.profile
@@ -288,7 +249,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     }
     return { created: created.length, skipped, accounts: created.filter(row => row !== null), error: '' }
   }
-
   async function removeAccount(id) {
     const store = await load()
     const next = await save({ ...store, accounts: store.accounts.filter(row => row.id !== id) })
@@ -296,14 +256,12 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     notify()
     return { count: next.accounts.length }
   }
-
   async function requireAccount(id) {
     const store = await load()
     const account = store.accounts.find(row => row.id === id)
     if (!account) throw Object.assign(new Error(`没有这个豆包账号：${id}`), { code: 'NOT_FOUND' })
     return { store, account }
   }
-
   async function rememberCheckin(account, lastCheckin) {
     const store = await load()
     const accounts = store.accounts.map(row => (row.id === account.id ? { ...row, lastCheckin } : row))
@@ -311,10 +269,7 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     return lastCheckin
   }
 
-  // 签到只有一种成功判据：活动详情里那条 daily_checkin 变成「今天已签」。
-  // landing 回执的 checked_in 只是「请求被接受」，不能当完成。
-  // 现役无入口（2026-11-20 T7 清理）：面板按钮已删、/doubao/checkin 路由与后台定时器
-  // 都已移除，checkin / checkinAll 只剩函数体，保留待恢复（要恢复就重接路由+定时器）。
+// 签到只有一种成功判据：活动详情里那条 daily_checkin 变成「今天已签」。
   async function checkin(id, { dryRun = false } = {}) {
     const { account } = await requireAccount(id)
     const steps = []
@@ -352,9 +307,7 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       } catch (error) {
         const detailCode = error instanceof DoubaoError ? error.code : ''
         if (detailCode === ERROR.RUNTIME_UNAVAILABLE) {
-          // 710010702 是 /alice/ug/campaign/landing/checkin 对 web 会话的无条件系统错误：
-          // 抓包实测 22 组参数（scene/biz_params/AgwCommonParam/referer/桌面端 aid）全部同码，
-          // 活动页自己也写着「该活动仅支持在豆包电脑版参与」。不是脚本缺参数，是服务端看客户端上下文。
+// 抓包实测 22 组参数（scene/biz_params/AgwCommonParam/referer/桌面端 aid）全部同码，
           const message = '签到接口只认豆包电脑客户端：web 会话调 /alice/ug/campaign/landing/checkin 恒返回 710010702（已实测 22 组参数），请在电脑客户端里点一次签到'
           await rememberCheckin(account, { at: Date.now(), status: 'needs-manual', task: task.code, message })
           return { status: 'needs-manual', message, task: task.code, steps }
@@ -366,7 +319,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
         await rememberCheckin(account, { at: Date.now(), status: 'claimed', task: task.code })
         return result
       }
-      // landing 接受了请求，但详情可能异步刷新：0/2/4 秒各回查一次
       for (const delay of CONFIRM_DELAYS) {
         if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
         const again = await fetchCampaignDetail(account.cookieHeader, detail.group, { timeoutMs: PROBE_TIMEOUT_MS })
@@ -392,9 +344,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       return { status: 'error', code: detail.code, message: detail.message, steps }
     }
   }
-
-  // 面板的「续期 / 刷新余额 / 刷新模型」三个按钮映射到 part：
-  // probe 只重新确认登录态，quota 只重拉额度，models 只重拉目录。
   async function refresh({ id = '', part = 'all', force = false } = {}) {
     const store = await load()
     const disabled = disabledSet(store)
@@ -403,7 +352,7 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     for (const account of rows) {
       accounts.push(view(account, await refreshAccount(account, { only: part, force }), disabled))
     }
-    // 刷新模型之后目录要落到快照里，否则下一次挂载又回到「面板有、选择器没有」。
+// 刷新模型之后目录要落到快照里，否则下一次挂载又回到「面板有、选择器没有」。
     if (part === 'models' || part === 'all') {
       const merged = new Map()
       for (const row of accounts) {
@@ -417,9 +366,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     }
     return { accounts, disabledModels: [...disabled] }
   }
-
-  // 模型开关只影响我们自己的目录展示（豆包上游一次请求带一个 model_item_key，
-  // 从来没有「一次问全部模型」的调用），所以关掉一个模型＝面板上不再列它。
   async function setModelsDisabled({ ids = [], disabled = true } = {}) {
     const store = await load()
     const current = new Set(disabledSet(store))
@@ -433,7 +379,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     notify()
     return { disabledModels: [...disabledSet(next)] }
   }
-
   async function updateAccount(id, patch = {}) {
     const store = await load()
     let found = null
@@ -447,9 +392,7 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     notify()
     return { account: view(found, cached(id), disabledSet(next)) }
   }
-
   async function checkinAll({ dryRun = false } = {}) {
-    // 现役无入口（理由见 checkin 上方注释）：只剩实现，供恢复时复用。
     const store = await load()
     const rows = []
     for (const account of store.accounts) {
@@ -467,8 +410,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       failed: rows.filter(row => row.status === 'error').length,
     }
   }
-
-  // 真正发一条消息出去。面板上的「测一测」和以后接进模型选择器的对话都走这里。
   async function talk(id, { modelId = '0', prompt, reasoningLevel, taskMode = false, conversationId = '' } = {}) {
     const { account } = await requireAccount(id)
     const result = await chat(account.cookieHeader, {
@@ -481,12 +422,7 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     })
     return { ...result, accountId: account.id, accountName: account.name }
   }
-
-  // 卡片上的「智商检测」：问一个答案是固定值的小问题，把首字延迟和整段耗时
-  // 一起报回去。选 9.9 与 9.11 是因为不少模型会按字符串长度答错，一眼能看出
-  // 这次到底是真模型在答还是缓存/降级在答。
   const DEGRADE_PROMPT = '只回答一个词，不要解释：9.11 和 9.9 哪个大？'
-
   async function degrade({ id = '', modelId = '0' } = {}) {
     const store = await load()
     const account = id !== '' ? store.accounts.find(row => row.id === id) : store.accounts[0]
@@ -521,9 +457,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       }
     }
   }
-
-  // 模型选择器要的是「所有启用账号的模型并集」：只要目录，不要额度与探针，
-  // 所以这里只刷 models 那一片。关掉的模型不进并集 —— 面板上的开关就是这里生效。
   async function models() {
     const store = await load()
     const disabled = disabledSet(store)
@@ -541,19 +474,11 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     return rows
   }
 
-  // 同步视角的那一份：只读本地快照，永不发网络请求。
-  //
-  // 宿主的 registerAdapter 会在挂载时问一次 listModels，那一问如果卡在网络上，
-  // 整组模型就挂不上（而且挂不上之后没有任何重试入口）。所以这条路径必须
-  // 立刻有答案：有快照就给快照，没快照就返回空表 + 后台自己去拉。
+// 整组模型就挂不上（而且挂不上之后没有任何重试入口）。所以这条路径必须
   async function modelsSnapshot() {
     try {
       const store = await load()
       const disabled = disabledSet(store)
-      // 这里不看账号数量。原来 enabled.size === 0 就返回空表，把
-      // 「没登录 / 卡被关掉」和「这个渠道没有模型」混成一件事：右下角选择器
-      // 看不到豆包，而面板上明明写着「模型 12/12」。目录是服务的属性，
-      // 账号可用性是请求的属性，两件事不共用一个闸门。
       const roster = (store.roster ?? []).filter(row => !disabled.has(row.id))
       if (roster.length > 0) {
         return roster.map(row => ({
@@ -572,15 +497,10 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
       return []
     }
   }
-
-  /** 快照是不是空的：空表时适配器要主动催一次后台刷新。 */
   async function needsRoster() {
     const rows = await modelsSnapshot()
     return rows.length === 0
   }
-
-  // 轮着用一个账号：一个账号同一时刻只有一个会话活得舒服（上游给 3 个并发槽，
-  // 超了回 TM.00001041），轮询能把多账号摊平。
   let cursor = 0
   async function pickAccount() {
     const store = await load()
@@ -590,11 +510,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     cursor += 1
     return await healAccount(account)
   }
-
-  // 存的 cookie 会安静地烂掉：网页端每次开页重铸 s_v_web_id、续期换 sessionid，
-  // 插件里那份过几小时就成旧号，请求照样 200，但首帧就 710022004（用户看到的
-  // 是「该内容涉嫌违反豆包使用规范」）。这里在真正发请求前对齐一次浏览器里的
-  // 当前那份，读不到浏览器就维持原样。
   const HEAL_INTERVAL_MS = 60_000
   const healedAt = new Map()
   async function healAccount(account, { force = false } = {}) {
@@ -624,15 +539,9 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     logger?.info?.(`[doubao] 已按 ${snapshot.browser} 的当前 cookie 对齐账号 ${account.name}（${merged.reason}）`)
     return { ...account, cookieHeader: merged.cookieHeader }
   }
-
-  // 登录流：开一个干净的浏览器，用户登完就抓 cookie。抓到的 cookie 走
-  // addAccount 同一条路径（同样校验 sessionid、同样探测账号名），
-  // 所以「点按钮登录」和「手动粘贴」存下来的是同一种记录。
   const login = createLoginFlow({ logger, addAccount: input => addAccount(input) })
 
-  // 直读命中时 POST 直接回 done，但卡片是靠 GET /doubao/login 轮询收尾的 ——
-  // 这里把那次 done 记下来挂给轮询，否则卡片会白等十分钟。
-  // 两分钟后作废：之后该显示的是登录窗的真实状态，不是一条陈旧的成功。
+// 这里把那次 done 记下来挂给轮询，否则卡片会白等十分钟。
   let directLogin = null
   function rememberDirectLogin(result) {
     if (!result || Number(result.created) < 1) return null
@@ -661,7 +570,6 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     remember: result => rememberDirectLogin(result),
     get busy() { return login.busy },
   }
-
   return {
     home: dir,
     status,

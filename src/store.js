@@ -1,26 +1,7 @@
-/**
- * Plugin-owned durable state: user settings, usage history, probe results, and
- * the forward proxy's key ring.
- *
- * Storage is a plain JSON file under the harness home rather than a harness
- * service on purpose. The settings seam changed shape between the two kernel
- * lines this plugin has to run on (the older one exposes a registrable
- * namespace, the newer one projects volatile plugin config), and the storage
- * domain needs composition rows a bare profile may not mount. A file the plugin
- * owns behaves identically on both, and usage history is high-cardinality
- * telemetry that does not belong in a configuration document anyway.
- *
- * Writes are coalesced and land through a temp file + rename, so a crash mid
- * write cannot leave a truncated store.
- *
- * @module src/store.js
- */
-
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 
-/** Same resolution the harness home-paths helper uses: `$DSH_HOME` else `~/.dsh`. */
 export function resolveDshHome() {
   const fromEnv = process.env.DSH_HOME
   if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return fromEnv.trim()
@@ -28,19 +9,11 @@ export function resolveDshHome() {
 }
 
 export const DATA_DIR_NAME = 'get-it-for-free'
-/** 旧版数据目录名：首次启动时若新目录不存在则整体复制过来。 */
 export const LEGACY_DATA_DIR_NAME = 'free-ride'
 
-/** Bumped when the shape or the meaning of a stored field changes. */
 export const STATS_VERSION = 3
 
 export class JsonStore {
-  /**
-   * @param {string} file - absolute path
-   * @param {object} initial - value used when the file does not exist yet
-   * @param {{log?: (message: string) => void}} [options] - write-failure channel;
-   *   without it a flush that cannot write (disk full, permissions) stays silent
-   */
   constructor(file, initial, { log } = {}) {
     this.file = file
     this.value = initial
@@ -51,7 +24,6 @@ export class JsonStore {
     this.writeFailed = false
     this.load()
   }
-
   load() {
     try {
       const raw = fs.readFileSync(this.file, 'utf8')
@@ -60,29 +32,20 @@ export class JsonStore {
         this.value = { ...this.value, ...parsed }
       }
     } catch {
-      // Absent is normal; unreadable is not. Keep the damaged file: without this
-      // the next scheduled flush renames a fresh default over it and the user's
-      // settings — the forward key, the acknowledged announcements — are gone with
-      // nothing on disk to recover and nothing in the log to explain.
       try {
         if (fs.existsSync(this.file)) fs.copyFileSync(this.file, `${this.file}.corrupt-${Date.now()}`)
       } catch { /* a home we cannot write to is not this file's problem */ }
     }
   }
-
   get() {
     return this.value
   }
-
-  /** Merge a patch in and schedule the write. Returns the new value. */
   update(patch) {
     if (this.disposed) return this.value
     this.value = { ...this.value, ...patch }
     this.schedule()
     return this.value
   }
-
-  /** Mutate through a callback; used for read-modify-write on nested state. */
   edit(mutate) {
     if (this.disposed) return this.value
     const next = mutate(structuredClone(this.value))
@@ -90,7 +53,6 @@ export class JsonStore {
     this.schedule()
     return this.value
   }
-
   schedule(delayMs = 800) {
     if (this.disposed) return
     this.dirty = true
@@ -99,10 +61,8 @@ export class JsonStore {
       this.timer = undefined
       this.flush()
     }, delayMs)
-    // Telemetry must never hold the process open.
     this.timer.unref?.()
   }
-
   flush() {
     if (!this.dirty || this.disposed) return
     this.dirty = false
@@ -113,14 +73,6 @@ export class JsonStore {
       fs.renameSync(temp, this.file)
       this.writeFailed = false
     } catch (error) {
-      // fail-soft: the next mutation retries, and nothing downstream depends on
-      // it — but a home that cannot be written to loses every statistic and
-      // every acknowledged setting, so the first failure gets said out loud
-      // instead of rotting silently (repeat failures stay quiet: one line per
-      // incident, not one per scheduled flush).
-      // Re-arm `dirty`: it was cleared before the attempt, so dispose()'s
-      // final flush would otherwise skip a write that never landed and drop
-      // the session's last changes silently.
       this.dirty = true
       if (!this.writeFailed) {
         this.writeFailed = true
@@ -128,21 +80,14 @@ export class JsonStore {
       }
     }
   }
-
   dispose() {
     if (this.timer !== undefined) { clearTimeout(this.timer); this.timer = undefined }
-    // Persist what this generation changed, THEN lock the store: late callbacks
-    // from a hot-reloaded-away generation (an in-flight feed poll, a pending
-    // update check) must never write over the successor generation's state.
-    // The disposal order makes this safe — the successor's stores are created
-    // only after the previous generation's disposers have run.
     this.flush()
     this.disposed = true
     this.dirty = false
   }
 }
 
-/** `YYYY-MM-DD` in the machine's own calendar, which is what a heatmap needs. */
 export function dayKey(at = Date.now()) {
   const date = new Date(at)
   const y = date.getFullYear()
@@ -151,11 +96,8 @@ export function dayKey(at = Date.now()) {
   return `${y}-${m}-${d}`
 }
 
-/** 3.3.0 拆掉免登录车道（匿名清单 / Kilo / 免费池）后，这四个键不再有任何
- *  读者。留在文件里只会让人以为它们还有用，所以在读取时清掉一次。 */
 export const RETIRED_SETTINGS = ['freePool', 'freeChannelsEnabled', 'hideAllModels', 'hideFreeModels', 'chanGateway']
 
-/** 删掉已退役的键；返回同一个对象（就地改），供 JsonStore.edit 使用。 */
 export function migrateSettings(settings) {
   if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) return settings
   for (const key of RETIRED_SETTINGS) {
@@ -166,100 +108,49 @@ export function migrateSettings(settings) {
 
 export const SETTINGS_INITIAL = {
   version: 1,
-  /** Master switch: when off the routes stay registered but serve nothing. */
   enabled: true,
-  /** Show region-limited models in the picker as soon as they answer. */
   exposeRegionModels: true,
-  /** Advertisement only: retain catalog entries and historical model resolution. */
   hiddenModelIds: [],
   hideEacModels: false,
-  /** CodeBuddy CLI 通道总开关：关掉只是让这条路由不投放模型，CLI 本身不动。 */
   cliLaneEnabled: true,
-  /** 设置页里被收起来的渠道卡片（右上角「×」）。只影响这一页的排列：账号、
-   *  令牌、模型开关都不动，页面底部的「＋」把它原样加回来。 */
+  antigravityEnabled: true,
   hiddenChannels: [],
-  /** 上次成功刷新「各渠道可用模型」的时间戳（毫秒）。每日 12:00 的刷新用它
-   *  判断今天是否已经刷过：上一次早于今天 12:00 就在启动后立刻补一次。 */
   lastModelRefreshAt: 0,
-  /** Minutes between background availability re-probes. */
   probeIntervalMinutes: 15,
-  /** Serve the OpenAI-compatible forward listener for other local harnesses. */
   forward: {
     enabled: false,
     host: '127.0.0.1',
     port: 18899,
-    /** Reach that listener from other machines on the network; off by default,
-     *  binds a routable address, and demands a key of its own (`forwardLanKey`). */
     lan: { enabled: false, port: 0 },
   },
-  /** Route inference/probe traffic through an outlet. `mode: 'subscription'`
-   *  spawns a local mihomo that load-balances a Clash subscription; `mode:
-   *  'client'` dials one http/https/socks5/socks5h URL directly. Off by
-   *  default — requests go straight out until this is turned on. */
   egress: { enabled: false, mode: 'subscription', url: '', mihomoPath: '' },
-  /** Cap a turn's output so a slow lane cannot run away. */
   defaultMaxTokens: 32768,
-  /** 所有模型默认允许一次纯推理检查点续写，false 可关闭。 */
+// 所有模型默认允许一次纯推理检查点续写，false 可关闭。
   streamRecovery: true,
-  /** Token savers. Tool-output compaction is on by default — it is invisible to
-   *  the model's reasoning (the compacted text is what the model reads) and the
-   *  result is auditable in the transcript. Prompt-level shaping changes the
-   *  assistant's voice, so every level starts `off`. */
   tokenSaver: {
     enabled: true,
     rtk: true,
     prompts: { caveman: 'off', ponytail: 'off' },
   },
-  /** The aggregate lane: third-party providers reached with the user's own key.
-   *  Keys live in this 0600 file, never in a shared settings document, and the
-   *  API masks them on the way out. */
   aggregate: {
     enabled: true,
     providers: {},
   },
-  /** Named fallback chains. A combo is a virtual model whose answer comes from
-   *  the first link that produces output; see src/combos.js. Ships empty: a
-   *  default would have to name models, and the only models that always exist
-   *  are the account lanes this machine happens to be logged into. */
   combos: [],
-  /** The five local answers that avoid a provider call entirely: a quota probe,
-   *  a shell command prefix, a session title, a suggestion, a filepath list.
-   *  They are pure request-shape matches, so a false positive would answer a real
-   *  question with a canned string — each is individually switchable, and the
-   *  detector is conservative enough to be off for anything else. */
   localOptimize: { enabled: true, quota: true, prefix: true, title: true, suggestion: true, filepath: true },
-  /** Acknowledged announcement copy version. */
   announcementAck: '',
-  /** 风险告知是否已被用户明确接受（首次打开设置页时弹窗，同意了才记住）。 */
   riskAccepted: false,
-  /** Last full catalog refresh timestamp. */
   catalogSyncedAt: 0,
-  /** Owner override for the announcement/update feed location. `{repo}` expands
-   *  to the plugin repository slug; empty means the shipped GitHub sources. */
   feedUrl: '',
-  /** Minutes between announcement-feed polls; floored at 5. */
   feedPollMinutes: 30,
-  /** Raise OS-level notifications for new announcements and updates (the
-   *  browser asks for permission on the user's click). */
   notifyOs: false,
-  /** Announcement ids the user has acknowledged. */
   announcementsAcked: [],
-  /** Hours between automatic update checks; 0 disables them entirely. */
   updateCheckHours: 6,
-  /** Version whose update availability has already been pushed. */
   updateNotifiedFor: '',
-  /** Watch the installed package and hot-reload on change (development aid). */
   autoReloadWatch: false,
-  /** Who owns the installed bytes: `self` updates in-app from the repository;
-   *  `managed` — written by a distribution pack's installer, or passed as the
-   *  bundle config `distribution` — stands the self-updater, the announcement
-   *  feed and the hot reload down. The settings API never accepts this field,
-   *  so an install that shipped managed stays managed. */
   distribution: 'managed',
-  /** When the running code was hot-reloaded into place, and how many times. */
   reloadedAt: 0,
   reloadCount: 0,
-  /** Version installed by the in-app upgrader, for the settings page. */
   installedVersion: '',
 }
 
@@ -274,7 +165,6 @@ export function publicModelVisibility(settings) {
   }
 }
 
-/** Reject the entire API patch before any setting is written. */
 export function validateModelVisibility(patch) {
   if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
     throw Object.assign(new TypeError('settings must be a JSON object'), { statusCode: 400 })
@@ -306,33 +196,13 @@ export const STATS_INITIAL = {
   failedRequests: 0,
   samples: [],
   logical: { turns: 0, failed: 0, recovered: 0, models: {} },
-  /** Lifetime token-saver totals; `calls` counts every request the pipeline ran
-   *  on, including the ones where nothing was compressible. */
   savings: { bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0 },
 }
 
-/**
- * Two bounds on what counts as a measurable decode window.
- *
- * A real recorded sample published 63 000 tok/s: 63 output tokens inside a 1 ms
- * window that opened after a 2 977 ms first-token wait. `windowTokens` in
- * src/stream.js removes the unstreamed-reasoning inflation, and these two catch
- * the rest — a window too short to time at all, and one so fast that the frames
- * must have been coalesced rather than decoded. Measured sustained output on
- * this lane runs at tens of tok/s, so both bounds sit far outside anything
- * genuine, and a call tripping either is not a slow measurement: it is no
- * measurement, and it is dropped instead of averaged in.
- */
+// A real recorded sample published 63 000 tok/s: 63 output tokens inside a 1 ms
 export const MIN_DECODE_MS = 250
 export const MAX_CREDIBLE_TPS = 250
 
-/**
- * Classify one completed call's decode window.
- * @param {number} decodeMs - first observed frame to finish
- * @param {number} tokens - output tokens attributable to that window
- * @param {boolean} ok
- * @returns {{measurable: boolean, decodeMs: number, tps: number|null}}
- */
 export function decodeWindow(decodeMs, tokens, ok) {
   const ms = Number.isFinite(decodeMs) && decodeMs > 0 ? decodeMs : 0
   const count = Number.isFinite(tokens) ? tokens : 0
@@ -342,10 +212,6 @@ export function decodeWindow(decodeMs, tokens, ok) {
   return { measurable: true, decodeMs: ms, tps: Math.round(tps) }
 }
 
-/**
- * Accumulate one completed call into the store's day/model buckets and keep a
- * bounded ring of per-call latency samples for the speed charts.
- */
 export function recordUsage(stats, record) {
   return stats.edit(state => {
     const day = dayKey(record.at)
@@ -392,11 +258,6 @@ export function recordUsage(stats, record) {
       decodeTokens: measured.measurable ? record.decodeTokens : 0,
       effort: record.effort ?? '',
       origin: record.origin ?? 'chat',
-      // A call the gateway cut mid-stream, and a call that reached its finish
-      // token but never sent a usage frame, both land as 0/0. With no marker on
-      // the row they are indistinguishable from a genuinely empty completion, and
-      // there is then nothing to audit a "that turn vanished" report against
-      // (issue #10).
       ...record.truncated === true ? { truncated: true } : {},
       ...record.noUsage === true ? { noUsage: true } : {},
       ...typeof record.recoveryId === 'string' ? { recoveryId: record.recoveryId } : {},
@@ -420,19 +281,6 @@ export function recordUsage(stats, record) {
   })
 }
 
-/**
- * Fold one call's token-saver report into the lifetime accumulator.
- *
- * Counted here rather than at the pipeline's exit so the number the panel shows
- * is derived from the same rows the usage charts are: a saved-byte total that
- * included requests the store never recorded would drift away from the call
- * count beside it, and the first question anyone asks of a savings figure is
- * "out of how many calls".
- *
- * The shape is written even when a record carries no savings, so a stats file
- * from before this feature gains the field on its next call instead of the panel
- * having to guess between `undefined` and zero.
- */
 export function accumulateSavings(total, savings) {
   const base = total ?? { bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0 }
   const saved = Number(savings?.saved) || 0
@@ -446,14 +294,12 @@ export function accumulateSavings(total, savings) {
   }
 }
 
-/** The per-sample marker, present only when a call actually saved something. */
 function savingsSample(savings) {
   const saved = Number(savings?.saved) || 0
   if (saved <= 0) return {}
   return { saved, ...Array.isArray(savings?.prompt) && savings.prompt.length > 0 ? { savedPrompt: true } : {} }
 }
 
-/** Record one user-visible turn, separately from its physical upstream attempts. */
 export function recordTurn(stats, record) {
   return stats.edit(state => {
     const previous = state.logical ?? {}
@@ -479,14 +325,6 @@ export function recordTurn(stats, record) {
   })
 }
 
-/**
- * v1 added every decode window it was handed to the same accumulator, so its
- * speed totals are garbage rather than history and cannot be un-polluted row by
- * row. Token totals and the heatmap survive; the derived speed totals reset and
- * repopulate from fresh calls. Per-sample first-token latency is real for
- * completed calls, so those samples keep it — v1 stored a failed call's whole
- * latency there, which is not a time-to-first-token.
- */
 export function migrateStats(value) {
   if (value?.version === STATS_VERSION) return value
   const version = Number.isSafeInteger(value?.version) ? value.version : 0
@@ -532,10 +370,6 @@ export function migrateStats(value) {
     version: STATS_VERSION,
     days,
     models: lifetimeModels,
-    // A stats file written before the token savers existed carries no savings
-    // history at all. Zeroes are the honest reading: those calls really did ship
-    // uncompressed bodies, so back-filling a number would invent a saving that
-    // never happened.
     savings: value?.savings ?? { bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0 },
     failedRequests: version >= 3 && Number.isSafeInteger(value?.failedRequests) ? value.failedRequests : failedRequests,
     failedRequestsEstimated: version >= 3 && Number.isSafeInteger(value?.failedRequests) ? value.failedRequestsEstimated === true : true,
@@ -550,7 +384,6 @@ export function migrateStats(value) {
   }
 }
 
-/** Trim day buckets older than `keepDays`, keeping the payload chart-sized. */
 export function pruneDays(state, keepDays = 120) {
   const keys = Object.keys(state.days ?? {}).sort()
   if (keys.length <= keepDays) return state

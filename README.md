@@ -77,6 +77,16 @@ Qoder 报「领取未成功，status=BLOCKED」不一定是真失败。它有时
 
 这条路上做过的事：大上下文不再被截断（返回先落临时文件再读回，接管道时进程退出太早，超过 64KB 必然半截）；总时限从 4 分钟放宽到 15 分钟，判据改成沉默，连续 5 分钟没输出才判卡死；改成流式输出，边想边显示，正文仍以结构化结果为准；第一个字节单独计时，三分钟没任何输出直接失败并说明原因；失败给出具体原因（登录失效、模型不可用、服务端 5xx、轮次用尽、网络），瞬时故障自动重试一次，原始输出追加写进本机日志。设置页卡片上有「自检一次」，跑一个最小请求。
 
+## Antigravity CLI
+
+Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程、喂一份结构化请求、收回结构化答案，所以两条通道共用一份实现（`src/cli-lane.js`），厂商差异收在 `src/cli-vendors.js` 的一张表里。
+
+区别在三处，都是 `agy` 自己的规矩：提示从 `-p` 传（不走标准输入）；没有 `--system-prompt`，所以协议说明拼在提示正文最前面；登录态在 `~/.gemini/antigravity-cli`，不需要外部令牌。
+
+它会把上游状态当正文发回来 —— 「⚠ Verification Required」「⚠ API error ... RESOURCE_EXHAUSTED」这些不是答案，通道认得出来并转成可行动的报错，不会把这句话当回复交给宿主。额度用完、账号要验证、没有授权（#3501）各给各的说明。
+
+依赖官方无头模式：`agy -p <提示> --output-format stream-json` 每行一个事件（`init` / `step_update` / `result`），`step_update` 里的 `text_delta` 是增量正文，终态 `result` 带着 `response` 与 `usage`。没装 `agy` 时这组不出现。
+
 ## 本机 API 网关
 
 把所有渠道合成一个 OpenAI 兼容入口：`base_url` 是 `http://127.0.0.1:8326/v1`，`api_key` 一把，第一次打开这张卡自动生成（`~/.dsh/openai-gateway/api-key`，权限 0600）。

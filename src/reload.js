@@ -1,30 +1,3 @@
-/**
- * Self hot-reload: replace the running plugin with the code now on disk,
- * without restarting the application.
- *
- * The kernel's HMR service reloads plugins by watching files; it deliberately
- * ships with module watching off, and it has no "reload this plugin now" API.
- * Its `partialReload` does, however, define the correct sequence, and this
- * module mirrors it step for step against the same primitives:
- *
- * 1. snapshot the fibers of the current runtime and their configs;
- * 2. back the package's entries out of Node's ESM `loadCache` (via
- *    `Map.prototype` methods — Node 24's LoadCache subclass only clears a type
- *    slot on `.delete`) and out of the CJS `require.cache`;
- * 3. re-import the entry file through the loader so the new sources evaluate;
- * 4. dispose the old fibers, re-register the replacement under the same config,
- *    and re-attach the loader entry so config writes and volatile updates keep
- *    landing on the live fiber;
- * 5. on any failure, restore the caches and the old registration — the swap
- *    reports whether the previous runtime could be restored. A restoration
- *    failure remains an explicit failure rather than an availability promise.
- *
- * The reload runs from a plain timer, outside the fiber being disposed, so the
- * disposal of the caller's own effects cannot cancel the swap mid-way.
- *
- * @module src/reload.js
- */
-
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createRequire, registerHooks } from 'node:module'
@@ -33,7 +6,6 @@ let inFlight = null
 const hooksKey = Symbol.for('get-it-for-free.reload-hooks')
 const reloadHooks = globalThis[hooksKey] ??= new Map()
 
-/** Carry the entry's generation into its dependencies when the host hides its cache. */
 function enableFreshDependencies(packageUrl) {
   if (reloadHooks.has(packageUrl)) return
   const packagePath = fs.realpathSync(fileURLToPath(packageUrl))
@@ -58,23 +30,18 @@ function enableFreshDependencies(packageUrl) {
   reloadHooks.set(packageUrl, hook)
 }
 
-/** Whether a reload is currently running; guards against overlapping swaps. */
 export function isReloading() {
   return inFlight !== null
 }
 
-/** Directory of the installed package, as a `file://` URL with a trailing slash. */
 export function packageUrlOf(entryModuleUrl) {
   return new URL('../', entryModuleUrl).href
 }
 
-/** Entry file (`index.js`) of the package, as an absolute `file://` URL. */
 export function entryUrlOf(entryModuleUrl) {
   return new URL('../index.js', entryModuleUrl).href
 }
 
-/** Every loadCache key that lives inside the package. Key comparison tolerates
- *  case and percent-encoding drift between Node's resolver and `new URL`. */
 export function packageCacheKeys(loadCache, packageUrl) {
   const base = decodeURIComponent(packageUrl).replace(/\/+$/, '').toLowerCase() + '/'
   const keys = []
@@ -87,18 +54,6 @@ export function packageCacheKeys(loadCache, packageUrl) {
   return keys
 }
 
-/**
- * Back up and remove the package's modules from both module caches.
- *
- * The loadCache is accessed duck-typed on purpose: Node 24.12+ replaced the
- * Map subclass with its own structure, so `instanceof Map` is false on newer
- * runtimes even though `keys/get/delete` still behave like a map. Where the
- * cache really is a Map, `Map.prototype` methods are used directly (Node 24's
- * original LoadCache.delete only cleared a type slot); otherwise the object's
- * own methods are used.
- *
- * @returns {{esm: Map<string, unknown>, cjs: Map<string, object>}}
- */
 export function purgeCaches(internal, packageUrl) {
   const backup = { esm: new Map(), cjs: new Map() }
   const cache = internal?.loadCache
@@ -125,13 +80,11 @@ export function purgeCaches(internal, packageUrl) {
         delete require.cache[filePath]
       }
     } catch {
-      // non-file: URL — nothing to purge on the CJS side
     }
   }
   return backup
 }
 
-/** Put a purge's backup back (rollback path). */
 export function restoreCaches(internal, backup) {
   const cache = internal?.loadCache
   for (const [key, job] of backup.esm) {
@@ -141,13 +94,6 @@ export function restoreCaches(internal, backup) {
   for (const [filePath, module] of backup.cjs) require.cache[filePath] = module
 }
 
-/**
- * Reload the calling plugin instance in place.
- *
- * @param {object} ctx - the context `apply` received
- * @param {{logger?: object, packageUrl?: string, entryUrl?: string, expectedVersion?: string}} [options]
- * @returns {Promise<{ok: true, version: string, fibers: number} | {ok: false, error: string, restored: boolean}>}
- */
 export function selfReload(ctx, options = {}) {
   if (inFlight !== null) return inFlight
   inFlight = (async () => {
@@ -159,8 +105,6 @@ export function selfReload(ctx, options = {}) {
     if (loader === undefined || registry === undefined) {
       return { ok: false, error: 'no loader/registry on this context', restored: false }
     }
-
-    // The plugin identity is the exports object the registry keyed the runtime by.
     const previous = ctx.fiber?.runtime?.callback
     if (previous === undefined || previous === null) {
       return { ok: false, error: 'no runtime to reload (plugin was not registered the ordinary way)', restored: false }
@@ -176,16 +120,13 @@ export function selfReload(ctx, options = {}) {
     if (fibers.length === 0) {
       return { ok: false, error: 'runtime has no live fibers', restored: false }
     }
-
     const internal = loader.internal
     const backup = purgeCaches(internal, packageUrl)
     logger.info?.(`get-it-for-free: hot reload purging ${backup.esm.size} cached module(s)`)
     if (backup.esm.size === 0 && internal?.loadCache instanceof Map) {
-      // Diagnostic for kernels whose loadCache keys use a different shape.
       const sample = [...internal.loadCache.keys()].slice(0, 6).map(key => String(key).slice(-70))
       globalThis[Symbol.for('get-it-for-free.purge-sample')] = { packageUrl: packageUrl.slice(-70), sample }
     }
-
     const importFresh = async url => loader.unwrapExports(await loader.import(url, () => []))
     let replacement
     let busted = false
@@ -196,9 +137,6 @@ export function selfReload(ctx, options = {}) {
       }
       if (backup.esm.size === 0 || replacement === previous || replacement.apply === previous
         || (typeof previous.apply === 'function' && replacement.apply === previous.apply)) {
-        // The cache purge did not take effect on this kernel (the loadCache shape
-        // changed across Node versions). Force a fresh evaluation of the entry
-        // with a generation query shared by static and lazy dependencies.
         enableFreshDependencies(packageUrl)
         const freshUrl = new URL(entryUrl)
         freshUrl.searchParams.set('ofm-reload', `${Date.now()}-${Math.random().toString(36).slice(2)}`)
@@ -220,16 +158,12 @@ export function selfReload(ctx, options = {}) {
       return { ok: false, error: `re-import failed, old code still running (${error?.message ?? error})`, restored: true }
     }
     globalThis[Symbol.for('get-it-for-free.last-reload')] = { at: Date.now(), purged: backup.esm.size, busted }
-
     try {
       registry.delete(previous)
       await Promise.all(fibers.map(({ fiber }) => fiber.await()))
     } catch (error) {
-      // Old fibers are gone regardless; the new registration below is still the
-      // right move — the error is logged, not propagated, to not skip it.
       logger.warn?.(`get-it-for-free: hot reload dispose reported ${error?.message ?? error}`)
     }
-
     try {
       const created = []
       for (const { fiber, entry, config } of fibers) {
@@ -245,8 +179,6 @@ export function selfReload(ctx, options = {}) {
       logger.info?.(`get-it-for-free: hot reload complete, ${created.length} fiber(s) re-registered`)
       return { ok: true, version: String(replacement.version ?? ''), fibers: created.length }
     } catch (error) {
-      // The replacement failed to start. Put the old code back both on disk
-      // (caller's job, via the updater's backup) and in the registry.
       restoreCaches(internal, backup)
       try {
         registry.delete(replacement)
@@ -276,15 +208,6 @@ export function selfReload(ctx, options = {}) {
   return inFlight.finally(() => { inFlight = null })
 }
 
-/**
- * Watch the package directory and hot-reload on any source change.
- *
- * Off by default; a production install does not rewrite its own files, and the
- * settings page exposes an explicit reload button. Meant for development and
- * for demonstrating live edits.
- *
- * @returns {() => void} stop function
- */
 export function watchPackage(packageDir, { onChange, logger = console, debounceMs = 600 } = {}) {
   let timer
   let paused = false

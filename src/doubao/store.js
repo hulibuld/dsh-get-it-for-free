@@ -1,8 +1,3 @@
-// 豆包账号库：一个账号一条 cookie，和 WorkBuddy 的多账号是同一个思路——
-// 上游只认 cookie，不认「哪个 app 实例」，所以想用几个账号就有几条记录。
-//
-// 文件 0600，写盘走 tmp + rename，崩在中间不会留下半个 JSON。
-
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
@@ -17,8 +12,6 @@ function emptyStore() {
 }
 
 // 上一次从上游拉到的模型目录要落盘。原因不是省一次请求，而是宿主的模型选择器
-// 在我们「还没拉到目录」的那几秒里会拿到空表，然后记住这个空表 —— 表现就是
-// 豆包这一组在右下角彻底不出现，重启才好。留一份快照，冷启动时先给旧的。
 function normalizeRoster(list) {
   if (!Array.isArray(list)) return []
   const out = []
@@ -31,8 +24,6 @@ function normalizeRoster(list) {
       name: typeof row.name === 'string' && row.name !== '' ? row.name : id,
       contextWindow: Number(row.contextWindow) > 0 ? Number(row.contextWindow) : 0,
       ratio: typeof row.ratio === 'string' ? row.ratio.slice(0, 16) : '',
-      // 思考强度菜单也要进快照：选择器那一栏是从这行元数据长出来的，丢了就只能
-      // 显示「不支持调思考强度」。level 在上游是数字，这里统一成字符串当菜单 id。
       reasoning: normalizeReasoning(row.reasoning),
       isTaskMode: row.isTaskMode === true,
     })
@@ -40,7 +31,6 @@ function normalizeRoster(list) {
   return out
 }
 
-/** 上游 option_list → `[{level:'3', name:'深度思考'}]`；只留能用的一档，最多 8 条。 */
 function normalizeReasoning(list) {
   if (!Array.isArray(list)) return []
   const out = []
@@ -97,7 +87,6 @@ export async function readStore(home) {
     }
   } catch (error) {
     if (error?.code === 'ENOENT') return emptyStore()
-    // 坏文件当作空库：下次写盘会覆盖，不至于让整个面板挂掉
     return emptyStore()
   }
 }
@@ -122,8 +111,6 @@ export async function writeStore(home, store) {
 export function parseCookieText(text) {
   const raw = String(text ?? '').trim()
   if (raw === '') return ''
-  // 允许用户直接粘整行 "sessionid=...; sid_tt=..."，也允许粘
-  // {"Cookie": "..."} 这类从 devtools 复制出来的片段
   const fromJson = /"cookie"\s*:\s*"([^"]+)"/i.exec(raw)
   const body = fromJson ? fromJson[1] : raw
   return body

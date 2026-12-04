@@ -3,9 +3,6 @@ import { describeSavingsTotal, emptySavings, savingsPercent } from '../token-sav
 
 export function buildStats(stats, catalog) {
   const days = stats.days ?? {}
-  // 每天的缓存命中率：cacheRead / input。cacheRead 是 input 里被前缀缓存命中的部分
-  // （DSH 的 usage 口径：prompt_tokens 含缓存命中），所以分母用 input，不再加一遍。
-  // input 为 0 时返回 null —— 没有请求就不该显示 0%，那是「没数据」不是「全未命中」。
   const series = Object.keys(days).sort().map(day => {
     const models = Object.entries(days[day].models ?? {}).map(([model, value]) => ({ model, ...value }))
     const input = models.reduce((sum, row) => sum + (Number.isSafeInteger(row.input) ? row.input : 0), 0)
@@ -47,10 +44,6 @@ export function buildStats(stats, catalog) {
     model, input: 0, output: 0, reasoning: 0, cacheRead: 0, calls: 0, failed: 0,
     ttftMs: 0, ttftSamples: 0, decodeMs: 0, decodeTokens: 0,
   })
-  // The logical map is part of the row set, not just a lookup table: a combo
-  // records its turn under the chain's own id and its physical calls under each
-  // link's, so a chain that never appears here would show its links in the panel
-  // and be invisible itself — the one row a user configuring a chain looks for.
   const modelIds = new Set([...Object.keys(totals), ...Object.keys(lifetimeModels), ...Object.keys(logicalModels)])
   const named = [...modelIds].map(model => {
     const row = totals[model] ?? empty(model)
@@ -70,7 +63,6 @@ export function buildStats(stats, catalog) {
       failedTurns: logicalModels[model]?.failed ?? (logicalReady ? 0 : row.failed),
       recoveredTurns: logicalModels[model]?.recovered ?? 0,
       name: catalog.find(entry => entry.id === model)?.name ?? model,
-      // A rate over too few measurable calls is a rounding error with a unit on it.
       tps: row.decodeMs >= MIN_DECODE_MS ? Math.round(row.decodeTokens / (row.decodeMs / 1000)) : null,
       avgTtftMs: row.ttftSamples > 0 ? Math.round(row.ttftMs / row.ttftSamples) : null,
     }
@@ -92,9 +84,7 @@ export function buildStats(stats, catalog) {
     days: series,
     models: named,
     samples: (stats.samples ?? []).slice(-200),
-    // What the token savers measured. The percentage is computed here, from the
-    // same bytes the rows above counted, so the panel never has to derive a rate
-    // from two numbers that were rounded separately.
+// What the token savers measured. The percentage is computed here, from the
     savings: { ...savings, percent: savingsPercent(savings), summary: describeSavingsTotal(savings) },
     grand: {
       input: named.reduce((sum, row) => sum + row.input, 0),

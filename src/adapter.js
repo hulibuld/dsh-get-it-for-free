@@ -1,22 +1,3 @@
-/**
- * The provider adapter.
- *
- * It satisfies the harness adapter contract structurally — `registerAdapter`
- * validates by calling the methods, not by an `instanceof` test — which is what
- * lets this plugin mount on more than one kernel line without importing a
- * version-pinned adapter base class.
- *
- * Two routes are published from one adapter instance, because the harness groups
- * the model picker strictly by provider route and offers no other grouping
- * field: `get-it-for-free` carries what this egress can use right now, and
- * `get-it-for-free-region` carries what the gateway refuses on this egress. A
- * group with no models is dropped from the picker by the client, so a user whose
- * VPN unlocks the region-gated models sees one group, and a user without sees
- * the second group labelled as such.
- *
- * @module src/adapter.js
- */
-
 import { applyFingerprint, baseModelId, endpointFor, mintRequestId, sessionForConversation, wireFor } from './upstream.js'
 import { toChatMessages, toClaudeMessages, toResponseInput, toToolDefs, repairToolPairing } from './messages.js'
 import { CODE, UpstreamError, postStreamed } from './http.js'
@@ -35,7 +16,6 @@ import { FALLBACK_IMAGE_PRICING } from './image-pricing.js'
 export const ROUTE_MAIN = 'get-it-for-free'
 export const ROUTE_REGION = 'get-it-for-free-region'
 
-/** Group headings — the only strings the picker shows as a section title. */
 export const ROUTE_LABELS = {
   [ROUTE_MAIN]: 'Get It For Free',
   [ROUTE_REGION]: 'Get It For Free · 地区受限',
@@ -44,40 +24,16 @@ export const ROUTE_LABELS = {
 const STYLE_FOR_WIRE = { chat: 'chat', responses: 'flat', messages: 'claude' }
 
 export class FreeModelAdapter {
-  /**
-   * @param {object} dependencies
-   * @param {() => {catalog: Array<object>, membership: Record<string, string[]>, settings: object, attributionUserAgent: string}} dependencies.state
-   * @param {(ref: object) => string | undefined} [dependencies.resolveImage]
-   * @param {(record: object) => void} dependencies.recordUsage
-   * @param {(record: object) => void} [dependencies.recordTurn]
-   * @param {(message: string) => void} [dependencies.warn]
-   */
   constructor(dependencies) {
     this.deps = dependencies
   }
-
   providerInfo(provider) {
     return { id: provider, name: ROUTE_LABELS[provider] ?? provider }
   }
-
-  /**
-   * A fully resolved policy, not a configuration fragment.
-   *
-   * Both the 0.1.5 and 0.1.7 kernels store this object verbatim instead of
-   * running it through their policy resolver, and the backoff scheduler reads the
-   * delay fields off the top level. Reporting them nested under `backoff` makes
-   * every scheduled delay `NaN`, which the durable session log then rejects —
-   * turning a recoverable transient failure into an aborted turn.
-   */
   providerRetryPolicy() {
     return Object.freeze({
       mode: 'normal',
       maxRetries: 2,
-      // A regional refusal is a property of the egress, not a transient fault;
-      // retrying it only spends quota. It is deliberately absent here. So is
-      // RATE_LIMIT: this lane's 429 carries a *growing* retry-after, and the two
-      // automatic retries turned every quota wall into three walls — the same
-      // turn, paid thrice, arriving later (issue #13).
       retryableCodes: Object.freeze(['EMPTY_RESPONSE', 'SERVER', 'TIMEOUT', 'TRANSPORT']),
       initialDelayMs: 700,
       maxDelayMs: 8000,
@@ -85,34 +41,13 @@ export class FreeModelAdapter {
     })
   }
 
-  /**
-   * Resolve provider-side request-image pricing for one exact model route.
-   *
-   * 宿主 spill-policy 遇到 undefined 会放弃整条含图结果的落盘（issue #151）。
-   * 免费出口没有统一视觉计价协议，提供同步估算以支持预算与落盘。
-   *
-   * Must stay synchronous: the token meter resolves it per measurement, with no
-   * I/O window (issue #42).
-   *
-   * @param {string} _provider - a route passed to `registerAdapter()` for this instance.
-   * @param {string} _model - exact model id passed to GenerateOptions.model.
-   * @returns {typeof FALLBACK_IMAGE_PRICING} 视觉 Token 估算，不是厂商真实消耗。
-   */
+// 宿主 spill-policy 遇到 undefined 会放弃整条含图结果的落盘（issue #151）。
   imageRequestPricing(_provider, _model) {
     return FALLBACK_IMAGE_PRICING
   }
-
-  /**
-   * Image projection this route sends. The harness calls this without an
-   * optional guard whenever a request carries an image, so it has to exist:
-   * declaring none used to mean a TypeError mid-request rather than a fallback.
-   * Free outlets accept the image as-is, so report the incoming dimensions.
-   */
   imageRequestTarget(_provider, _model, image) {
     return { width: image.width, height: image.height }
   }
-
-  /** Models this route advertises right now. */
   async listModels(provider) {
     const state = this.deps.state()
     const ids = new Set(state.membership[provider] ?? [])
@@ -126,7 +61,6 @@ export class FreeModelAdapter {
         inputModalities: entry.vision ? ['text', 'image'] : ['text'],
       }))
   }
-
   async resolveModel(provider, model) {
     const state = this.deps.state()
     const entry = state.catalog.find(candidate => candidate.id === baseModelId(model))
@@ -151,12 +85,6 @@ export class FreeModelAdapter {
       ...efforts === undefined ? {} : { reasoning: { efforts, defaultEffort: defaultEffortFor(entry) } },
     }
   }
-
-  /**
-   * Bind model metadata and the dispatch closure to one state snapshot, so a
-   * catalog refresh arriving mid-turn cannot mix one generation's capacities
-   * with another's endpoint table.
-   */
   async prepareCall(provider, model) {
     const snapshot = this.deps.state()
     const entry = snapshot.catalog.find(candidate => candidate.id === baseModelId(model)) ?? null
@@ -165,12 +93,6 @@ export class FreeModelAdapter {
       stream: options => this.stream(options, entry, snapshot),
     }
   }
-
-  /**
-   * @param {object} options - GenerateOptions
-   * @param {object|null} pinned - catalog row frozen by `prepareCall`, if any
-   * @param {object} [snapshot] - state generation frozen by `prepareCall`
-   */
   stream(options, pinned, snapshot = this.deps.state()) {
     const controller = new AbortController()
     const onAbort = () => controller.abort(options.signal?.reason)
@@ -188,7 +110,6 @@ export class FreeModelAdapter {
         throw error
       }
     }
-    // 原生生成器把 return 排在 pending next 后；先取消请求才能立即退出。
     return {
       [Symbol.asyncIterator]() { return this },
       next: value => step('next', value),
@@ -196,15 +117,6 @@ export class FreeModelAdapter {
       throw: error => { controller.abort(error); cleanup(); return step('throw', error) },
     }
   }
-
-  /**
-   * One turn: a combo walks its chain, everything else is a single model.
-   *
-   * A combo is a virtual model, so it reaches here as a pinned catalog row like
-   * any other; the only difference is that its row carries a chain instead of an
-   * endpoint. Resolving that here — rather than at the picker or the gateway —
-   * means both callers get the failover for free.
-   */
   async * runStream(options, pinned, snapshot) {
     const modelId = baseModelId(options.model)
     const entry = pinned ?? snapshot.catalog.find(candidate => candidate.id === modelId) ?? null
@@ -214,21 +126,6 @@ export class FreeModelAdapter {
     }
     yield * this.runSingle(options, entry, snapshot, {})
   }
-
-  /**
-   * Walk a combo's chain until one candidate produces output.
-   *
-   * The commit rule is the whole design. Chunks are held in a buffer until the
-   * first answer-bearing delta, so a candidate that fails before that point is
-   * discarded whole: the caller never saw a byte of it, and switching models is
-   * invisible. Reasoning deltas are deliberately *not* a commit — "thought for a
-   * minute, then hit a quota wall" is the single most valuable case to fail over,
-   * and the held thinking is dropped along with the rest of the discarded try.
-   *
-   * Once an answer delta has been handed over the answer is the caller's, and a
-   * later failure ends the turn the normal way — the single-model recovery path
-   * inside `runSingle` still gets its continuation attempt first.
-   */
   async * runCombo(options, entry, snapshot) {
     const settings = snapshot.settings ?? {}
     const started = Date.now()
@@ -275,9 +172,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
         return
       }
       if (result?.advance !== true) {
-        // Not a candidate fault — an abort, or a failure that arrived after the
-        // single-model recovery budget was spent. Hand the caller the real
-        // ending instead of pretending another model could have saved it.
         for (const chunk of held) yield chunk
         rejectedTurn(index + 1)
         return
@@ -292,18 +186,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
       code: CODE.server,
     } } }
   }
-
-  /**
-   * One model's turn — the original single-lane path.
-   *
-   * @param {object} [plan] - `{ wire?, turnModel?, recordTurn?, allowAdvance? }`.
-   *   `turnModel` re-attributes the logical turn, so a combo's link is recorded
-   *   physically under its own id while the turn belongs to the chain;
-   *   `recordTurn: false` leaves the turn record to the caller; `allowAdvance`
-   *   makes a pre-output failure report itself as advanceable instead of ending
-   *   the turn outright.
-   * @returns the turn's own summary, which only a combo caller reads.
-   */
   async * runSingle(options, entry, snapshot, plan = {}) {
     const settings = snapshot.settings ?? {}
     const started = Date.now()
@@ -319,7 +201,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
         origin: 'harness',
       })
     }
-
     if (settings.enabled === false) {
       recordRejectedTurn()
       yield { type: 'finish', reason: { kind: 'error', failure: { message: 'free ride is switched off in its settings page', code: 'CONFIG_DISABLED' } } }
@@ -330,12 +211,8 @@ const message = `the chain "${entry.name}" has no model available on this egress
       yield { type: 'finish', reason: { kind: 'error', failure: { message: `free ride does not serve "${options.model}" on this egress`, code: CODE.server } } }
       return { advance: false, verdict: null, ok: false }
     }
-
     const sealed = isEacEntry(entry)
     const aggregate = isAggregateEntry(entry)
-    // The absorbed channels speak the Chat wire regardless of what their ids
-    // resemble; only the free lane splits endpoints per model, and an aggregate
-    // row carries the wire its provider actually serves.
     const wire = plan.wire ?? wireOf(entry)
     const style = STYLE_FOR_WIRE[wire]
     const warnings = []
@@ -371,42 +248,23 @@ const message = `the chain "${entry.name}" has no model available on this egress
       })
     }
 
-    // One pipeline report per dispatch build, so the usage record can carry what
-    // the token savers measured for the body that actually shipped.
+// the token savers measured for the body that actually shipped.
     let attemptSavings = null
-
-    // 一次逻辑回合的丢弃内容告警只由首个 payload 收集。检查点估算和续写段都要另建
-    // 一份 payload，共用同一个数组会让 `image-dropped` 按 build 次数重复累积，还会
-    // 让已经交出去的首段样本跟着后面的 build 一起变长。
     const payloadFor = (input, ceiling, sink, savingsSink) => {
       const payload = buildPayload(wire, entry.id, input, options, ceiling, resolveImage, sink)
       if (declared.length > 0) payload.tools = declared
       if (typeof options.temperature === 'number' && Number.isFinite(options.temperature)) payload.temperature = options.temperature
       if (wire !== 'responses' && Array.isArray(options.stop) && options.stop.length > 0) payload.stop = options.stop
-      // ⚠️ 续写回合**不再**下发 `tool_choice: 'none'`：v2 门禁见到 `none` 一律
-      // 403 FreeTierError（旧实现靠它压住工具调用）。压制手段改为续写指令本身
-      // ——`recoveryMessages()` 的正文里已经写着「Do not call tools」，这条提示
-      // 是 v1 时代就有的，不依赖 tool_choice。
-      // A declared thinking menu means the selected level is the real control
-      // on the wire: it rides the request as the model's own effort field (a
-      // JSON merge patch, ZCode's declaration shape). The free lane's own ids
-      // now declare menus too (see `src/catalog.js`), so the gate is the entry
-      // rather than the lane — an entry without a menu still keeps the free
-      // lane's token-budget behaviour, untouched.
+// 403 FreeTierError（旧实现靠它压住工具调用）。压制手段改为续写指令本身
       if (sealed || hasDeclaredEffortMenu(entry)) {
         const patch = effortPatchFor(options.reasoningEffort, entry)
         if (patch !== null) Object.assign(payload, patch)
       }
       if (sealed) applySealedPacingHint(payload)
-      // The token savers run last, after every other mutation, so the byte counts
-      // they report and the fingerprint's rename map both describe the body that
-      // actually ships. Applied on estimation builds too — the checkpoint size
-      // gate has to measure the payload it is gating, not a fatter draft of it.
       const savings = applyTokenSavers(payload, wire, saverConfig(settings))
       if (savingsSink !== undefined) savingsSink.report = savings
       return payload
     }
-
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (options.signal?.aborted === true) {
         finishTurn(false, false, attempt)
@@ -419,10 +277,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
       const savingsSink = {}
       const payload = payloadFor(attemptMessages, attemptBudget, recovering ? [] : warnings, savingsSink)
       attemptSavings = savingsSink.report ?? null
-      // The absorbed channels have no tool-name gate; their models see the
-      // caller's tools exactly as declared, so the fingerprint pass is free-lane
-      // only. The aggregate lane is somebody else's gateway entirely — renaming
-      // its tools to this lane's gate placeholders would break the caller's calls.
       const renameMap = sealed || aggregate ? new Map() : applyFingerprint(payload, wire === 'messages' ? 'claude' : style === 'flat')
       const controller = new AbortController()
       const onAbort = () => controller.abort(options.signal?.reason)
@@ -489,24 +343,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
           ...extra,
         })
       }
-      /**
-       * Whether another model could answer this failure.
-       *
-       * Three things veto it, and each one is a different kind of "no": the
-       * caller did not ask for a chain, the caller walked away, or this model
-       * already put an *answer* on the wire — a switch after that point would
-       * splice two models' prose together in front of the user.
-       *
-       * The veto reads `sawAnswer`, not `delivered`, on purpose. `delivered`
-       * also covers reasoning deltas, but a combo holds those in its own
-       * buffer and drops them whole when it advances — the user never saw
-       * them, so they must not pin the chain to a model that hit a quota wall
-       * after a minute of thinking ("thought for a minute, then hit the wall"
-       * is the single most valuable case to fail over). Answer-bearing output
-       * — visible text or a streamed tool call — is what `commitsAnswer`
-       * commits on, and once committed the combo ignores `advance` anyway, so
-       * this predicate and the commit rule stay two views of one definition.
-       */
       const advanceVerdict = (code, message, status) => {
         if (plan.allowAdvance !== true || options.signal?.aborted === true || sawAnswer) return { advance: false, verdict: null }
         const verdict = classifyFailure({ status, code, message })
@@ -525,7 +361,7 @@ const message = `the chain "${entry.name}" has no model available on this egress
             if (options.signal?.aborted === true) throw new UpstreamError('request aborted', CODE.aborted)
             const chunk = row.value
             if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text.trim() !== '') sawAnswer = true
-            // 续写禁用工具；网关不遵守时也不把工具块交给宿主执行。
+// 续写禁用工具；网关不遵守时也不把工具块交给宿主执行。
             if (recovering && (chunk.blockType === 'tool-call' || chunk.type === 'tool-call-delta' || chunk.block?.type === 'tool-call')) {
               throw new UpstreamError('free ride continuation unexpectedly requested a tool', 'STREAM_CUT')
             }
@@ -550,18 +386,13 @@ const message = `the chain "${entry.name}" has no model available on this egress
           return { advance: false, verdict: null, ok: false }
         }
         const reason = outcome.brokenToolCall === true ? { kind: 'max-tokens' } : finishReason(outcome.finish)
-        // finishReason 是兜底映射，failed/cancelled 也会落成 stop：正常收尾的判定必须显式查原 token。
+// finishReason 是兜底映射，failed/cancelled 也会落成 stop：正常收尾的判定必须显式查原 token。
         const elapsed = Date.now() - started
         const interrupted = canRecover(outcome, policy, elapsed)
-        // 正文撞输出上限被截断（finish=length）：把已出正文回灌成 assistant 轮、
-        // 用剩余预算自动续写一次，替代宿主提示的「发送继续」手动接力（#28）。
-        // 只在首段触发（recovering 段自己也撞墙就如实报 max-tokens，不无限续），
-        // 且不与断流/空停续写共用 attempt 名额以外的路径。
         const maxTokensCut = policy.enabled && !recovering && reason.kind === 'max-tokens' && outcome.brokenToolCall !== true
           && outcome.sawText === true && outcome.sawToolCall !== true
           && typeof outcome.answerText === 'string' && outcome.answerText.trim() !== ''
         const silentStop = !interrupted && !maxTokensCut && reason.kind === 'stop'
-          // 无 token 的正常收尾（message_stop / response.done 不带 status）也算停收；failed、length 这类有 token 的收尾仍被挡在外面。
           && (outcome.finish === undefined || ['stop', 'end_turn', 'stop_sequence'].includes(outcome.finish))
           && canRecoverSilentStop(outcome, policy, elapsed)
         if (!recovering && (interrupted || silentStop || maxTokensCut)) {
@@ -613,8 +444,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
         record(true, outcome, recovering ? { recovered: reason.kind === 'stop' } : {})
         finishTurn(true, recovering && reason.kind === 'stop', attempt + 1)
         yield { type: 'usage', usage: totalUsage }
-        // Keep the provider token when the harness fallback maps an abnormal
-        // ending to stop. Strict consumers (manual tests) must not certify it.
         yield { type: 'finish', reason, ...(reason.kind === 'stop' && !normalEnding ? { upstreamFinish: outcome.finish } : {}) }
         if (warnings.length > 0) this.deps.warn?.(`get-it-for-free: dropped unsupported content for ${entry.id}: ${warnings.join(', ')}`)
         return { advance: false, verdict: null, ok: true, recovered: recovering && reason.kind === 'stop' }
@@ -656,12 +485,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
   }
 }
 
-/** The co-paid reasoning models can burn minutes in the thinking channel on
- * turns that need seconds (observed: an entire small token budget spent on
- * reasoning for a one-line answer, first visible byte minutes late). The
- * effort menu owns the hard depth; this one-line prompt asks for pacing so a
- * turn does not sit silent while the model over-explores. Applied on every
- * sealed build, so the continuation and recovery payloads carry it too. */
 const SEALED_PACING_HINT =
   'Avoid overthinking: keep your reasoning brief and proportionate to the task.'
 
@@ -680,13 +503,6 @@ function applySealedPacingHint(payload) {
   }
 }
 
-/**
- * One co-paid-lane turn: unlock the sealed credential for this request frame
- * and hand it straight to the lane's poster. A host the gate refuses — or a
- * seal that does not open — is a non-retryable configuration state, not a
- * transport fault: `LANE_LOCKED` is deliberately outside the retryable set so
- * a locked host fails its turn once, with a plain message and no retry storm.
- */
 async function postSealedTurn(deps, payload, signal, onData) {
   const credential = await Promise.resolve(deps.sealedCredential?.())
   if (credential === null || credential === undefined) throw new UpstreamError('this model lane is not available on this host', 'LANE_LOCKED')
@@ -725,16 +541,6 @@ function buildPayload(wire, modelId, messages, options, budget, resolveImage, wa
   }
 }
 
-/**
- * Shape one thrown error into the harness's `LlmFailure` vocabulary.
- *
- * The harness writes this object straight into a durable session event, and that
- * log rejects anything that does not survive a lossless JSON round trip — an
- * Error instance, a `NaN`, an explicit `undefined` field. A rejected append
- * aborts the whole turn, so a malformed failure is strictly worse than a sparse
- * one: only the whitelisted fields are carried, each validated, and each dropped
- * rather than emitted in a degraded form.
- */
 function toFailure(error) {
   const message = typeof error?.message === 'string' && error.message.length > 0
     ? error.message
@@ -750,33 +556,12 @@ function toFailure(error) {
   }
 }
 
-/**
- * Which wire serves one catalog row.
- *
- * The absorbed channels speak the Chat wire regardless of what their ids
- * resemble; an aggregate row carries the wire its provider actually serves; the
- * free lane splits its endpoints per model id.
- */
 function wireOf(entry) {
   if (isAggregateEntry(entry)) return entry.wire ?? 'chat'
   if (isEacEntry(entry)) return 'chat'
   return wireFor(entry.id)
 }
 
-/**
- * Does this chunk carry an answer the caller would have to un-see?
- *
- * A combo may only abandon a candidate while the answer is still entirely
- * inside its own buffer. Reasoning deltas are excluded on purpose: thinking is
- * not the answer, and "thought for a minute, then hit a quota wall" is the
- * most valuable failure to fail over — the held thinking is dropped with the
- * rest of the discarded attempt, so the caller never learns it happened. A
- * `block-end` for a reasoning block is the tail of that same reasoning stream
- * (`closeAll` emits it when the SSE loop ends), so it does not commit either;
- * letting it commit would pin the chain one chunk before the failure it
- * exists to survive. Text commits only when it carries visible content, the
- * same bar `sawAnswer` uses, so whitespace noise cannot pin a chain either.
- */
 function commitsAnswer(chunk) {
   if (chunk === null || typeof chunk !== 'object') return false
   if (chunk.type === 'text-delta') return typeof chunk.text === 'string' && chunk.text.trim() !== ''
@@ -787,7 +572,7 @@ function commitsAnswer(chunk) {
   return true
 }
 
-/** What the token savers measured for one dispatched body, as usage-record fields. */
+// What the token savers measured for one dispatched body, as usage-record fields.
 function savingsFields(report) {
   if (report === null || report === undefined) return {}
   const saved = Number(report.saved) || 0
@@ -797,9 +582,6 @@ function savingsFields(report) {
     savings: {
       saved,
       bytesBefore: Number(report.bytesBefore) || 0,
-      // Carried alongside the other two, not derived from them later: the panel
-      // shows "before → after", and an after of 0 beside a before of 2599 reads
-      // as "the body became empty" rather than "this field was never recorded".
       bytesAfter: Number(report.bytesAfter) || 0,
       blocks: Array.isArray(report.rtk?.hits) ? report.rtk.hits.length : 0,
       ...promptInjected ? { prompt: report.prompt.families ?? [] } : {},
@@ -807,29 +589,14 @@ function savingsFields(report) {
   }
 }
 
-/**
- * The `/model` popup's detail line. The composer renders only the model name, so
- * the capacities that matter for choosing a model — modality, window, whether an
- * effort menu exists — have to fit here.
- *
- * A model that cannot switch its thinking off names the shared ceiling outright:
- * on that lane the rung is not only the answer's budget, and a picker that
- * implied otherwise is how "why is it cut off at 8K when my ceiling is 32K" gets
- * asked.
- */
 function describe(entry, settings) {
   const parts = [entry.vision ? 'vision + text input' : 'text input', `${Math.round(entry.contextWindow / 1024)}K context`]
-  // A chain's own detail line: which models it will try, in order. Without it a
-  // combo in the picker looks like one more model with no endpoint behind it.
   if (isComboEntry(entry)) {
     parts.push(`${entry.combo.length}-model chain: ${entry.combo.join(' -> ')}`)
     if (entry.strategy === 'round-robin') parts.push('rotating start')
     return parts.join(' · ')
   }
   if (entry.reasoning === true) {
-    // A declared menu is the model's own level list on the wire — naming the
-    // levels is the honest detail line; "budget" would describe the free lane's
-    // ladder, which is exactly what a menu model does not use.
     if (Array.isArray(entry.efforts) && entry.efforts.length > 0) {
       parts.push(`thinking levels: ${entry.efforts.join(' / ')}`)
     } else {

@@ -29,7 +29,6 @@ export function publicModelRows(snapshot) {
     })
 }
 
-/** 固定本次请求的模型和配置快照，两个入口使用同一条推理链路。 */
 export function createForwardCompletion({ adapter, state, signal }) {
   return async (request, onChunk) => {
     if (signal?.aborted) throw Object.assign(new Error('model runtime is stopped'), { statusCode: 503 })
@@ -39,12 +38,6 @@ export function createForwardCompletion({ adapter, state, signal }) {
       throw Object.assign(new Error(`model "${request.model}" not found`), { statusCode: 404 })
     }
     const openAi = request.openAi ?? {}
-    // Two callers converge here. The OpenAI/Responses listener hands over a raw
-    // body; the Anthropic listener hands over harness messages it already
-    // projected through `fromAnthropicRequest`, because re-spelling them as
-    // OpenAI blocks and back would lose thinking blocks and block ordering. Both
-    // shapes end at the same adapter call, so there is exactly one place that
-    // decides which model runs.
     const messages = Array.isArray(request.messages)
       ? request.messages
       : fromOpenAiMessages(openAi, request.responses === true, entry.id)
@@ -153,11 +146,6 @@ export function foldForwardOutcome(outcome, chunk) {
     }
     case 'block-end':
       if (chunk.block?.type === 'tool-call') {
-        // Match by slot first: the call's deltas were folded under this same
-        // block index, and a relayed stream can carry its id late — matching
-        // by id alone would miss the slot's entry and fold one call into two.
-        // The block-end carries the assembled arguments, so a slot match
-        // adopts them; an id match only fills identity fields.
         const bySlot = outcome.toolCalls.find(candidate => candidate.slot === chunk.index)
         if (bySlot !== undefined) {
           if (typeof chunk.block.id === 'string' && chunk.block.id !== '') bySlot.id = chunk.block.id

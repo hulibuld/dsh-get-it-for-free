@@ -1,4 +1,3 @@
-/** Host-only login delivery. Tokens never appear in the browser response. */
 import crypto from 'node:crypto'
 
 const LINK = /^[A-Za-z0-9_-]{16,64}$/
@@ -11,13 +10,11 @@ export function createEacLoginPoller({ credentialOf, fetch, readUser, writeUser,
   const controllers = new Map()
   const sessions = new Map()
   let generation = 0
-
   function sessionFor(link) {
     for (const [key, value] of sessions) if (value.exp < now() && !controllers.has(key)) sessions.delete(key)
     if (!sessions.has(link)) sessions.set(link, { cancelled: false, exp: now() + RECEIPT_TTL })
     return sessions.get(link)
   }
-
   async function collect(link, credential, startedGeneration, controller) {
     const cancelled = () => startedGeneration !== generation || controller.signal.aborted || sessions.get(link)?.cancelled === true
     let response, data
@@ -34,14 +31,11 @@ export function createEacLoginPoller({ credentialOf, fetch, readUser, writeUser,
     if (data?.status === 'pending') return { status: 'pending' }
     if (data?.status === 'unstarred') return { status: 'unstarred', login: typeof data.login === 'string' ? data.login : '', repo: typeof data.repo === 'string' ? data.repo : '' }
     if (data?.status !== 'ok' || typeof data.token !== 'string' || data.token === '') return { error: 'malformed' }
-
     const saved = writeUser({ token: data.token, login: typeof data.login === 'string' ? data.login : '', avatar: typeof data.avatar === 'string' ? data.avatar : '' })
     if (saved === null || readUser()?.token !== data.token) return { error: 'not-writable' }
     onSaved(saved)
     const result = { status: 'ok', login: saved.login }
     receipts.set(link, { hash: digest(saved.token), result, exp: now() + RECEIPT_TTL })
-    // Old gateways ignore retain and omit ackRequired. An ACK failure does
-    // not invalidate the credential already safely stored on this machine.
     if (data.ackRequired === true) {
       try {
         await fetch(`${credential.base.replace(/\/v1\/?$/, '')}/auth/ack?link=${encodeURIComponent(link)}`, {
@@ -52,7 +46,6 @@ export function createEacLoginPoller({ credentialOf, fetch, readUser, writeUser,
     }
     return startedGeneration === generation ? result : { error: 'cancelled' }
   }
-
   return {
     async prepare(link) {
       if (typeof link !== 'string' || !LINK.test(link)) return { error: 'bad-link' }
@@ -63,8 +56,6 @@ export function createEacLoginPoller({ credentialOf, fetch, readUser, writeUser,
       const controller = new AbortController()
       controllers.set(link, controller)
       try {
-        // The existing start endpoint registers a waiting link. Node transport
-        // does not follow its OAuth redirect; the system browser opens later.
         const response = await fetch(`${credential.base.replace(/\/v1\/?$/, '')}/auth/github/start?link=${encodeURIComponent(link)}`, {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
         })
@@ -97,8 +88,6 @@ export function createEacLoginPoller({ credentialOf, fetch, readUser, writeUser,
       if (typeof link !== 'string' || !LINK.test(link)) return { error: 'bad-link' }
       const receipt = receipts.get(link)
       const local = readUser()
-      // Saving is the commit point. If it already happened, report completion
-      // instead of claiming cancellation or deleting an existing authorization.
       if (receipt !== undefined && local !== null && digest(local.token) === receipt.hash) return receipt.result
       sessions.set(link, { cancelled: true, exp: now() + RECEIPT_TTL })
       controllers.get(link)?.abort()

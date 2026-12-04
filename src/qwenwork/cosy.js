@@ -1,20 +1,4 @@
-/**
- * 手写 COSY 信封签名（替代 WASM 签名路径）。
- *
- * 上游每个请求都带 `Authorization: Bearer COSY.<payload>.<sig>`：
- *   1. 账号信息打包成 JSON，用一次性 AES-128-CBC 加密（密钥即 IV）→ `info`；
- *      该密钥再用客户端内置 RSA 公钥加密 → `key`
- *   2. payload = base64(JSON{v1, requestId, info, cosyVersion, ideVersion:""})
- *   3. sig = md5(`${payload}\n${key}\n${ts}\n${body}\n${path}`)
- *
- * 请求体还会经过一套自定义字母表 + 三段交换的编码（`Encode=1`），
- * 签名对的是**编码后的 wire body**。
- *
- * 移植自 @magpie-community/opencode-qoder-auth（MIT，见 THIRD-PARTY-NOTICES.md），
- * 字段与客户端 1.2.0 实测一致。
- *
- * @module dsh-qwenwork-connect/cosy
- */
+// 字段与客户端 1.2.0 实测一致。
 
 import {
   constants,
@@ -25,7 +9,6 @@ import {
   randomUUID,
 } from 'node:crypto';
 
-/** 客户端内置的 RSA 公钥，只用来包裹每次请求的 AES 密钥。 */
 export const COSY_RSA_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
 4k6Pz1EaDicBMpdpxKduSZu5OANqUq8er4GM95omAGIOPOh+Nx0spthYA2BqGz+l
@@ -33,24 +16,13 @@ MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
 XcW+ML9FoCI6AOvOzwIDAQAB
 -----END PUBLIC KEY-----`;
 
-/** 自定义编码字母表（`Encode=1`）。 */
 const ALPHABET = '_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!';
 const PAD = '$';
 
-/**
- * 把请求体编码成上游 wire 形态。
- * @param {string} text
- * @returns {string}
- */
 export function encodeBody(text) {
   return swapThirds(segmentEncode(new TextEncoder().encode(text)));
 }
 
-/**
- * 把上游 wire 形态解回明文（响应体可能被同样编码）。
- * @param {string} wire
- * @returns {string}
- */
 export function decodeBody(wire) {
   const s = swapThirds(wire);
   const out = [];
@@ -69,7 +41,6 @@ export function decodeBody(wire) {
   return new TextDecoder().decode(new Uint8Array(out));
 }
 
-/** 字符串看起来像 COSY 编码（而不是明文 JSON/SSE）。 */
 export function looksEncoded(text) {
   const t = String(text ?? '').trim();
   if (t === '') return false;
@@ -77,19 +48,6 @@ export function looksEncoded(text) {
   return [...t].every((c) => c === PAD || ALPHABET.includes(c));
 }
 
-/**
- * 生成一次请求的 COSY 头。
- *
- * @param {object} params
- * @param {string} params.url 完整请求 URL（签名时去掉 `/algo` 前缀）
- * @param {any} params.credential 归一化凭据（token / user / loginDeviceId）
- * @param {string} params.machineId
- * @param {string} params.cosyVersion
- * @param {string} [params.body] wire body（GET 为空串）
- * @param {'chat'|'json'} [params.mode]
- * @param {string} [params.modelKey] chat 模式必填
- * @returns {{ headers: Record<string,string>, payload: string, signature: string }}
- */
 export function buildCosyHeaders(params) {
   const credential = params.credential ?? {};
   const user = credential.user ?? {};
@@ -100,7 +58,6 @@ export function buildCosyHeaders(params) {
   }
   const machineId = String(params.machineId ?? '');
   if (machineId === '') throw new Error('qwenwork: COSY 签名缺少 machineId');
-
   const { info, key } = buildUserBlob({ uid, user, token });
   const payload = Buffer.from(
     JSON.stringify({
@@ -111,14 +68,12 @@ export function buildCosyHeaders(params) {
       ideVersion: '',
     }),
   ).toString('base64');
-
   const path = signedPath(params.url);
   const ts = Math.floor(Date.now() / 1000);
   const body = params.body ?? '';
   const signature = createHash('md5')
     .update(`${payload}\n${key}\n${ts}\n${body}\n${path}`)
     .digest('hex');
-
   const headers = {
     Accept: params.mode === 'chat' ? 'text/event-stream' : 'application/json',
     'Content-Type': 'application/json',
@@ -140,7 +95,6 @@ export function buildCosyHeaders(params) {
     'Cosy-Version': params.cosyVersion,
     'Login-Version': 'v2',
   };
-
   if (params.mode === 'chat') {
     headers['Cache-Control'] = 'no-cache';
     headers.Connection = 'keep-alive';
@@ -148,11 +102,9 @@ export function buildCosyHeaders(params) {
       headers['X-Model-Key'] = params.modelKey;
     }
   }
-
   return { headers, payload, signature };
 }
 
-/** 账号信息信封：AES-128-CBC（密钥=IV）+ RSA 包裹密钥。 */
 function buildUserBlob({ uid, user, token }) {
   const raw = JSON.stringify({
     uid,
@@ -171,14 +123,12 @@ function buildUserBlob({ uid, user, token }) {
   return { info, key: wrapped };
 }
 
-/** 签名用的 path：去掉 `/algo` 前缀，不带 query。 */
 function signedPath(url) {
   let path = new URL(url).pathname;
   if (path.startsWith('/algo')) path = path.slice(5);
   return path;
 }
 
-/** 自定义 base64：6 bit 一组，用私有字母表。 */
 function segmentEncode(bytes) {
   let s = '';
   let acc = 0;
@@ -196,7 +146,6 @@ function segmentEncode(bytes) {
   return s;
 }
 
-/** 三段交换。 */
 function swapThirds(s) {
   const t = Math.floor(s.length / 3);
   return t ? s.slice(s.length - t) + s.slice(t, s.length - t) + s.slice(0, t) : s;

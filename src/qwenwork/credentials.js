@@ -1,16 +1,4 @@
-/**
- * 凭据解密与加载。
- *
- * 加密格式（Chromium v10，Windows）：
- *   [0..3)    ASCII "v10"
- *   [3..15)   12 字节 AES-GCM nonce
- *   [15..n-16) 密文
- *   [n-16..n) 16 字节 GCM auth tag
- *
- * 主密钥来自 `Local State` 的 os_crypt.encrypted_key（DPAPI 保护）。
- *
- * 安全约束：解密结果只在内存中持有；任何日志/错误信息都不得包含 token 明文。
- */
+// [3..15)   12 字节 AES-GCM nonce
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,7 +16,7 @@ const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
 const MIN_PAYLOAD = NONCE_LENGTH + TAG_LENGTH; // 允许空明文：密文长度可以为 0
 
-/** 默认凭据目录：%APPDATA%\QwenWorkCN */
+// 默认凭据目录：%APPDATA%\QwenWorkCN
 export function defaultAppDataDir(env = process.env) {
   const roaming = env.APPDATA || (env.USERPROFILE ? path.join(env.USERPROFILE, 'AppData', 'Roaming') : null);
   if (!roaming) {
@@ -37,15 +25,6 @@ export function defaultAppDataDir(env = process.env) {
   return path.join(roaming, 'QwenWorkCN');
 }
 
-// ---------------------------------------------------------------------------
-// 纯函数：AES-256-GCM 解密
-// ---------------------------------------------------------------------------
-
-/**
- * 解析 Chromium v10 载荷结构（不涉及密钥，便于单测）。
- * @param {Buffer} raw
- * @returns {{ nonce: Buffer, ciphertext: Buffer, tag: Buffer }}
- */
 export function parseV10Payload(raw) {
   if (!Buffer.isBuffer(raw) || raw.length < V10_PREFIX.length + MIN_PAYLOAD) {
     throw new QwenAuthError(
@@ -68,12 +47,7 @@ export function parseV10Payload(raw) {
   };
 }
 
-/**
- * 用 AES-256-GCM 解出明文（纯函数，便于单测）。
- * @param {Buffer} raw 含 v10 前缀的完整载荷
- * @param {Buffer} masterKey 32 字节主密钥
- * @returns {string} UTF-8 明文
- */
+// @param {Buffer} masterKey 32 字节主密钥
 export function decryptV10(raw, masterKey) {
   if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) {
     throw new QwenAuthError(
@@ -97,12 +71,6 @@ export function decryptV10(raw, masterKey) {
   }
 }
 
-/**
- * 按 Chromium v10 格式加密（供测试构造 fixture 与回写使用）。
- * @param {string} plaintext
- * @param {Buffer} masterKey
- * @returns {Buffer} 含 v10 前缀的完整载荷
- */
 export function encryptV10(plaintext, masterKey, nonce = crypto.randomBytes(NONCE_LENGTH)) {
   if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) {
     throw new Error('encryptV10: masterKey 必须为 32 字节');
@@ -114,10 +82,6 @@ export function encryptV10(plaintext, masterKey, nonce = crypto.randomBytes(NONC
   const body = Buffer.concat([cipher.update(Buffer.from(plaintext, 'utf8')), cipher.final()]);
   return Buffer.concat([V10_PREFIX, nonce, body, cipher.getAuthTag()]);
 }
-
-// ---------------------------------------------------------------------------
-// 文件级读取
-// ---------------------------------------------------------------------------
 
 function readLocalState(dir) {
   const p = path.join(dir, LOCAL_STATE_FILE);
@@ -140,12 +104,6 @@ function readLocalState(dir) {
   return key;
 }
 
-/**
- * 读取并解密指定凭据文件。
- * @param {string} file 完整路径
- * @param {Buffer} masterKey
- * @returns {object} 解析后的 JSON
- */
 export function decryptCredentialsFile(file, masterKey) {
   if (!fs.existsSync(file)) {
     throw new QwenAuthError(ErrorCode.CREDENTIALS_MISSING, `未找到凭据文件：${file}`);
@@ -161,7 +119,6 @@ export function decryptCredentialsFile(file, masterKey) {
   try {
     json = JSON.parse(text);
   } catch (e) {
-    // 绝不把 text 打进错误信息
     throw new QwenAuthError(
       ErrorCode.SCHEMA_INVALID,
       `凭据解密后的内容不是合法 JSON（长度 ${text.length} 字符）。`,
@@ -174,25 +131,14 @@ export function decryptCredentialsFile(file, masterKey) {
   return json;
 }
 
-// ---------------------------------------------------------------------------
-// 规范化
-// ---------------------------------------------------------------------------
-
-/**
- * 把 auth-v2 / auth-v1 两种结构统一成内部凭据对象。
- * @param {object} raw 解密后的原始 JSON
- * @param {{ source: string }} meta
- */
 export function normalizeCredentials(raw, meta = {}) {
   const token = typeof raw.token === 'string' && raw.token.length > 0 ? raw.token : '';
   const refreshToken = typeof raw.refreshToken === 'string' && raw.refreshToken.length > 0 ? raw.refreshToken : '';
   if (!token) {
     throw new QwenAuthError(ErrorCode.SCHEMA_INVALID, '凭据中缺少 token 字段。');
   }
-
   const expiresAt = parseDate(raw.expiresAt);
   const refreshTokenExpiresAt = parseDate(raw.refreshTokenExpiresAt);
-
   return {
     schemaVersion: typeof raw.schemaVersion === 'number' ? raw.schemaVersion : 1,
     token,
@@ -208,7 +154,6 @@ export function normalizeCredentials(raw, meta = {}) {
     source: meta.source ?? null,
     sourceFile: meta.sourceFile ?? null,
     appDataDir: meta.appDataDir ?? null,
-    // 回写加密凭据所需的 AES 主密钥；只驻留内存，绝不序列化到日志/配置
     masterKey: Buffer.isBuffer(meta.masterKey) ? meta.masterKey : null,
   };
 }
@@ -224,23 +169,13 @@ function normalizeUser(u) {
     planName: u.planName ?? null,
     planId: u.planId ?? null,
     isBiz: u.isBiz ?? false,
-    // 企业 VPC 必需：COSY 签名载荷（签名信封与
-    // QoderContext）依赖 organization_id / data_policy_agreed——缺失时
-    // 企业租户在 VPC 网关上得到 503 Model authorization unavailable
-    // （实测：补齐后目录/推理恢复 200）。auth-v2.dat 常缺这两个字段，
-    // 由 enrichUserForVpc() 兜底，这里先原样保留。
+// （实测：补齐后目录/推理恢复 200）。auth-v2.dat 常缺这两个字段，
     organizationId: u.organization_id ?? u.organizationId ?? null,
     organizationTags: u.organization_tags ?? u.organizationTags ?? [],
     dataPolicyAgreed: u.data_policy_agreed ?? u.dataPolicyAgreed ?? null,
   };
 }
 
-/**
- * 读取千问 App 的运行态状态文件（~/.qwenworkcn/.status.json）。
- * App 登录后会把 org_id 写在这里，而 auth-v2.dat 的 user 里没有——
- * 企业 VPC 签名必需的 organization_id 由此兜底。
- * @returns {object|null} 解析失败/不存在返回 null（绝不抛错）
- */
 function readAppStatus() {
   try {
     const statusFile = path.join(os.homedir(), '.qwenworkcn', '.status.json');
@@ -252,13 +187,7 @@ function readAppStatus() {
   }
 }
 
-/**
- * 补全企业 VPC 签名必需的用户字段（内存内 enrich，不写回凭据文件）：
- *   - organizationId：凭据缺失时从 App 的 .status.json org_id 兜底；
- *   - dataPolicyAgreed：缺失时默认 true（登录即同意数据处理是 App 的
- *     事实语义；VPC 实测 Cosy-Data-Policy=agree 才能解锁模型授权）。
- * @param {object} creds 规范化凭据（原地修改 user）
- */
+// 事实语义；VPC 实测 Cosy-Data-Policy=agree 才能解锁模型授权）。
 function enrichUserForVpc(creds) {
   if (!creds?.user) return creds;
   const status = readAppStatus();
@@ -277,32 +206,11 @@ function parseDate(v) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-// ---------------------------------------------------------------------------
-// 对外入口
-// ---------------------------------------------------------------------------
-
-/**
- * 解密并加载凭据（核心同步实现）。
- *
- * 优先读 auth-v2.dat（schemaVersion 2，当前版本），失败或不存在时回退 auth.dat。
- *
- * @param {{ appDataDir?: string, env?: NodeJS.ProcessEnv, prefer?: 'v2'|'v1' }} [opts]
- * @returns {object} 规范化凭据对象
- */
-/**
- * 加载凭据：同步返回规范化对象，同时该对象也是 thenable，
- * 因此 `loadCredentials()` 与 `loadCredentials().then(...)` 两种写法都成立
- * （t1 契约的 verify 命令使用后者）。
- *
- * 失败时同步抛出带 `code` 的 QwenAuthError。
- */
+// （t1 契约的 verify 命令使用后者）。
 export function loadCredentials(opts = {}) {
   return toThenable(loadCredentialsSync(opts));
 }
 
-/**
- * 把同步返回值包成「字段可直读、同时可 .then()」的对象。
- */
 export function toThenable(value) {
   return Object.assign(Object.create(null), value, {
     then: (onFulfilled, onRejected) => Promise.resolve(value).then(onFulfilled, onRejected),
@@ -311,14 +219,7 @@ export function toThenable(value) {
   });
 }
 
-/**
- * 纯同步实现（内部使用；对外统一走 thenable 包装的 loadCredentials）。
- * @param {{ appDataDir?: string, env?: NodeJS.ProcessEnv, prefer?: 'v2'|'v1' }} [opts]
- * @returns {object} 规范化凭据对象
- */
 function loadCredentialsSync(opts = {}) {
-  // —— 非 Windows 覆盖：优先读明文凭据文件（桌面端 auth-v2.dat 解出来的 JSON）——
-  // 路径优先级：QWENWORK_CREDENTIAL_FILE > ~/.dsh/qwenwork-desktop.json
   const env = opts.env ?? process.env;
   const overridePath = (typeof env.QWENWORK_CREDENTIAL_FILE === 'string' && env.QWENWORK_CREDENTIAL_FILE.trim() !== '')
     ? env.QWENWORK_CREDENTIAL_FILE.trim()
@@ -330,12 +231,9 @@ function loadCredentialsSync(opts = {}) {
   const dir = opts.appDataDir ?? defaultAppDataDir(opts.env);
   const encryptedKey = readLocalState(dir);
   const masterKey = unprotectMasterKey(encryptedKey); // 失败直接抛带提示的错误
-
   const order = opts.prefer === 'v1'
     ? [AUTH_V1_FILE, AUTH_V2_FILE]
     : [AUTH_V2_FILE, AUTH_V1_FILE];
-
-  /** @type {QwenAuthError[]} */
   const failures = [];
   for (const name of order) {
     const file = path.join(dir, name);
@@ -355,61 +253,18 @@ function loadCredentialsSync(opts = {}) {
       failures.push(e);
     }
   }
-
-  // 全部候选都失败：优先抛出 ScheMA/解密类错误（比"文件不存在"更有诊断价值）
   const meaningful = failures.find(
     (e) => e.code !== ErrorCode.CREDENTIALS_MISSING,
   );
   throw meaningful ?? failures[0] ?? new QwenAuthError(ErrorCode.CREDENTIALS_MISSING, `凭据目录 ${dir} 下没有可用凭据文件。`);
 }
 
-/**
- * 探测凭据是否就绪（不抛异常的版本，适合设置卡片首次渲染）。
- * @returns {{ ok: true, credentials: object } | { ok: false, error: object }}
- */
-export function probeCredentials(opts = {}) {
-  try {
-    return { ok: true, credentials: loadCredentials(opts) };
-  } catch (e) {
-    if (e instanceof QwenAuthError) {
-      return { ok: false, error: e.toJSON() };
-    }
-    return {
-      ok: false,
-      error: { code: 'UNKNOWN', message: String(e?.message ?? e), recovery: '', retryable: false },
-    };
-  }
-}
-
-/**
- * 判断 token 是否已过期（带提前量，默认 60s，避免边界请求失败）。
- */
+// 判断 token 是否已过期（带提前量，默认 60s，避免边界请求失败）。
 export function isTokenExpired(creds, skewMs = 60_000, now = Date.now()) {
   if (!creds?.expiresAt) return false; // 无过期信息时不主动刷新
-  // expiresAt 有三种形态：Date（本进程刚算出来的）、ISO 字符串（旧版写盘）、
-  // 毫秒数（上游接口直接给）。以前这里直接 .getTime()，撞上字符串就整条链路
-  // 抛「creds.expiresAt.getTime is not a function」，卡片上只剩一行报错。
-  // 统一过 parseDate 归一化；解析不出来就当没有过期信息（不主动刷新）。
   const at = parseDate(creds.expiresAt);
   if (at === null) return false;
   return at.getTime() - skewMs <= now;
-}
-
-/** 生成不含任何敏感值的摘要，供日志使用 */
-export function describeCredentials(creds) {
-  return {
-    source: creds.source,
-    sourceFile: creds.sourceFile,
-    schemaVersion: creds.schemaVersion,
-    hasToken: Boolean(creds.token),
-    tokenLength: creds.token?.length ?? 0,
-    hasRefreshToken: Boolean(creds.refreshToken),
-    expiresAt: creds.expiresAt?.toISOString() ?? null,
-    refreshTokenExpiresAt: creds.refreshTokenExpiresAt?.toISOString() ?? null,
-    loginDeviceIdPresent: Boolean(creds.loginDeviceId),
-    refreshStrategy: creds.refreshStrategy,
-    user: creds.user ? { id: maskId(creds.user.id), name: creds.user.name, tier: creds.user.tier, planId: creds.user.planId } : null,
-  };
 }
 
 function maskId(id) {

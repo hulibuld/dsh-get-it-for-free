@@ -1,4 +1,3 @@
-/** Hold stream metadata until content arrives or the first heartbeat is due. */
 export function deferStreamResponse(res, heartbeatMs) {
   let pending = true
   let head

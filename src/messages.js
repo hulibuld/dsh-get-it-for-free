@@ -1,21 +1,7 @@
-/**
- * Harness message vocabulary <-> upstream wire shapes, plus the SSE readers that
- * turn provider events back into harness `StreamChunk`s.
- *
- * Three provider shapes are in play because the free lane is not one API:
- * `chat` (OpenAI Chat Completions), `responses` (OpenAI Responses) and
- * `messages` (Anthropic Messages). Which one a model answers on is fixed by
- * {@link module:src/upstream~endpointFor}.
- *
- * @module src/messages.js
- */
-
 import { MAX_TOOL_NAME_LEN, baseModelId, restoreToolName } from './upstream.js'
 
-/** Content types an image lane can carry, matched against the verified media type. */
 const IMAGE_MEDIA = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
-/** Text of a content block list, joining every text-bearing block. */
 function textOf(blocks) {
   const parts = []
   for (const block of blocks ?? []) {
@@ -24,12 +10,6 @@ function textOf(blocks) {
   return parts.join('\n')
 }
 
-/**
- * Normalise a message's content into a block list.
- *
- * The harness always supplies blocks, but this projector is reused by the forward
- * listener, where an OpenAI caller legitimately sends a bare string.
- */
 function blocksOf(content) {
   if (typeof content === 'string') return content === '' ? [] : [{ type: 'text', text: content }]
   if (Array.isArray(content)) {
@@ -42,22 +22,11 @@ function blocksOf(content) {
   return []
 }
 
-/** A user image block's data URL, or undefined when it cannot travel. */
 function imageDataUrl(block, resolveImage) {
   if (block?.offloaded === true) return undefined
   return resolveImage?.(block.attachment) ?? (typeof block.attachment?.url === 'string' ? block.attachment.url : undefined)
 }
 
-/**
- * The tool results one message carries, in whichever vocabulary the kernel wrote it.
- *
- * dsh changed shape between session formats: before V4 a tool answer was a
- * `user` message whose content held a `tool-result` wrapper block, and V4 made it
- * a first-class `tool` message whose content *is* the result. Both generations
- * are installed in the field, and a projector that reads only one of them ships
- * every tool-using turn upstream with its results missing — which the model
- * cannot notice, so it re-issues the same call until the user stops it.
- */
 function toolResultsOf(message) {
   if (message?.role === 'tool') {
     const id = callIdOf(message)
@@ -73,29 +42,17 @@ function toolResultsOf(message) {
   return out
 }
 
-/**
- * Drop tool calls that were never answered, and answers with no call.
- *
- * Every supported wire enforces that a tool call is followed by its result, and
- * a turn interrupted between the two — the tool failed to start, the user
- * aborted, the harness crashed — leaves exactly that in the durable history.
- * Replaying it is not merely untidy: the free lane answers `400
- * [invalid_request_error]`, which then fails every later turn in that session,
- * not just the one that broke. Repairing here covers all three wires at once.
- */
 export function repairToolPairing(messages) {
   const list = messages ?? []
   const answered = new Set()
   for (const message of list) {
     for (const result of toolResultsOf(message)) answered.add(result.callId)
   }
-
   const keptCalls = new Set()
   const out = []
   for (const message of list) {
     const results = toolResultsOf(message)
     if (results.length > 0) {
-      // Resolvable here because a call always precedes its own answer.
       if (message.role === 'tool') {
         if (keptCalls.has(results[0].callId)) out.push(message)
         continue
@@ -108,8 +65,6 @@ export function repairToolPairing(messages) {
       else if (rest.length > 0) out.push({ ...message, content: rest })
       continue
     }
-    // A tool answer with no call id to key on answers nothing, and an empty
-    // `tool_call_id` on the wire is a 400 for the whole turn.
     if (message?.role === 'tool') continue
     if (message?.role !== 'assistant') {
       out.push(message)
@@ -117,22 +72,13 @@ export function repairToolPairing(messages) {
     }
     const blocks = blocksOf(message.content)
     const toolBlocks = blocks.filter(block => block?.type === 'tool-call')
-    // A call with no name is not executable, and one that reached the host was
-    // answered `Error: unknown tool ""` — an *answered* call, so the answered-id
-    // test alone kept it in the history forever and every later turn 400'd on
-    // every model (issue #92). A nameless call is dropped like an unanswered
-    // one; its result then fails the kept-calls test below and goes with it.
     const calls = toolBlocks.filter(block => answered.has(String(block.id ?? '')) && String(block.name ?? '') !== '')
     for (const call of calls) keptCalls.add(String(call.id))
     if (calls.length === toolBlocks.length) {
-      // Untouched when nothing was dropped, including the all-text case.
       if (calls.length > 0 || blocks.some(block => block?.type === 'text' && block.text)) out.push(message)
       continue
     }
     if (calls.length === 0) {
-      // An assistant turn whose only content was calls that never landed says
-      // nothing the model may keep believing. Text does survive — but the dead
-      // calls still go, or the wire answers 400 for every later turn too.
       if (blocks.some(block => block?.type === 'text' && block.text)) {
         out.push({ ...message, content: blocks.filter(block => block?.type !== 'tool-call') })
       }
@@ -140,7 +86,6 @@ export function repairToolPairing(messages) {
     }
     out.push({ ...message, content: blocks.filter(block => block?.type !== 'tool-call' || calls.includes(block)) })
   }
-
   return out
 }
 
@@ -149,13 +94,6 @@ function callIdOf(message) {
   return id === '' ? null : id
 }
 
-/**
- * Project harness messages onto OpenAI Chat Completions.
- *
- * Assistant reasoning is never replayed upstream; only visible text and tool
- * calls are. Tool results are first-class `role: 'tool'` messages keyed by the
- * provider call id they answer.
- */
 export function toChatMessages(messages, resolveImage, warnings) {
   const out = []
   const followUp = []
@@ -164,14 +102,9 @@ export function toChatMessages(messages, resolveImage, warnings) {
   }
   for (const message of messages ?? []) {
     const results = toolResultsOf(message)
-    // A parallel call batch spans several V4 tool messages (or V3 wrappers).
-    // Every result must precede image/user content, including across messages.
     if (results.length === 0) flushFollowUp()
     let blocks = blocksOf(message.content)
     if (results.length > 0) {
-      // `role: 'tool'` carries text only, so an image a tool returned travels as
-      // the user turn after it — the same split the kernel's own adapter makes,
-      // and the reason a `read_image` result is not silently lost.
       for (const result of results) {
         const images = []
         for (const block of result.content) {
@@ -243,7 +176,6 @@ export function toChatMessages(messages, resolveImage, warnings) {
   return out
 }
 
-/** A Claude `image` block from a resolved image URL, or undefined when it cannot travel. */
 function claudeImageBlock(url, warnings) {
   if (url === undefined) {
     if (warnings) warnings.push('image-dropped')
@@ -259,14 +191,9 @@ function claudeImageBlock(url, warnings) {
   return { type: 'image', source: { type: 'base64', media_type: media, data: String(url).slice(comma + 1) } }
 }
 
-/** Project harness messages onto the Anthropic Messages shape. */
 export function toClaudeMessages(messages, resolveImage, warnings) {
   const out = []
   let systemText = ''
-  // One turn per role, merged: the kernel's own Messages adapter concatenates a
-  // result onto the preceding wire turn, and a pre-V4 history answers tool calls
-  // as separate user messages that would otherwise land as consecutive user
-  // turns — which is the shape the `messages` wire rejects.
   const push = (role, blocks) => {
     const previous = out[out.length - 1]
     if (previous?.role === role) previous.content.push(...blocks)
@@ -297,10 +224,6 @@ export function toClaudeMessages(messages, resolveImage, warnings) {
         })
       }
       push('user', lead)
-      // A V4 tool message's content *is* the result, and all of it just went out
-      // inside `tool_result`. Falling through would append the same text a second
-      // time to that very user turn — and a returned image with its whole base64
-      // payload twice, which the upstream is then billed for twice.
       if (message.role === 'tool') continue
     }
     const blocks = blocksOf(message.content).filter(block => block?.type !== 'tool-result')
@@ -322,7 +245,6 @@ export function toClaudeMessages(messages, resolveImage, warnings) {
   return { system: systemText || undefined, messages: out }
 }
 
-/** Project harness messages onto the OpenAI Responses input item list. */
 export function toResponseInput(messages, resolveImage, warnings) {
   const out = []
   const followUp = []
@@ -346,8 +268,6 @@ export function toResponseInput(messages, resolveImage, warnings) {
           type: 'function_call_output', call_id: result.callId,
           output: text || (images.length > 0 ? '(see attached image)' : '(no output)'),
         })
-        // `output` is text on this wire, so a returned image travels as the user
-        // item after it rather than being dropped on the floor.
         if (images.length > 0) {
           followUp.push({ type: 'input_text', text: `The result of tool call ${result.callId} is ${images.length} image(s), attached below.` }, ...images)
         }
@@ -385,22 +305,12 @@ export function toResponseInput(messages, resolveImage, warnings) {
     }
   }
   flushFollowUp()
-  // Reasoning items from earlier turns carry encrypted content only the issuing
-  // account can open; the pooled免密 credential rotates accounts, so echoing them
-  // back is a guaranteed 400. They are dropped on the way out by construction.
   return out
 }
 
-/** Harness tool schemas -> the shape each provider expects. */
 export function toToolDefs(tools, style) {
   const list = []
   for (const tool of tools ?? []) {
-    // Both spellings have to work here. The harness hands over flat
-    // `{name, description, parameters}` defs, but a caller that already speaks
-    // OpenAI — the forward listener's own caller, or anything re-feeding this
-    // with `{type:'function', function:{…}}` — used to lose every tool to the
-    // `if (!name) continue` below, silently: the request went upstream with an
-    // empty tool list and only the fingerprint gate's placeholders came back.
     const source = tool && typeof tool.function === 'object' && tool.function !== null && !Array.isArray(tool.function)
       ? tool.function
       : tool
