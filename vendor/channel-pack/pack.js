@@ -63057,6 +63057,32 @@ function installAbortCrashGuard(logger) {
       }
       return;
     }
+    // MARK: 网络层未捕获异常不再带走宿主（2026-12-04 实测崩溃）
+    //
+    // 2026-12-03 23:58 的崩溃原文：
+    //   dsh: fatal load failure: [TypeError: fetch failed] {
+    //     [cause]: Error: getaddrinfo ENOTFOUND openapi.qoder.com.cn …
+    //   }
+    // 上游域名当时解析不出来（同一域名今天能解析到 8.137.191.180，所以是**整机
+    // 网络抖动**，不是死链）。请求本身在 Qoder 的各个 fetch 里都包了 try/catch，
+    // 但仍有几处调用点不在任何 try 里（host 半身的 listModels 广播、pack 内部
+    // 若干 `void xxx()` 的后台任务），于是一个「网线掉了」级别的瞬时故障就把
+    // 整个 App 带走了。
+    //
+    // 判据：只吞**网络层**错误 —— DNS 解析失败、连接被拒、超时、名字不可达。
+    // 这些都是「换一分钟再试就好」的故障，重试语义由各调用点自己决定（预算、
+    // 冷却、降级），但**绝不该是进程级致命**。
+    // 不吞其它错误：业务错误、断言失败、真的编程 bug 必须照旧冒给宿主，
+    // 否则会把真问题藏起来。
+    if (isUnrecoverableNetworkError(error)) {
+      try {
+        (logger ?? console).warn?.(
+          `[channel-pack] \u5ffd\u7565\u4e00\u6b21\u7f51\u7edc\u5c42\u672a\u6355\u83b7\u5f02\u5e38\uff08\u4e0d\u7ec8\u6b62\u5bbf\u4e3b\uff09\uff1a${code || name} ${String(error && error.message ? error.message : "")}`
+        );
+      } catch {
+      }
+      return;
+    }
     if (previous.length === 0) {
       try {
         console.error(error);
@@ -63073,6 +63099,58 @@ function installAbortCrashGuard(logger) {
     }
   });
 }
+/**
+ * 这条未捕获异常是不是「网络暂时不通」这一类。
+ *
+ * 只在 `installAbortCrashGuard` 里用，判据必须**宁窄不宽**：漏判的代价是崩一次，
+ * 误判的代价是真 bug 被藏起来永远查不到。
+ *
+ * 覆盖的形状（全部为 Node 的 errno 常量 + undici 与 fetch 的包装层）：
+ * - `ENOTFOUND` / `EAI_AGAIN` / `EAI_NONAME` / `EAI_NODATA`：DNS
+ * - `ECONNREFUSED` / `ECONNRESET` / `EHOSTUNREACH` / `ENETUNREACH` / `EPIPE`：连接
+ * - `ETIMEDOUT` / `UND_ERR_CONNECT_TIMEOUT` / `UND_ERR_HEADERS_TIMEOUT`：超时
+ * - `TypeError: fetch failed` 且 cause 属于上面任一类（fetch 把根因藏在 cause 里）
+ *
+ * 明确**不**吞：证书错误（`ERR_TLS_CERT_ALTNAME_INVALID` 等，配错了要看见）、
+ * `AbortError`（上面已单独处理）、以及任何没有网络 errno 的普通 TypeError。
+ */
+function isUnrecoverableNetworkError(error) {
+  const seen = /* @__PURE__ */ new Set();
+  let node = error;
+  // fetch 的失败链是 `TypeError: fetch failed` → `cause: Error(ENOTFOUND)`，
+  // 最多追三层足够（实测两层，留一层余量）。
+  for (let depth = 0; depth < 4 && node !== null && typeof node === "object"; depth += 1) {
+    if (seen.has(node)) break;
+    seen.add(node);
+    const code = String(node.code ?? "");
+    if (NETWORK_ERRNO.has(code)) return true;
+    if (String(node.name ?? "") === "AbortError" || code === "ABORT_ERR") return true;
+    node = node.cause;
+  }
+  return false;
+}
+/** 见 `isUnrecoverableNetworkError`：只放网络层 errno，不放业务码。 */
+var NETWORK_ERRNO = /* @__PURE__ */ new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+  "EAI_NODATA",
+  "EAI_FAIL",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "EHOSTDOWN",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ESOCKETTIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET"
+]);
 
 function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lobsterai, qoder, qoderCn, trae, cline, loomy, raccoon, minimax, zcode, gemini, modelAdapters, config = {}) {
   installAbortCrashGuard(ctx && ctx.logger);

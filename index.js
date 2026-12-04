@@ -992,6 +992,32 @@ export function apply(ctx, config) {
    */
   let qoderCheckinSweep = async () => ({ checked: 0, skipped: true, reason: '凭据服务未就绪' })
   let qoderCheckinLast = null
+  /**
+   * 把后台轮询函数包成「绝不可能抛」的版本。
+   *
+   * 2026-12-04 崩溃复盘：`dsh: fatal load failure: TypeError: fetch failed
+   * [cause] ENOTFOUND openapi.qoder.com.cn`，整机断网时 App 直接退出。
+   *
+   * 各 sweep 内部其实都围了 try/catch，但它们围的是「逐个账号」那一层；
+   * `read()` 解析凭据、`products` 取值、`log()` 写盘、以及以后有人往里面
+   * 加的新调用，都不在保护范围内。定时器里的 `void fn()` 一旦漏出一个 rejection
+   * 就是一个进程级致命错误，代价是「用户关个网，应用没了」。
+   *
+   * 所以在**接线处**统一兜一层：任何异常降级成一条 warn + 一个 skipped 结果。
+   * 它只保证「不崩」，不掩盖失败 —— 每条都会写日志，面板上的 lastSweep 也照旧可见。
+   */
+  function backgroundSweep(name, fn, fallback) {
+    return async (options) => {
+      try {
+        return await fn(options)
+      } catch (error) {
+        const reason = String(error?.message ?? error)
+        logger.warn?.(`get-it-for-free: ${name} 本轮失败（不终止宿主）：${reason}`)
+        try { logger.info?.(`get-it-for-free: ${name} 失败原文：${String(error?.stack ?? error).slice(0, 800)}`) } catch { /* 日志失败只影响可观测性 */ }
+        return typeof fallback === 'function' ? fallback(reason) : { checked: 0, skipped: true, reason }
+      }
+    }
+  }
   async function loadCliAccounts() {
     const service = credentialsService
     if (service === undefined) return []
@@ -1563,6 +1589,8 @@ export function apply(ctx, config) {
       if (result.refreshed > 0) emitTopology()
       return result
     }
+    // 接线处兜底：见 backgroundSweep 的注释（2026-12-04 ENOTFOUND 崩溃）。
+    codeArtsSweep = backgroundSweep('CodeArts 令牌续期', codeArtsSweep, reason => ({ checked: 0, refreshed: 0, skipped: true, reason }))
     const codeArtsTimer = setInterval(() => { void codeArtsSweep() }, 20 * 60 * 1000)
     codeArtsTimer.unref?.()
     const codeArtsWarm = setTimeout(() => { void codeArtsSweep() }, 10 * 1000)
@@ -1626,6 +1654,8 @@ export function apply(ctx, config) {
       } catch { /* 缓存写不进去只意味着下一轮会重复查一次 */ }
       return result
     }
+    // 接线处兜底：见 backgroundSweep 的注释（2026-12-04 ENOTFOUND 崩溃）。
+    qoderCheckinSweep = backgroundSweep('Qoder 每日签到', qoderCheckinSweep, reason => ({ checked: 0, claimed: 0, skipped: true, reason }))
     const qoderCheckinTimer = setInterval(() => { void qoderCheckinSweep() }, 30 * 60 * 1000)
     qoderCheckinTimer.unref?.()
     const qoderCheckinWarm = setTimeout(() => { void qoderCheckinSweep() }, 20 * 1000)
@@ -2258,8 +2288,12 @@ export function apply(ctx, config) {
         logger.info?.(`get-it-for-free: 已刷新 ${refreshed.length} 个渠道的模型目录（${reason}）`)
         // 清完缓存后立刻把目录拉一遍：适配器是懒加载的，不主动拉就只是「缓存空了」，
         // 用户打开选择器那一刻才去请求，会看到空/旧列表。失败无所谓（适配器自己会兜底）。
+        //
+        // ⚠️ `Promise.resolve(fn())` **先求值再包装**：fn 同步抛错时，异常在进
+        // Promise 之前就已经飞出这一行，外面挂的 `.catch` 接不到（2026-12-04 修）。
+        // 必须写成 async 箭头函数，让同步 throw 变成 rejected promise。
         for (const provider of refreshed) {
-          void Promise.resolve(ctx.llm?.listModels?.(provider)).catch(() => {})
+          void (async () => { await ctx.llm?.listModels?.(provider) })().catch(() => {})
         }
         return true
       } catch (error) {
@@ -2310,6 +2344,9 @@ export function apply(ctx, config) {
       // 然后只刷有账号的渠道。刷完再自己排下一次（明天 12:00）。
       modelRefreshTimer = setTimeout(() => {
         if (disposed) return
+        // `.catch` 必须挂在 `.finally` **之后**：`finally` 的回调自己抛错时，
+        // 那个 rejection 会替换掉原来的结果继续往上走。runModelRefresh 内部
+        // 已经 try/catch 过一轮，这里兜的是「排下一次」那段算术。
         void runModelRefresh('启动', 'logged-in').finally(() => {
           const target = (() => {
             const now = Date.now()
@@ -2317,6 +2354,8 @@ export function apply(ctx, config) {
             return now < todayNoon ? todayNoon : noonAt(now + 24 * 60 * 60_000)
           })()
           armModelRefresh(Math.max(1000, target - Date.now()))
+        }).catch(error => {
+          logger.warn?.(`get-it-for-free: 启动模型刷新收尾失败（${error?.message ?? error}）`)
         })
       }, 1500)
       modelRefreshTimer.unref?.()
@@ -2324,7 +2363,9 @@ export function apply(ctx, config) {
     }
     modelRefreshTimer = setTimeout(() => {
       if (disposed) return
-      void runModelRefresh('每日 12:00').finally(() => armModelRefresh())
+      void runModelRefresh('每日 12:00').finally(() => armModelRefresh()).catch(error => {
+        logger.warn?.(`get-it-for-free: 每日模型刷新收尾失败（${error?.message ?? error}）`)
+      })
     }, delayMs)
     modelRefreshTimer.unref?.()
   }

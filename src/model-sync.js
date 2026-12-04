@@ -135,6 +135,23 @@ function withTimeout(promise, ms, label) {
 }
 
 /**
+ * 把一个**可能是同步抛出**的调用包成 promise。
+ *
+ * 为什么需要（2026-12-04）：宿主的 `llm.listModels(provider)` 并不保证返回
+ * promise。适配器在某条路径上同步抛错时（例如解析器在拿到响应前就炸），
+ * `withTimeout(listModels(provider), …)` 里那个实参**先求值** —— 异常在进入
+ * `Promise.race` 之前就已经飞出，`try/catch` 虽然能接住，但 `Promise.race` 的
+ * 超时保护完全失效。更糟的是在 `void xxx().catch()` 那种写法里，`.catch` 挂在
+ * 一个根本不存在 promise 上，异常直接变成 `uncaughtException`。
+ *
+ * 用 `async` 箭头包一层，同步 throw 会被自动转成 rejected promise，后续的
+ * `race` / `catch` 才真的管用。
+ */
+function callAsPromise(fn) {
+  return (async () => await fn())()
+}
+
+/**
  * 同步引擎。
  *
  * @param {object} options
@@ -210,7 +227,7 @@ export function createModelSync({ listProviders, listModels, refresh, logger }) 
       }
       for (const provider of ids) {
         try {
-          const reply = await withTimeout(listModels(provider), PROVIDER_TIMEOUT_MS, provider)
+          const reply = await withTimeout(callAsPromise(() => listModels(provider)), PROVIDER_TIMEOUT_MS, provider)
           const models = modelsOf(reply).map(normalizeModel).filter(model => model !== null)
           // 空目录不覆盖旧快照：渠道恰好这次没取到（令牌过期、上游 5xx）时，
           // 把「0 个模型」写进去会让下一轮把整批模型误报成新增。
