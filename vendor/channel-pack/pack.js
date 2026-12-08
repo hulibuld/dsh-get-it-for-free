@@ -28464,6 +28464,29 @@ function createPermanentLockStore(ctx) {
 
 // vendor/channel-pack/src/account-pool.ts
 var EMPTY_MODEL_SET = /* @__PURE__ */ new Set();
+// 只建了一半的账号（登录页没走完）：昵称还是 id、没有到期时间、也不可续期。
+// 它没有凭据，既不能发请求，也不该参与「全在冷却」的判定——否则那条提示永远不触发。
+function isPendingLoginAccount(entry) {
+  if (entry === void 0 || entry === null) return false;
+  return entry.nickname === entry.id && entry.expiresAt === void 0 && entry.refreshable !== true;
+}
+// 从产品自带的模型清单里挑出当前至少有一个账号没被限流的模型，给用户一个可直接执行的替代建议。
+function freeModelsForChannel(accounts, models, modelId, now = Date.now()) {
+  const out = [];
+  if (!Array.isArray(models)) return out;
+  for (const model of models) {
+    const id = typeof model === "string" ? model : model?.id;
+    if (typeof id !== "string" || id.length === 0 || id === modelId) continue;
+    const free = accounts.some((a) => {
+      const resetAt = a.modelRateLimits?.[id];
+      return resetAt === void 0 || resetAt === 0 || now >= resetAt;
+    });
+    if (!free) continue;
+    out.push(id);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
 function allAccountsRateLimitedForModel(accounts, modelId, now = Date.now()) {
   if (modelId.length === 0) return void 0;
   let earliest;
@@ -28874,7 +28897,7 @@ var AccountPool = class {
     return earliest;
   }
   async getAvailableAccount(provider, modelId, excludeAccountIds) {
-    const candidates = this.readAccounts().filter((a) => a.provider === provider && a.enabled).filter((a) => excludeAccountIds === void 0 || !excludeAccountIds.has(a.id)).filter((a) => {
+    const candidates = this.readAccounts().filter((a) => a.provider === provider && a.enabled && a.dead !== true).filter((a) => excludeAccountIds === void 0 || !excludeAccountIds.has(a.id)).filter((a) => {
       if (modelId.length === 0) return true;
       if (!a.modelRateLimits) return true;
       const resetAt = a.modelRateLimits[modelId];
@@ -28923,6 +28946,7 @@ var AccountPool = class {
     return null;
   }
   async updateModelRateLimit(accountId, modelId, resetAtMs) {
+    await this.sweepExpiredRateLimits();
     const accounts = this.readAccounts();
     const idx = accounts.findIndex((a) => a.id === accountId);
     if (idx === -1) {
@@ -28952,6 +28976,14 @@ var AccountPool = class {
     this.ctx.logger?.info?.(
       `[channel-pack] \u5DF2\u8BB0\u5F55\u9650\u6D41: \u8D26\u53F7 ${accountId} \u6A21\u578B ${modelId} \u91CD\u7F6E\u4E8E ${new Date(resetAtMs).toISOString()}`
     );
+    writeRateLimitSnapshot({
+      provider: entry.provider,
+      accountId,
+      model: modelId,
+      resetAtMs,
+      cooldownMs: resetAtMs - Date.now(),
+      poolSize: accounts.filter((a) => a.provider === entry.provider && a.enabled && a.dead !== true).length
+    });
   }
   async sweepExpiredRateLimits() {
     const accounts = this.readAccounts();
@@ -30839,6 +30871,40 @@ function attachTokenLedgerStore(next) {
 }
 function readTokenLedgerDayMap() {
   return backend?.load() ?? /* @__PURE__ */ new Map();
+}
+// 429 现场快照：只落原始记账行，解释留给 src/budget.js。
+// 为什么要原始行：上游按哪个口径计 token 还没定，先存下触发瞬间的全部数字，事后再判。
+function writeRateLimitSnapshot(meta) {
+  try {
+    if (typeof ledgerSnapshotFile !== "string" || ledgerSnapshotFile.length === 0) return;
+    const now = Date.now();
+    const buckets = {};
+    let kept = 0;
+    const dayMap = readTokenLedgerDayMap();
+    const today = dayMap instanceof Map ? dayMap.get(utc8DayKey(now)) : void 0;
+    if (today instanceof Map) {
+      for (const [key, bucket] of today) {
+        const parts = String(key).split("|");
+        if (parts.length < 4) continue;
+        if (parts[3] !== meta.model) continue;
+        if (kept >= 40) break;
+        kept += 1;
+        buckets[key] = {
+          requests: Number(bucket.requests) || 0,
+          inputTokens: Number(bucket.inputTokens) || 0,
+          outputTokens: Number(bucket.outputTokens) || 0,
+          cacheReadTokens: Number(bucket.cacheReadTokens) || 0,
+          errors: Number(bucket.errors) || 0
+        };
+      }
+    }
+    writeFileSync9(
+      ledgerSnapshotFile,
+      JSON.stringify({ ...meta, ts: now, day: utc8DayKey(now), buckets }) + "\n",
+      { flag: "a" }
+    );
+  } catch {
+  }
 }
 function utc8DayKey(ts) {
   const shifted = new Date(ts + 8 * 60 * 60 * 1e3);
@@ -32875,6 +32941,33 @@ function jwtNickname(token) {
     return "";
   }
 }
+// 账号被上游吊销登录态后必须落盘标死：不标死，路由会一直把它选中，每个回合都先撞一次 401，
+// 而 DSH 只把 AUTH 类失败显示成「API 密钥无效」，用户看不出是账号掉了。
+// 只认两种判据：续期被上游明确拒绝（RefreshTokenExpired），或刚换来的 token 仍被 401 拒。
+// 断网、超时、5xx、内容审核拦截一律不标。
+async function markAccountDead(pool, provider, accountId, reason) {
+  if (pool === void 0 || typeof accountId !== "string" || accountId.length === 0) return;
+  try {
+    const entry = pool.findAccount(accountId);
+    if (entry !== void 0 && entry.dead === true) return;
+    await pool.updateAccount(accountId, {
+      dead: true,
+      deadReason: String(reason).slice(0, 160),
+      refreshable: false
+    });
+    console.warn(`[${provider}] 账号 ${accountId} 登录态已失效，已标记为需重新登录：${String(reason).slice(0, 160)}`);
+  } catch {
+  }
+}
+async function clearAccountDead(pool, accountId) {
+  if (pool === void 0 || typeof accountId !== "string" || accountId.length === 0) return;
+  try {
+    const entry = pool.findAccount(accountId);
+    if (entry === void 0 || entry.dead !== true) return;
+    await pool.updateAccount(accountId, { dead: false, deadReason: "" });
+  } catch {
+  }
+}
 function isExpired(credential) {
   const expiresAt = credentialExpiresAtMs(credential);
   return expiresAt === void 0 ? false : Date.now() >= expiresAt;
@@ -34357,20 +34450,28 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
       }
       const authStatus = response.status;
       const triedAuth = /* @__PURE__ */ new Set();
+      const rejectedAuth = /* @__PURE__ */ new Set();
+      if (!contentRejected && currentAccountId !== "") rejectedAuth.add(currentAccountId);
       if (currentAccountId !== "") triedAuth.add(currentAccountId);
       let refreshedCredential;
+      let refreshError;
       try {
         await this.options.refresh();
         refreshedCredential = await this.options.resolveCredential(options.model);
       } catch (error) {
+        refreshError = error;
         console.warn(`[${this.product.id}] \u5237\u65B0\u5F53\u524D\u8D26\u53F7\u51ED\u636E\u5931\u8D25\uFF0C\u6539\u7528\u6362\u53F7\u91CD\u8BD5\uFF1A${String(error)}`);
       }
       if (refreshedCredential !== void 0 && refreshedCredential.access_token.length > 0) {
         credential = refreshedCredential;
+        await clearAccountDead(this.options.accountPool, currentAccountId);
         response = await this.send(credential, body, options);
         if (response.ok) {
           yield* this.consumeSse(response, options, currentAccountId);
           return;
+        }
+        if ((response.status === 401 || response.status === 403) && !contentRejected) {
+          rejectedAuth.add(currentAccountId);
         }
       }
       let rotated = false;
@@ -34405,6 +34506,8 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
               currentAccountId,
               options.model
             );
+          } else if (response.status === 401 || response.status === 403) {
+            rejectedAuth.add(currentAccountId);
           }
           if (response.status !== 401 && response.status !== 403) break;
         }
@@ -34418,6 +34521,14 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
             true
           );
         }
+        if (refreshError instanceof RefreshTokenExpiredError2) {
+          await markAccountDead(
+            this.options.accountPool,
+            this.product.id,
+            currentAccountId,
+            "续期被上游拒绝（refresh_token 已被吊销），需重新登录"
+          );
+        }
         throw new LlmError3(`${this.product.id}: credential expired and refresh failed`, "AUTH", { status: authStatus });
       }
       if (response.status === 401 || response.status === 403) {
@@ -34429,6 +34540,17 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
             rejectionBody.length === 0 ? detail : rejectionBody,
             true
           );
+        }
+        const authGrade = refreshError instanceof RefreshTokenExpiredError2 || refreshedCredential !== void 0;
+        if (authGrade) {
+          for (const rejectedId of rejectedAuth) {
+            await markAccountDead(
+              this.options.accountPool,
+              this.product.id,
+              rejectedId,
+              `上游拒绝该账号登录态（HTTP ${authStatus}），需重新登录`
+            );
+          }
         }
         throw new LlmError3(
           `${this.product.id}: \u6240\u6709\u8D26\u53F7\u5747\u88AB\u62D2\u7EDD\uFF08HTTP ${authStatus}${authStatus === 401 ? "\uFF0C\u8BF7\u5728 Channel Pack \u91CD\u65B0\u767B\u5F55" : ""}\uFF09\uFF1A${errorDetail2(detail)}`,
@@ -42395,9 +42517,18 @@ var BuddyAuth = class extends Service2 {
     const credential = parseCredential2(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
     if (!isRefreshable(credential)) {
+      await markAccountDead(pool, this.product.id, accountId, "无 refresh_token，需重新登录");
       throw new RefreshTokenExpiredError2("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
-    const refreshed = await this.refreshCredential(credential);
+    let refreshed;
+    try {
+      refreshed = await this.refreshCredential(credential);
+    } catch (error) {
+      if (error instanceof RefreshTokenExpiredError2) {
+        await markAccountDead(pool, this.product.id, accountId, error instanceof Error ? error.message : String(error));
+      }
+      throw error;
+    }
     await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
     await syncAccountExpiry({
       pool,
@@ -42408,6 +42539,7 @@ var BuddyAuth = class extends Service2 {
       tag: `[${this.product.id}]`,
       warn: (message2) => this.ctx.logger?.warn?.(message2)
     });
+    await clearAccountDead(pool, accountId);
   }
   async refreshAll(pool) {
     const accounts = await pool.listAccounts(this.product.id);
@@ -42437,12 +42569,10 @@ var BuddyAuth = class extends Service2 {
           save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
+        await clearAccountDead(pool, entry.id);
       } catch (error) {
         if (error instanceof RefreshTokenExpiredError2) {
-          try {
-            await pool.updateAccount(entry.id, { refreshable: false });
-          } catch {
-          }
+          await markAccountDead(pool, this.product.id, entry.id, error instanceof Error ? error.message : String(error));
           this.ctx.logger?.warn?.(
             `[${this.product.id}] \u8D26\u53F7 ${entry.id} \u7684 refresh_token \u5DF2\u5931\u6548\uFF0C\u5DF2\u6807\u8BB0\u4E3A\u4E0D\u53EF\u7EED\u671F\uFF08\u9700\u91CD\u65B0\u767B\u5F55\uFF09`
           );
@@ -55258,6 +55388,7 @@ async function testAccount(pool, accountId, modelId, deps = {}) {
 }
 async function resetAccount(pool, accountId) {
   const cleared = await pool.clearModelRateLimits(accountId);
+  await clearAccountDead(pool, accountId);
   return { clearedCount: cleared, accountCount: cleared > 0 ? 1 : 0 };
 }
 async function resetAllAccounts(pool, provider) {
@@ -60848,6 +60979,8 @@ function installLoopResume(ctx) {
 import { existsSync as existsSync10, mkdirSync as mkdirSync8, readFileSync as readFileSync10, renameSync as renameSync8, writeFileSync as writeFileSync9 } from "node:fs";
 import { join as join10 } from "node:path";
 var TOKEN_LEDGER_FILE = "token-ledger.json";
+var RATE_LIMIT_SNAPSHOT_FILE = "budget-429.jsonl";
+var ledgerSnapshotFile;
 var TOKEN_LEDGER_DAYS = 90;
 var TOKEN_LEDGER_FLUSH_MS = 2e3;
 var SCHEMA5 = "dsh-codearts-auth/token-ledger/v1";
@@ -61037,6 +61170,7 @@ function createTokenLedgerStore(ctx) {
     ctx.logger?.warn?.("[channel-pack] \u65E0\u6CD5\u5B9A\u4F4D DSH home\uFF0CToken \u7528\u91CF\u5386\u53F2\u4EC5\u5B58\u5728\u4E8E\u5185\u5B58\u4E2D");
     return new MemoryLedgerStore();
   }
+  ledgerSnapshotFile = join10(home, "channel-pack", RATE_LIMIT_SNAPSHOT_FILE);
   return new FileLedgerStore(join10(home, "channel-pack", TOKEN_LEDGER_FILE), ctx.logger);
 }
 
@@ -63686,13 +63820,16 @@ function apply(ctx, config = {}) {
   };
   const throwIfAllAccountsRateLimited = (product, modelId, code = "QUOTA_EXCEEDED") => {
     const limited = allAccountsRateLimitedForModel(
-      pool.listAccountsByProvider(product.id).filter((a) => a.enabled),
+      pool.listAccountsByProvider(product.id).filter((a) => a.enabled && a.dead !== true && !isPendingLoginAccount(a)),
       modelId ?? ""
     );
     if (limited === void 0) return;
     const mins = Math.max(1, Math.ceil((limited.resetAtMs - Date.now()) / 6e4));
+    const usable = pool.listAccountsByProvider(product.id).filter((a) => a.enabled && a.dead !== true && !isPendingLoginAccount(a));
+    const freeModels = freeModelsForChannel(usable, product.fallbackModels, modelId ?? "");
+    const freeHint = freeModels.length === 0 ? "" : `\uFF1B\u672C\u6E20\u9053\u5F53\u524D\u672A\u88AB\u9650\u6D41\u7684\u6A21\u578B\uFF1A${freeModels.join("\u3001")}`;
     throw new LlmError20(
-      `${product.displayName}\uFF1A\u6A21\u578B ${modelId} \u7684 ${limited.accountCount} \u4E2A\u8D26\u53F7\u5168\u5728\u9650\u6D41\u51B7\u5374\u4E2D\uFF0C\u6700\u65E9 ${new Date(limited.resetAtMs).toLocaleString("zh-CN")}\uFF08\u7EA6 ${mins} \u5206\u949F\u540E\uFF09\u6062\u590D\u3002\u8FD9\u662F\u4E0A\u6E38\u514D\u8D39\u989D\u5EA6\u9650\u5236\uFF0C\u4E0D\u662F\u63D2\u4EF6\u6545\u969C\uFF1B\u53EF\u6362\u4E00\u4E2A\u6A21\u578B\u6216\u6E20\u9053\uFF0C\u6216\u7A0D\u540E\u518D\u8BD5\uFF08\u65E0\u9700\u91CD\u65B0\u767B\u5F55\uFF09\u3002`,
+      `${product.displayName}\uFF1A\u6A21\u578B ${modelId} \u7684 ${limited.accountCount} \u4E2A\u8D26\u53F7\u5168\u5728\u9650\u6D41\u51B7\u5374\u4E2D\uFF0C\u6700\u65E9 ${new Date(limited.resetAtMs).toLocaleString("zh-CN")}\uFF08\u7EA6 ${mins} \u5206\u949F\u540E\uFF09\u6062\u590D\u3002\u8FD9\u662F\u4E0A\u6E38\u514D\u8D39\u989D\u5EA6\u9650\u5236\uFF0C\u4E0D\u662F\u63D2\u4EF6\u6545\u969C\uFF1B\u53EF\u6362\u4E00\u4E2A\u6A21\u578B\u6216\u6E20\u9053\uFF0C\u6216\u7A0D\u540E\u518D\u8BD5\uFF08\u65E0\u9700\u91CD\u65B0\u767B\u5F55${freeHint}\uFF09\u3002`,
       code
     );
   };
@@ -64383,6 +64520,9 @@ function apply(ctx, config = {}) {
   mountOpenAiGateway(ctx, pool);
   installLoopResume(ctx);
   ctx.provide("accountPool", pool);
+  void pool.sweepExpiredRateLimits().catch((error) => {
+    ctx.logger?.warn?.(`[channel-pack] 清理过期限流标记失败：${String(error)}`);
+  });
 }
 export {
   Config,

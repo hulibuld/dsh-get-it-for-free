@@ -27,4 +27,11 @@ scripts/_*.mjs
 scripts/probes/
 # 工作区过程文档（计划书 / 进度）：本地流程用，不进仓库
 计划书.md
+计划书-*.md
 进度.md
+# 子任务报告与裁决/调研文档：内部排查过程，不进仓库
+reports/
+docs/计划书-*.md
+docs/裁决-*.md
+docs/调研-*.md
+docs/重新授权免验证码-*.md

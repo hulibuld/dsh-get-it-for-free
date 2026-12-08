@@ -1137,7 +1137,8 @@ export function apply(ctx, config) {
           await service.set(await refOfCodeArts(ref), value)
         },
         log: line => {
-          logger.info?.(`get-it-for-free: ${line}`)
+          if (String(line).includes('[WARN]')) logger.warn?.(`get-it-for-free: ${line}`)
+          else logger.info?.(`get-it-for-free: ${line}`)
           try {
             const dir = path.join(os.homedir(), '.dsh', 'get-it-for-free')
             fs.mkdirSync(dir, { recursive: true })
@@ -1881,7 +1882,23 @@ export function createApiRoutes(deps) {
         if (typeof rpc !== 'function') return send(503, { error: 'connection.rpc unavailable' })
         const startedAt = Date.now()
         try {
-          const reply = await rpc('/api', 'channel-pack', { method: name, payload: body?.payload })
+          let reply = await rpc('/api', 'channel-pack', { method: name, payload: body?.payload })
+          if (name === 'account.list' && body?.payload?.provider === 'codearts' && reply?.ok === true && Array.isArray(reply?.value?.accounts)) {
+            const last = typeof deps.codeArtsRefreshLast === 'function' ? deps.codeArtsRefreshLast() : null
+            const byId = new Map((last?.accounts ?? []).map(entry => [entry.id, entry]))
+            reply = {
+              ...reply,
+              value: {
+                ...reply.value,
+                accounts: reply.value.accounts.map(row => {
+                  const auth = byId.get(row.id)
+                  return auth !== undefined && (auth.authExpiresAt !== undefined || auth.authDaysLeft !== undefined)
+                    ? { ...row, authExpiresAt: auth.authExpiresAt ?? null, authDaysLeft: auth.authDaysLeft ?? null }
+                    : row
+                }),
+              },
+            }
+          }
           noteRpcBridge(name, Date.now() - startedAt, reply, undefined)
           return send(200, { ok: true, reply })
         } catch (error) {

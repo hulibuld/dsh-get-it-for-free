@@ -422,6 +422,10 @@ window.__ModuleLoader__.load({
         'chan.act.enable': '启用',
         'chan.act.disable': '停用',
         'chan.expires.never': '长效',
+        'chan.auth.expiry': '授权 {date} 到期（剩 {days} 天）',
+        'chan.auth.expiring': '授权 {date} 到期，仅剩 {days} 天',
+        'chan.auth.expired': '授权已到期（{date}），需重新登录',
+        'chan.auth.hint': '这是 refresh_token 的绝对到期日：到点必须重新登录。卡片上另一个时间是临时 AK/SK，会自动续期。',
         'chan.disabled': '已停用',
         'chan.login.title': '登录 {name}',
         'chan.login.step1': '在浏览器中完成登录（若没有自动打开，点下面的按钮）。',
@@ -1183,6 +1187,10 @@ window.__ModuleLoader__.load({
         'chan.act.enable': 'Enable',
         'chan.act.disable': 'Disable',
         'chan.expires.never': 'Long-lived',
+        'chan.auth.expiry': 'Auth expires {date} ({days}d left)',
+        'chan.auth.expiring': 'Auth expires {date} — only {days}d left',
+        'chan.auth.expired': 'Auth expired ({date}) — sign in again',
+        'chan.auth.hint': 'This is the absolute refresh_token expiry: re-login is required then. The other time on the card is the temporary AK/SK, which renews automatically.',
         'chan.disabled': 'Disabled',
         'chan.login.title': 'Sign in to {name}',
         'chan.login.step1': 'Finish the sign-in in your browser (if it did not open, use the button below).',
@@ -1923,6 +1931,8 @@ window.__ModuleLoader__.load({
 .ofm_tagpill{font-size:10px;font-weight:560;padding:1px 8px;border-radius:999px;border:1px solid color-mix(in srgb,var(--dsw-alias-border-l1) 90%,transparent);color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 .ofm_tagpill.free{color:var(--dsw-alias-state-success-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 55%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 8%,transparent)}
 .ofm_tagpill.dead{color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 55%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}
+.ofm_tagpill.authwarn{color:var(--dsw-alias-state-warning-primary,#f0a441);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#f0a441) 55%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#f0a441) 12%,transparent)}
+.ofm_tagpill.authdanger{color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 60%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 12%,transparent);font-weight:700}
 .ofm_chanfold{border-top:1px dashed color-mix(in srgb,var(--dsw-alias-border-l1) 85%,transparent);padding-top:10px;display:flex;flex-direction:column;gap:8px}
 .ofm_foldtoggle{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dsw-alias-label-secondary);background:transparent;border:0;cursor:pointer;font-family:inherit;padding:0;transition:color .15s ease}
 .ofm_foldtoggle svg{transition:transform .3s cubic-bezier(.32,.72,0,1)}
@@ -4009,6 +4019,16 @@ function sameChannelTransport(left, right) {
       if (!Number.isFinite(entry?.expiresAt) || entry.expiresAt <= 0) return t('chan.expires.never')
       return ago(entry.expiresAt, t.locale)
     }
+    function authExpiryBadge(entry, t) {
+      const days = entry?.authDaysLeft
+      if (!Number.isFinite(days)) return null
+      const at = typeof entry?.authExpiresAt === 'string' ? Date.parse(entry.authExpiresAt) : Number.NaN
+      const date = Number.isFinite(at) ? new Date(at).toLocaleDateString(t.locale) : '—'
+      if (days <= 0) return h('span', { className: 'ofm_tagpill authdanger', title: t('chan.auth.hint') }, t('chan.auth.expired').replace('{date}', date))
+      const text = t(days <= 7 ? 'chan.auth.expiring' : 'chan.auth.expiry').replace('{date}', date).replace('{days}', String(days))
+      const cls = days <= 3 ? 'ofm_tagpill authdanger' : days <= 7 ? 'ofm_tagpill authwarn' : 'ofm_tagpill'
+      return h('span', { className: cls, title: t('chan.auth.hint') }, text)
+    }
     function ChannelCard(props) {
       const { channel, status, rpc, t, onError, onChanged, onRemove, autoLogin = false, onAutoSettled } = props
 // 账号区默认展开。折叠着的时候，每行账号的「测试 / 刷新 / 停用 / 删除」全被
@@ -4601,6 +4621,7 @@ function sameChannelTransport(left, right) {
                     }),
                   }, t('chan.act.use')) : null,
                   h('span', { className: 'ofm_acctmeta' }, row.enabled === false ? t('chan.disabled') : t('chan.enabled'), ' · ', expiryText(row, t)),
+                  authExpiryBadge(row, t),
 // 只有授权类失败才会被标死，断网、超时、5xx 都不算。
                   row.dead === true ? h('span', {
                     className: 'ofm_tagpill dead',

@@ -50,6 +50,28 @@ export function hasRefreshMaterial(credential) {
   return Boolean(credential?.refresh_token && credential?.code_verifier && credential?.dpop_private_key_jwk)
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000
+
+// 从 refresh_token（JWT）的 payload 段解出绝对到期时刻。只读 payload，不验签；解不出返回 null，不抛异常。
+export function decodeAuthExpiry(refreshToken, now = Date.now()) {
+  if (typeof refreshToken !== 'string' || refreshToken === '') return null
+  const parts = refreshToken.split('.')
+  if (parts.length < 2) return null
+  let payload
+  try {
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+  } catch {
+    return null
+  }
+  const exp = Number(payload?.exp)
+  if (!Number.isFinite(exp) || exp <= 0) return null
+  const expMs = exp * 1000
+  return {
+    authExpiresAt: new Date(expMs).toISOString(),
+    authDaysLeft: Math.max(0, Math.floor((expMs - now) / DAY_MS)),
+  }
+}
+
 export function msUntilExpiry(credential, now = Date.now()) {
   const parsed = credential?.expires_at ? Date.parse(credential.expires_at) : Number.NaN
   return Number.isFinite(parsed) ? parsed - now : null
@@ -156,6 +178,11 @@ export async function sweepCodeArts({ read, write, accounts, log, force = false,
       entry.expiresAt = credential?.expires_at ?? null
       const left = msUntilExpiry(credential, now)
       entry.minutesLeft = left === null ? null : Math.round(left / 60000)
+      const auth = decodeAuthExpiry(credential?.refresh_token, now)
+      if (auth !== null) {
+        entry.authExpiresAt = auth.authExpiresAt
+        entry.authDaysLeft = auth.authDaysLeft
+      }
       if (!hasRefreshMaterial(credential)) {
         entry.action = 'no-refresh-material'
         result.skipped++
@@ -202,6 +229,15 @@ export async function sweepCodeArts({ read, write, accounts, log, force = false,
       log?.(`codearts ${entry.id}: 已续期至 ${entry.newExpiresAt}`)
     } else if (entry.action === 'refreshed-externally') {
       log?.(`codearts ${entry.id}: 令牌已由他处续期，采纳新值（至 ${entry.newExpiresAt}）`)
+    }
+    if (Number.isFinite(entry.authDaysLeft)) {
+      const msLeft = typeof entry.authExpiresAt === 'string' ? Date.parse(entry.authExpiresAt) - now : entry.authDaysLeft * DAY_MS
+      if (msLeft <= 3 * DAY_MS) {
+        const span = msLeft <= 0 ? '已过期' : `仅剩 ${entry.authDaysLeft} 天`
+        log?.(`[WARN] codearts ${entry.id}: 授权（refresh_token）${span}，到期日 ${entry.authExpiresAt}${msLeft <= 0 ? '，需要重新登录' : ''}`)
+      } else if (msLeft <= 7 * DAY_MS) {
+        log?.(`codearts ${entry.id}: 授权（refresh_token）剩 ${entry.authDaysLeft} 天（${entry.authExpiresAt}），到期后需重新登录`)
+      }
     }
   }
   return result
