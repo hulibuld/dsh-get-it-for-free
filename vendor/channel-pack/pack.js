@@ -36810,14 +36810,12 @@ var QODER_FALLBACK_MODELS = [
   },
   {
     id: "qmodel_latest",
-    name: "Qwen3.7-Max",
+    name: "Qwen4-Max",
     contextWindow: 1e6,
     supportsImage: true,
-    supportsThinking: false,
-    priceFactor: 0.1,
-    originalPriceFactor: 0.5,
-    supportsDisable: true,
-    promotion: { active: true, discountFactor: 0.2, beforePromotionPriceFactor: 0.5, windowStart: "22:00", windowEnd: "08:00", badgeZh: "\u9519\u5CF0 2 \u6298" }
+    supportsThinking: true,
+    priceFactor: 0.4,
+    supportsDisable: true
   },
   {
     id: "qmodel",
@@ -36887,13 +36885,12 @@ var QODER_CN_FALLBACK_MODELS = [
   },
   {
     id: "qmodel_latest",
-    name: "Qwen3.7-Max",
+    name: "Qwen4-Max",
     contextWindow: 1e6,
     supportsImage: true,
     supportsThinking: true,
-    priceFactor: 0.1,
-    supportsDisable: true,
-    promotion: { active: true, discountFactor: 0.2, beforePromotionPriceFactor: 0.5, windowStart: "22:00", windowEnd: "08:00", badgeZh: "\u9519\u5CF02\u6298" }
+    priceFactor: 0.4,
+    supportsDisable: true
   },
   {
     id: "qmodel",
@@ -36906,7 +36903,6 @@ var QODER_CN_FALLBACK_MODELS = [
     promotion: { active: true, discountFactor: 0.4, beforePromotionPriceFactor: 0.1, windowStart: "22:00", windowEnd: "08:00", badgeZh: "\u9519\u5CF04\u6298" }
   },
   { id: "q37fmodel", name: "Qwen3.7-Flash", contextWindow: 1e6, supportsImage: true, supportsThinking: true, priceFactor: 0.1 },
-  { id: "qmodel_latest_preview", name: "Qwen4-Max-Preview", contextWindow: 1e6, supportsImage: true, supportsThinking: true, priceFactor: 0.2 },
   { id: "dmodel", name: "DeepSeek-V4-Pro", contextWindow: 1e6, supportsImage: true, supportsThinking: true, priceFactor: 0.5, efforts: ["high", "max"], defaultEffort: "max", supportsDisable: true },
   { id: "dfmodel", name: "DeepSeek-Flash", contextWindow: 1e6, supportsImage: true, priceFactor: 0.1, efforts: ["high", "max", "low"], defaultEffort: "max", supportsDisable: true },
   { id: "gmodel", name: "GLM-5.3", contextWindow: 1e6, supportsImage: true, supportsThinking: true, priceFactor: 0.8, efforts: ["high", "low", "max"], defaultEffort: "max" },

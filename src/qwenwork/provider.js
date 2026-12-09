@@ -28,6 +28,9 @@ export const QWENWORK_DISPLAY_NAME = '千问办公'
 const DEGRADE_TIMEOUT_MS = 150_000
 const PROBE_TIMEOUT_MS = 60_000
 
+// 刷新目录失败时的重试节拍（秒）：1 / 3 / 8，各重试一次。
+const CATALOG_RETRY_DELAYS_MS = [1000, 3000, 8000]
+
 // 降智测试的 system：把「不许调工具」摆在最前面，否则它会先吐一段调用。
 export const DEGRADE_SYSTEM = '你是一个只输出纯文本的助手。你没有、也不允许调用任何工具。'
 
@@ -317,6 +320,8 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
       accounts: list.accounts,
       activeAccountId: list.activeAccountId,
       models: models.length,
+      catalogFallback: catalog.isFallback(),
+      lastFetchedAt: catalog.lastFetchedAt(),
       modelNames: models.map(entry => nameOf(entry, idOf(entry))).filter(name => name !== ''),
       modelList: models
         .map(entry => {
@@ -842,18 +847,32 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     async reload() {
 // 登录失败 —— 这正是 2026-11-28 那次「登录未完成」的成因）。
       modelError = ''
+      let credential
       try {
-        const credential = await resolveCredential()
-        if (credential === undefined || credential === null) {
-          modelError = '千问办公还没接上：先在本机 QwenWork 桌面端登录一次'
-          return status()
-        }
-        const next = await catalog.refresh({ credential })
-        if (Array.isArray(next) && next.length > 0) onTopology()
-        modelError = catalog.models().length === 0 ? '千问办公没有返回任何模型' : ''
+        credential = await resolveCredential()
       } catch (error) {
         modelError = error?.message ?? String(error)
-        logger.warn?.(`get-it-for-free: 千问办公刷新模型失败：${modelError}`)
+        logger.warn?.(`get-it-for-free: 千问办公取凭据失败：${modelError}`)
+        return status()
+      }
+      if (credential === undefined || credential === null) {
+        modelError = '千问办公还没接上：先在本机 QwenWork 桌面端登录一次'
+        return status()
+      }
+// 失败按 1/3/8 秒各重试一次；仍失败就保留旧目录（stale-while-revalidate），不清空列表。
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const next = await catalog.refresh({ credential })
+          if (Array.isArray(next) && next.length > 0) onTopology()
+          modelError = catalog.models().length === 0 ? '千问办公没有返回任何模型' : ''
+        } catch (error) {
+          modelError = error?.message ?? String(error)
+          logger.warn?.(`get-it-for-free: 千问办公刷新模型失败：${modelError}`)
+        }
+        if (modelError === '' || attempt >= CATALOG_RETRY_DELAYS_MS.length) break
+        const waitMs = CATALOG_RETRY_DELAYS_MS[attempt]
+        logger.warn?.(`get-it-for-free: 千问办公模型目录将在 ${waitMs / 1000} 秒后重试（${attempt + 1}/${CATALOG_RETRY_DELAYS_MS.length}）`)
+        await new Promise(resolve => setTimeout(resolve, waitMs))
       }
       return status()
     },

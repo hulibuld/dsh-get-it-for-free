@@ -34,7 +34,7 @@ const onlyNpm = argv.has('--npm')
 const doGithub = onlyNpm ? false : (onlyGithub || !onlyNpm)
 const doNpm = onlyGithub ? false : (onlyNpm || !onlyGithub)
 
-/** 只在这台机器上存在、不该进仓库的东西。其余一律照抄。 */
+/** 只在这台机器上存在、不该进仓库的东西。其余一律原样带上。 */
 const SKIP = new Set([
   '.git',
   'node_modules',

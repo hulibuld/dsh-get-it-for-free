@@ -84,6 +84,7 @@ export function createCatalogStore(seed = FALLBACK_QWENWORK_MODELS) {
   return {
     models: () => models,
     lastFetchedAt: () => fetchedAt,
+    isFallback: () => models === seed,
     shouldRefresh: (force = false) => force || Date.now() - fetchedAt >= CATALOG_TTL_MS,
     refresh({ credential, endpoint, fetchImpl }) {
       if (inflight !== null) return inflight;

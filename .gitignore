@@ -35,3 +35,7 @@ docs/计划书-*.md
 docs/裁决-*.md
 docs/调研-*.md
 docs/重新授权免验证码-*.md
+# 核验单/验收报告（本机过程文档）与 pack 备份：不进仓库
+核验单-*.md
+验收报告-*.md
+vendor/channel-pack/*.bak-*

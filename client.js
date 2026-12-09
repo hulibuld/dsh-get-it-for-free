@@ -3194,11 +3194,13 @@ window.__ModuleLoader__.load({
       { id: 'workbuddy', name: 'WorkBuddy 国际版', org: '腾讯 · workbuddy.ai', accent: '#0B63CE', login: 'browser' },
       { id: 'lobsterai', name: 'LobsterAI', org: '有道', accent: '#FF6A00', login: 'browser' },
       { id: 'qodercn', name: 'Qoder 中国版', org: '阿里系', accent: '#7A6CF0', login: 'browser' },
+      { id: 'qoder', name: 'Qoder 国际版', org: '阿里系 · qoder.com', accent: '#5B4BDB', login: 'browser' },
       { id: 'trae', name: 'TRAE', org: '字节', accent: '#00BFA6', login: 'browser' },
       { id: 'raccoon', name: 'Raccoon', org: '商汤', accent: '#00A6A6', login: 'browser' },
       { id: 'minimax', name: 'MiniMax Code', org: 'MiniMax', accent: '#E4007F', login: 'browser' },
       { id: 'zcode', name: 'ZCode', org: '智谱', accent: '#3B6EF6', login: 'browser' },
       { id: 'loomy', name: 'Loomy', org: '讯飞 · 微信扫码', accent: '#1182E4', login: 'browser' },
+      { id: 'cline', name: 'Cline', org: 'Cline · app.cline.bot', accent: '#0EA5A5', login: 'browser' },
       { id: 'gemini', name: 'Gemini', org: 'Google · Antigravity', accent: '#4285F4', login: 'browser' },
     ]
     const FIXED_CARDS = [
@@ -3217,6 +3219,7 @@ window.__ModuleLoader__.load({
       workbuddy: {},
       lobsterai: { claim: true, status: true },
       qodercn: { claim: true, status: true },
+      qoder: { status: true },
       trae: { claim: true, status: true },
       cline: { unit: 'dollars' },
       loomy: { claim: true, status: true },
@@ -3430,6 +3433,12 @@ function sameChannelTransport(left, right) {
         .filter(name => typeof name === 'string' && name !== '')
         .map(name => ({ id: name, name, disabled: false, dead: false }))
     }
+    function formatQwenFetchedAt(ts) {
+      const n = Number(ts)
+      if (!Number.isFinite(n) || n <= 0) return '--:--'
+      const d = new Date(n)
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    }
     function createQwenWorkRpc() {
       let qwenLoginBaseline = 0
       const call = async (method, payload, timeoutMs) => {
@@ -3455,7 +3464,11 @@ function sameChannelTransport(left, right) {
           }
           case 'model.list': {
             const data = await api('/qwenwork/status', { timeout: readStatus })
-            return { models: qwenworkModelsOf(data) }
+            return {
+              models: qwenworkModelsOf(data),
+              catalogFallback: data?.catalogFallback === true,
+              lastFetchedAt: Number(data?.lastFetchedAt ?? 0),
+            }
           }
           case 'model.refresh': {
 // 老宿主没有这条路由（404）只当「没得刷」；其它失败要冒上去，
@@ -4036,6 +4049,7 @@ function sameChannelTransport(left, right) {
       const [apiKeyOpen, setApiKeyOpen] = useState(false)
       const [accounts, setAccounts] = useState(undefined)
       const [models, setModels] = useState(undefined)
+      const [modelMeta, setModelMeta] = useState({})
       const [credits, setCredits] = useState(undefined)
       const [balances, setBalances] = useState(undefined)
       const [busy, setBusy] = useState('')
@@ -4190,8 +4204,25 @@ function sameChannelTransport(left, right) {
           }
           const value = await rpc('model.list', { provider: channel.id })
           setModels(value?.models ?? [])
+          setModelMeta({
+            catalogFallback: value?.catalogFallback === true,
+            lastFetchedAt: Number(value?.lastFetchedAt ?? 0),
+          })
         } catch (error) { setModels(null); onError(channel, error) }
       }, [rpc, channel.id, onError])
+// qwenwork 卡片上的「重新获取模型」：直接打 /qwenwork/reload，与账号区的「测试 / 续期」分开。
+      const reloadQwenModels = useCallback(async () => {
+        if (busy !== '' || !rpc) return
+        setBusy('refreshModels')
+        setNotice('')
+        try {
+          const value = await post('/qwenwork/reload', {}, 180_000)
+          await loadModels()
+          const reason = typeof value?.refreshError === 'string' ? value.refreshError
+            : (typeof value?.error === 'string' ? value.error : '')
+          flashNotice(reason === '' ? t('chan.models.refreshed') : `重新获取模型失败：${reason}`)
+        } catch (error) { onError(channel, error) } finally { setBusy('') }
+      }, [busy, rpc, loadModels, channel, t, flashNotice, onError])
       const loadCredits = useCallback(async () => {
         if (!CHANNEL_CREDITS[channel.id]?.status) return
         try {
@@ -4690,6 +4721,20 @@ function sameChannelTransport(left, right) {
                     }, t('chan.act.delete'))))
               }))) : null,
         open === 'models' ? h('div', { className: 'ofm_chanfold' },
+          channel.id === 'qwenwork' ? h('div', { className: 'ofm_row', style: { marginBottom: '6px' } },
+            h('span', {
+              className: 'ofm_badge ' + (modelMeta.catalogFallback !== false ? 'region-blocked' : 'available'),
+              role: 'status',
+              title: modelMeta.catalogFallback !== false ? '目录仍是内置静态表，尚未成功从上游拉取' : '目录来自上游实时清单',
+            }, modelMeta.catalogFallback !== false
+              ? '内置列表(离线)'
+              : `实时 · 上次拉取 ${formatQwenFetchedAt(modelMeta.lastFetchedAt)}`),
+            h('span', { style: { flex: 1 } }),
+            h('button', {
+              type: 'button', className: 'ofm_btn ghost', disabled: busy !== '' || !rpc,
+              'aria-busy': busy === 'refreshModels' ? 'true' : undefined,
+              onClick: () => { void reloadQwenModels() },
+            }, busy === 'refreshModels' ? '…' : '重新获取模型')) : null,
           models === undefined ? h('div', { className: 'ofm_skel', style: { minHeight: 44 } })
             : models.length === 0 ? h('p', { className: 'ofm_note' }, '—')
               : h(Fragment, null,

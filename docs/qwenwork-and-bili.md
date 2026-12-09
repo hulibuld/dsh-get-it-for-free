@@ -12,7 +12,7 @@
 - `src/doubao/adapter.js:383` 补 `stream(options)`；`:155` 多收 `onRoster`；`:181-207` 拉完目录后回调 `onRoster()`。
 - `index.js:1340-1367` 用 `reannounceDoubao()`（3 秒节流）调 `doubaoRegistration.replace([DOUBAO_PROVIDER])` 重播；`onChange` 里同时 `emitTopology()`。
 
-验证：`/tmp/test-doubao-catalog.mjs` 照抄宿主校验跑真数据 → `providerName="豆包工作"`, `modelCount=9`, `groupVisible=true`, `problems=[]`。
+验证：`/tmp/test-doubao-catalog.mjs` 按宿主同样的校验跑真数据 → `providerName="豆包工作"`, `modelCount=9`, `groupVisible=true`, `problems=[]`。
 
 ## 2. 千问办公（QwenWork）渠道 —— 新增
 

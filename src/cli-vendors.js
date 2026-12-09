@@ -75,7 +75,7 @@ const codebuddy = {
  *   `--output-format stream-json`             每行一个事件：init / step_update / result
  *   信封里 `response` 是正文，`usage` 是 token 计数，`structured_output` 仅在使用 --json-schema 时出现
  *
- * 与 CodeBuddy 的两个实质差别，决定了参数不能照抄：
+ * 与 CodeBuddy 的两个实质差别，决定了参数不能直接套用：
  *   1. 它没有 `--tools` / `--strict-mcp-config` / `--mcp-config`：内置工具靠 agent 定义关掉，
  *      这里不注入任何 agent，所以只按 `--disable-slash-commands` 挡住斜杠命令展开。
  *   2. 它没有 `--system-prompt`：系统提示词只能拼进提示正文。
