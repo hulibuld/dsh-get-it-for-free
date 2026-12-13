@@ -39,3 +39,6 @@ docs/重新授权免验证码-*.md
 核验单-*.md
 验收报告-*.md
 vendor/channel-pack/*.bak-*
+
+# 源码备份（过程文件）：不进仓库
+src/**/*.bak-*

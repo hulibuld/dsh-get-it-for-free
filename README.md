@@ -13,7 +13,9 @@ pnpm add dsh-get-it-for-free
 
 然后在 profile 的 `dsh.profile.bundles` 里加上名字，重启 DSH，界面部分刷新页面。`cordis.patch.yml` 由 bundle 层自动合并，不用手改。
 
-要 Node `^22.19.0 || >=24.0.0`，DSH `0.2.0-rc.1` 及以上。
+要 Node `^22.19.0 || >=24.0.0`，DSH `0.3.0-rc.1` 及以上。
+
+从 3.8.1 起用 `engines.dsh` 声明版本要求，所以 DSH 0.3 系列直接认；0.2 及更早的 DSH 装不上这一版，需要留在 3.8.0。
 
 ## 支持的渠道
 
@@ -21,7 +23,7 @@ pnpm add dsh-get-it-for-free
 | --- | --- | --- |
 | 华为云 CodeArts | 浏览器授权 / AK-SK | 积分制，按账号发现可用模型 |
 | 腾讯 CodeBuddy / WorkBuddy | 浏览器授权 | 免费档，含每日签到 |
-| Qoder（国际 / 国内） | 浏览器授权 | 每日活动 10:00 刷新；国际版走 qoder.com |
+| Qoder（国际 / 国内） | 浏览器授权 | 两版都有一键领取；每日活动 10:00 刷新，国际版走 qoder.com |
 | TRAE | 设备码 / 浏览器授权 | 含签到 |
 | Raccoon（商汤） | 浏览器授权 | 每天可领 300 积分，网页端活动触发 |
 | LobsterAI | 浏览器授权 | — |

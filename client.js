@@ -3219,7 +3219,7 @@ window.__ModuleLoader__.load({
       workbuddy: {},
       lobsterai: { claim: true, status: true },
       qodercn: { claim: true, status: true },
-      qoder: { status: true },
+      qoder: { claim: true, status: true },
       trae: { claim: true, status: true },
       cline: { unit: 'dollars' },
       loomy: { claim: true, status: true },

@@ -41158,6 +41158,7 @@ var RACCOON_POINTS_PREFIX = "/api/web/points/v1";
 var RACCOON_DESKTOP_PREFIX = "/api/web/desktop/v1";
 var RACCOON_PHONE_CIPHER_SECRET = "senseraccoon2023";
 var RACCOON_REQUEST_TIMEOUT_MS = 6e4;
+var RACCOON_DAILY_CLAIM_TIMEOUT_MS = 80 * 1e3;
 var RACCOON_LOGIN_TIMEOUT_MS = 5 * 60 * 1e3;
 var RACCOON_QR_STATUS = {
   pending: "pending",
@@ -46132,34 +46133,230 @@ async function probeRaccoonWebActivity(product, credential, fetcher = sanitizing
   }
   return okCount;
 }
+async function fetchRaccoonDailyClaimState(product, credential, fetcher = sanitizingFetch) {
+  const envelope = await requestJson(
+    `${product.apiBase}/api/web/office/v3/setting_info`,
+    credential,
+    product,
+    { method: "GET" },
+    fetcher
+  );
+  if (!envelope.ok || envelope.data === void 0) return null;
+  const claim = envelope.data.daily_point_claim;
+  if (typeof claim !== "object" || claim === null || Array.isArray(claim)) return null;
+  const status = typeof claim.status === "string" ? claim.status : "";
+  const points = readNumber2(claim.points);
+  return {
+    enabled: claim.enabled === true,
+    status,
+    points: points ?? 0,
+    claimed: status === "claimed",
+    claimable: status === "claimable"
+  };
+}
+async function prepareRaccoonDailyClaim(product, credential, fetcher = sanitizingFetch) {
+  const envelope = await requestJson(
+    `${product.apiBase}/api/web/points/v2/daily-claim/prepare`,
+    credential,
+    product,
+    { method: "POST", body: "{}" },
+    fetcher
+  );
+  if (!envelope.ok || envelope.data === void 0) {
+    return { ok: false, message: envelope.message.length > 0 ? envelope.message : "领取准备失败" };
+  }
+  const token = envelope.data.claim_token;
+  if (typeof token !== "string" || token.length === 0) {
+    return { ok: false, message: "领取准备没有返回 claim_token" };
+  }
+  return { ok: true, claimToken: token, points: readNumber2(envelope.data.points) ?? 0 };
+}
+async function submitRaccoonDailyClaim(product, credential, claimToken, captchaParam, fetcher = sanitizingFetch) {
+  return await requestJson(
+    `${product.apiBase}/api/web/points/v2/daily-claim`,
+    credential,
+    product,
+    { method: "POST", body: JSON.stringify({ claim_token: claimToken, captcha_param: captchaParam }) },
+    fetcher
+  );
+}
+function renderRaccoonClaimPage(product) {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>\u5546\u6C64 \xB7 \u9886\u53D6\u4ECA\u65E5\u79EF\u5206</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;background:#f5f6f8;color:#1f2329;}
+  .card{background:#fff;border-radius:12px;padding:24px;box-shadow:0 4px 24px rgba(0,0,0,.08);text-align:center;width:340px;}
+  h1{font-size:16px;margin:0 0 8px;font-weight:600;}
+  .sub{font-size:12px;color:#8a9099;margin:0 0 16px;}
+  #captcha-element{margin-bottom:10px;}
+  button.primary{width:100%;padding:10px;font-size:14px;border:0;border-radius:6px;background:#8E6BF2;color:#fff;cursor:pointer;}
+  button.primary:disabled{background:#c9cdd4;cursor:not-allowed;}
+  .status{margin-top:14px;font-size:13px;min-height:20px;color:#4e5969;word-break:break-all;}
+  .status[data-tone="ok"]{color:#0f9d58;font-weight:600;}
+  .status[data-tone="err"]{color:#d93026;}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>\u9886\u53D6\u5546\u6C64\u4ECA\u65E5\u79EF\u5206</h1>
+    <p class="sub">\u5B8C\u6210\u4E00\u6B21\u6ED1\u52A8\u9A8C\u8BC1\u5373\u53EF\u5230\u8D26 300 \u79EF\u5206</p>
+    <div id="captcha-element"></div>
+    <button class="primary" id="claimBtn" type="button">\u9886\u53D6\u4ECA\u65E5\u79EF\u5206</button>
+    <div class="status" id="status"></div>
+  </div>
+<script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>
+<script>
+(function(){
+  'use strict';
+  var statusEl = document.getElementById('status');
+  var btn = document.getElementById('claimBtn');
+  function setStatus(text, tone){ statusEl.textContent = text || ''; if(tone){statusEl.setAttribute('data-tone',tone);}else{statusEl.removeAttribute('data-tone');} }
+  function submit(captchaParam){
+    btn.disabled = true;
+    setStatus('\u9886\u53D6\u4E2D\u2026');
+    fetch('/claim', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ captchaParam: captchaParam || '' }) })
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if (d && d.ok){ setStatus(d.message || ('\u5DF2\u9886\u53D6 +' + (d.points||300) + ' \u79EF\u5206'), 'ok'); }
+        else { setStatus((d && d.message) || '\u9886\u53D6\u672A\u6210\u529F\uFF0C\u8BF7\u91CD\u8BD5', 'err'); btn.disabled = false; }
+      })
+      .catch(function(){ setStatus('\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5', 'err'); btn.disabled = false; });
+  }
+  function initCaptcha(){
+    if (typeof window.initAliyunCaptcha !== 'function') return false;
+    window.initAliyunCaptcha({
+      SceneId: '${product.aliyunCaptcha.sceneId}',
+      prefix: '${product.aliyunCaptcha.prefix}',
+      mode: 'popup',
+      element: '#captcha-element',
+      button: '#claimBtn',
+      captchaVerifyCallback: function(captchaParam){ submit(captchaParam); return { captchaResult: true, bizResult: true }; },
+      onBizResultCallback: function(){ return null; },
+      getInstance: function(){ return null; },
+      slideStyle: { width: 320, height: 40 },
+      language: 'cn'
+    });
+    return true;
+  }
+  var ready = initCaptcha();
+  btn.addEventListener('click', function(){ if(!ready){ ready = initCaptcha(); } if(!ready){ setStatus('\u9A8C\u8BC1\u7801\u7EC4\u4EF6\u672A\u52A0\u8F7D\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u5237\u65B0', 'err'); } });
+})();
+</script>
+</body>
+</html>`;
+}
+async function startRaccoonDailyClaimFlow(product, credential, fetcher = sanitizingFetch, options = {}) {
+  let resolveResult;
+  let rejectResult;
+  const result = new Promise((resolve2, reject) => {
+    resolveResult = resolve2;
+    rejectResult = reject;
+  });
+  result.catch(() => {
+  });
+  let settled = false;
+  const settle = (value) => {
+    if (settled) return;
+    settled = true;
+    resolveResult(value);
+  };
+  let closed = false;
+  let server;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    await new Promise((resolve2) => {
+      try {
+        server.close(() => resolve2());
+      } catch {
+        resolve2();
+      }
+    });
+  };
+  server = createServer5((request2, response) => {
+    void (async () => {
+      const url = new URL(request2.url ?? "/", "http://127.0.0.1");
+      if (request2.method === "GET" && (url.pathname === "/" || url.pathname === "/claim")) {
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        response.end(renderRaccoonClaimPage(product));
+        return;
+      }
+      if (request2.method === "POST" && url.pathname === "/claim") {
+        let body;
+        try {
+          body = await readJsonBody2(request2);
+        } catch (error) {
+          writeJson2(response, { ok: false, message: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+        const captchaParam = typeof body.captchaParam === "string" ? body.captchaParam : "";
+        const prep = await prepareRaccoonDailyClaim(product, credential, fetcher);
+        if (!prep.ok) {
+          writeJson2(response, { ok: false, message: prep.message });
+          return;
+        }
+        const envelope = await submitRaccoonDailyClaim(product, credential, prep.claimToken, captchaParam, fetcher);
+        if (envelope.ok && envelope.data !== void 0 && envelope.data.status === "claimed") {
+          const granted = readNumber2(envelope.data.granted_points) ?? prep.points ?? 300;
+          writeJson2(response, { ok: true, points: granted, message: `\u5DF2\u9886\u53D6 +${granted} \u79EF\u5206` });
+          settle({ kind: "claimed", credit: granted, unit: "credit", message: `\u5DF2\u9886\u53D6\u4ECA\u65E5\u79EF\u5206\uFF08+${granted} \u79EF\u5206\uFF09` });
+          return;
+        }
+        if (envelope.code === 1000204) {
+          writeJson2(response, { ok: true, points: 0, message: "\u4ECA\u65E5\u79EF\u5206\u5DF2\u7ECF\u9886\u8FC7\u4E86" });
+          settle({ kind: "already-claimed", message: "\u4ECA\u65E5\u79EF\u5206\u5DF2\u7ECF\u53D1\u653E\u8FC7\u4E86" });
+          return;
+        }
+        const reason = envelope.message.length > 0 ? envelope.message : "\u9886\u53D6\u672A\u6210\u529F";
+        writeJson2(response, { ok: false, code: envelope.code, message: `\u9886\u53D6\u672A\u6210\u529F\uFF1A${reason}` });
+        return;
+      }
+      response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      response.end("Not found");
+    })().catch((error) => {
+      try {
+        writeJson2(response, { ok: false, message: error instanceof Error ? error.message : String(error) });
+      } catch {
+      }
+    });
+  });
+  const port = await listenOnRandomPort3(server);
+  const claimUrl = `http://127.0.0.1:${port}/`;
+  const timeoutMs = options.timeoutMs ?? RACCOON_DAILY_CLAIM_TIMEOUT_MS;
+  const timer = setTimeout(() => {
+    settle({ kind: "failed", code: -1, message: "\u9A8C\u8BC1\u8D85\u65F6\uFF1A\u6CA1\u6709\u5728\u9650\u65F6\u5185\u5B8C\u6210\u9A8C\u8BC1\u7801" });
+    void close();
+  }, timeoutMs);
+  timer.unref?.();
+  result.catch(() => {
+  }).finally(() => {
+    void close();
+  });
+  try {
+    (options.openBrowser ?? openBrowser)(claimUrl);
+  } catch {
+  }
+  return { claimUrl, result, close };
+}
 async function claimRaccoonDailyGrant(product, credential, fetcher = sanitizingFetch) {
-  const before = await fetchRaccoonTodayDailyGrant(product, credential, fetcher);
-  if (before === null) {
-    return { kind: "failed", code: -1, message: "积分账单查询失败（接口没有正常返回）" };
+  const state = await fetchRaccoonDailyClaimState(product, credential, fetcher);
+  if (state !== null && state.claimed) {
+    const amount = state.points > 0 ? `\uFF08+${state.points} \u79EF\u5206\uFF09` : "";
+    return { kind: "already-claimed", message: `\u4ECA\u65E5\u79EF\u5206\u5DF2\u7ECF\u53D1\u653E\u8FC7\u4E86${amount}` };
   }
-  if (before.granted) {
-    const amount = before.credit > 0 ? `（+${before.credit} 积分）` : "";
-    return { kind: "already-claimed", message: `今日积分已经发放过了${amount}` };
-  }
-  const okCount = await probeRaccoonWebActivity(product, credential, fetcher);
-  if (okCount === 0) {
-    return { kind: "failed", code: -1, message: "模拟网页端活动失败（办公接口全部请求失败）" };
-  }
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    await delay(1200);
-    const after = await fetchRaccoonTodayDailyGrant(product, credential, fetcher);
-    if (after === null) continue;
-    if (after.granted) {
-      const amount = after.credit > 0 ? `（+${after.credit} 积分）` : "";
-      return { kind: "claimed", credit: after.credit, unit: "credit", message: `已领取今日积分${amount}` };
-    }
-  }
-  return { kind: "inactive", message: "已模拟网页端活动，但服务端这次没有发放每日积分（今天可能不满足发放条件）" };
+  const flow = await startRaccoonDailyClaimFlow(product, credential, fetcher);
+  const outcome = await flow.result;
+  await flow.close();
+  return outcome;
 }
 
 async function fetchRaccoonCheckinStatus(product, credential, fetcher = sanitizingFetch) {
-  const daily = await fetchRaccoonTodayDailyGrant(product, credential, fetcher);
-  if (daily === null) return null;
+  const claim = await fetchRaccoonDailyClaimState(product, credential, fetcher);
   const tasks = await requestJson(
     `${product.apiBase}${RACCOON_POINTS_PREFIX}/tasks`,
     credential,
@@ -46173,34 +46370,48 @@ async function fetchRaccoonCheckinStatus(product, credential, fetcher = sanitizi
     const state = states.find((item) => typeof item === "object" && item !== null && item.key === "desktop_login");
     loginRewardPending = state !== void 0 && state.status !== "completed";
   }
+  let dailyGranted;
+  let todayCredit;
+  let needsCaptcha = false;
+  if (claim !== null) {
+    dailyGranted = claim.claimed === true;
+    todayCredit = dailyGranted ? claim.points : 0;
+    needsCaptcha = claim.claimable === true;
+  } else {
+    const daily = await fetchRaccoonTodayDailyGrant(product, credential, fetcher);
+    if (daily === null) return null;
+    dailyGranted = daily.granted === true;
+    todayCredit = dailyGranted ? daily.credit : 0;
+  }
   return {
     active: true,
-    todayCheckedIn: daily.granted === true,
-    todayCredit: daily.granted === true ? daily.credit : 0,
-    dailyCredit: daily.granted === true ? daily.credit : 0,
-    claimable: loginRewardPending || daily.granted !== true,
+    todayCheckedIn: dailyGranted === true,
+    todayCredit: dailyGranted === true ? todayCredit : 0,
+    dailyCredit: dailyGranted === true ? todayCredit : 0,
+    claimable: loginRewardPending || dailyGranted !== true,
     loginRewardPending,
-    dailyGranted: daily.granted === true,
+    dailyGranted: dailyGranted === true,
     autoGranted: false,
-    webTriggered: true
+    webTriggered: true,
+    needsCaptcha
   };
 }
 async function claimRaccoonDailyReward(product, credential, fetcher = sanitizingFetch) {
   try {
     const status = await fetchRaccoonCheckinStatus(product, credential, fetcher);
     if (status === null) {
-      return { kind: "failed", code: -1, message: "签到状态查询失败（积分账单接口没有正常返回）" };
+      return { kind: "failed", code: -1, message: "\u7B7E\u5230\u72B6\u6001\u67E5\u8BE2\u5931\u8D25\uFF08\u8BBE\u7F6E\u4FE1\u606F\u6216\u8D26\u5355\u63A5\u53E3\u6CA1\u6709\u6B63\u5E38\u8FD4\u56DE\uFF09" };
     }
     if (status.loginRewardPending) {
       const outcome = await claimRaccoonLoginReward(product, credential, fetcher);
       if (outcome.kind === "claimed") {
-        return { ...outcome, message: `已领取桌面端登录奖励（+${outcome.credit} 积分）` };
+        return { ...outcome, message: `\u5DF2\u9886\u53D6\u684C\u9762\u7AEF\u767B\u5F55\u5956\u52B1\uFF08+${outcome.credit} \u79EF\u5206\uFF09` };
       }
       if (outcome.kind !== "already-claimed") return outcome;
     }
     if (status.todayCheckedIn) {
-      const amount = status.todayCredit > 0 ? `（+${status.todayCredit} 积分）` : "";
-      return { kind: "already-claimed", message: `今日积分已经发过了${amount}` };
+      const amount = status.todayCredit > 0 ? `\uFF08+${status.todayCredit} \u79EF\u5206\uFF09` : "";
+      return { kind: "already-claimed", message: `\u4ECA\u65E5\u79EF\u5206\u5DF2\u7ECF\u53D1\u8FC7\u4E86${amount}` };
     }
     return await claimRaccoonDailyGrant(product, credential, fetcher);
   } catch (error) {
@@ -52961,7 +53172,6 @@ async function resolveQoderMachineIdentityAsync(forceExecutable) {
       return identity;
     }
   }
-  cached = null;
   return void 0;
 }
 var QODER_DATA_DIR_NAMES = [".qoder", ".qoder-cn"];
@@ -52976,9 +53186,15 @@ function findRuntimeInfoExecutable(home, dataDirNames = QODER_DATA_DIR_NAMES) {
       continue;
     }
     const dir = entries.find((name2) => name2.startsWith("umid-"));
-    if (dir === void 0) continue;
-    const exe = join5(binDir, dir, exeName);
-    if (existsSync6(exe)) return exe;
+    if (dir !== void 0) {
+      const exe2 = join5(binDir, dir, exeName);
+      if (existsSync6(exe2)) return exe2;
+    }
+    const flat = entries.find((name2) => /^runtime-info(?:[-_.]|$)/i.test(name2));
+    if (flat !== void 0) {
+      const exe3 = join5(binDir, flat);
+      if (existsSync6(exe3)) return exe3;
+    }
   }
   return void 0;
 }
@@ -56032,7 +56248,7 @@ function isUnsupportedCheckin(message2) {
   return message2.includes("\u4E0D\u652F\u6301\u6BCF\u65E5\u7B7E\u5230") || message2.includes("unsupported provider");
 }
 function isAutoCheckinExcluded(provider) {
-  return provider === ZCODE.id;
+  return provider === ZCODE.id || provider === RACCOON.id;
 }
 function describeRun(totals) {
   const parts = [];

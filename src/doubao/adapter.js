@@ -411,7 +411,7 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
           }
         }
       } finally {
-        try { reader.cancel() } catch { /* 已经关了 */ }
+        void reader.cancel().catch(() => { /* 已经关了 */ })
       }
     }
     void (async () => {

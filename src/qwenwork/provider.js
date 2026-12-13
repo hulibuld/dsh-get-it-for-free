@@ -470,12 +470,9 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
       } catch (error) {
         channel.push(error instanceof Error ? error : new Error(String(error)))
       } finally {
-        try {
-          reader.cancel()
-        } catch {
-        }
+        void reader.cancel().catch(() => {})
       }
-    })()
+    })().catch(() => {})
 
 // readStream 只把上游的 finish 记进快照，不产出 finish 块 —— 而宿主的块协议
     const outcome = yield* readStream(channel.read(), 'chat', new Map(), () => Date.now(), {})
