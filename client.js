@@ -417,6 +417,7 @@ window.__ModuleLoader__.load({
         'chan.fold.accounts': '账号',
         'chan.fold.models': '模型',
         'chan.doubao.note': '豆包只有「工作」Tab 下的「云电脑」能选模型（DeepSeek V4.1 Flash 等 9 个）；普通「对话」Tab 既不能选模型也没有思考。云电脑的思考在服务端发生但上游网页接口不下发思考块，所以这里看不到深度思考过程——是渠道限制，不是插件把内容丢了。',
+        'chan.deveco.note': 'DevEco Code 是华为 CodeGenie 提供的模型通道（GLM-5.3、GLM-5.1、DeepSeek V4.1 Flash 等）。点「登录」会打开华为授权页，回跳后自动接上；账号需为中国区。这条通道没有余额或额度查询接口，所以不显示剩余额度。文本模型收到带图请求时，这一轮会临时改走视觉旁路模型。',
         'chan.noAccount': '还没有账号——点「添加账号」开始登录。',
         'chan.enabled': '已启用',
         'chan.act.enable': '启用',
@@ -1182,6 +1183,7 @@ window.__ModuleLoader__.load({
         'chan.fold.accounts': 'Accounts',
         'chan.fold.models': 'Models',
         'chan.doubao.note': 'In Doubao only the “云电脑” item under the 工作 tab lets you pick a model (DeepSeek V4.1 Flash and 8 more); the plain 对话 tab has neither model choice nor thinking. Even on 云电脑 the thinking happens server-side and the web endpoint never streams the thinking blocks, so deep-thinking text is not visible here — that is a channel limit, not content dropped by this plugin.',
+        'chan.deveco.note': 'DevEco Code is Huawei CodeGenie model access (GLM-5.3, GLM-5.1, DeepSeek V4.1 Flash and more). Press “Log in” to open Huawei authorization; the account must be registered in China. This channel has no balance or quota endpoint, so no remaining-credit figure is shown. Text-only models reroute a turn with images to a vision fallback model.',
         'chan.noAccount': 'No account yet — press “Add account” to sign in.',
         'chan.enabled': 'Enabled',
         'chan.act.enable': 'Enable',
@@ -2725,13 +2727,43 @@ window.__ModuleLoader__.load({
     const API = (() => {
       try { return new URL('api/get-it-for-free', document.baseURI).pathname } catch { return '/api/get-it-for-free' }
     })()
+// 0.3.x 的 /api 整片要求浏览器登录，只读接口改由插件自己发的 token 把门。
+// 第一次请求前先去 /handshake 取一把，之后所有请求带上；失败就退回不带，
+// 让后端按 401 处理，不至于整块面板卡住。
+    let apiToken
+    let tokenAt = 0
+    const TOKEN_RETRY_MS = 5_000
+    async function ensureToken() {
+      // 拿不到 token 不能一劳永逸地缓存空串：插件热重载后旧 token 会失效，
+      // 那一轮失败过一次，页面就再也不会重试。
+      if (apiToken !== undefined && (apiToken !== '' || Date.now() - tokenAt < TOKEN_RETRY_MS)) return apiToken
+      tokenAt = Date.now()
+      try {
+        const response = await fetch(`${API}/handshake`, { redirect: 'error', cache: 'no-store' })
+        if (!response.ok) return (apiToken = '')
+        const payload = await response.json()
+        apiToken = typeof payload?.token === 'string' ? payload.token : ''
+      } catch {
+        apiToken = ''
+      }
+      return apiToken
+    }
     async function api(path, options) {
 // /forward/key 等）无任何超时，一个不响应端点即可阻塞 settings.onboarding 协调流程
       const { timeout = 8000, ...fetchOptions } = options ?? {}
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), timeout)
       try {
-        const response = await fetch(`${API}${path}`, { ...fetchOptions, redirect: 'error', signal: ctrl.signal })
+        // 插件热重载后进程内 token 会换新，旧 token 只该让这一个请求 401，
+        // 不能把页面永久卡在「全部接口失败」上：收到 401 就重取一次重试。
+        for (let attempt = 0; ; attempt += 1) {
+          const token = await ensureToken()
+          const headers = { ...(fetchOptions.headers ?? {}) }
+          if (token !== '') headers['x-dsh-token'] = token
+          var response = await fetch(`${API}${path}`, { ...fetchOptions, headers, redirect: 'error', signal: ctrl.signal })
+          if (response.status !== 401 || attempt > 0) break
+          apiToken = undefined
+        }
         const text = await response.text()
         let payload
         try { payload = text === '' ? {} : JSON.parse(text) } catch { payload = { error: text.slice(0, 200) } }
@@ -3210,6 +3242,7 @@ window.__ModuleLoader__.load({
       { id: 'doubao', name: '豆包', org: '字节 · 网页版额度', accent: '#2C6BFF' },
       { id: 'qwenwork', name: '千问办公', org: '阿里 · QwenWork', accent: '#615CED' },
       { id: 'meoo-web', name: '秒悟', org: '秒悟 · meoo.com', accent: '#12B886' },
+      { id: 'deveco', name: 'DevEco Code', org: '华为 · CodeGenie 额度', accent: '#C7000B' },
     ]
     const CHANNEL_CREDITS = {
 // 豆包不参与签到：上游把门设在请求签名/客户端上下文上（30 组参数实测恒回
@@ -3229,6 +3262,7 @@ window.__ModuleLoader__.load({
       gemini: {},
       qwenwork: { status: true },
       'meoo-web': { status: true },
+      // deveco 不列在这里：上游没有余额/额度查询接口，列进来只会让卡片显示「未返回余额数据」
     }
     const DOUBAO_CHANNEL = {
       id: 'doubao',
@@ -3245,6 +3279,14 @@ window.__ModuleLoader__.load({
       org: '阿里 · QwenWork',
       accent: '#615CED',
       login: 'device',
+    }
+    const DEVECO_CHANNEL = {
+      id: 'deveco',
+      name: 'DevEco Code',
+      org: '华为 · CodeGenie 额度',
+      accent: '#C7000B',
+      login: 'browser',
+      noteKey: 'chan.deveco.note',
     }
     const MEOOWEB_CHANNEL = {
       id: 'meoo-web',
@@ -3604,6 +3646,136 @@ function sameChannelTransport(left, right) {
         }
       }
       call.transport = () => QWENWORK_TRANSPORT
+      return call
+    }
+    const DEVECO_TRANSPORT = { name: 'deveco-rest' }
+// DevEco Code 的登录是浏览器授权 + 本机回环回调：login 立刻给 url，
+// 结局写在 /deveco/status 的 login 字段里，所以这里轮询 status 而不是另开一条 poll。
+    function createDevecoRpc() {
+      let loginBaseline = 0
+      const call = async (method, payload, timeoutMs) => {
+        const body = payload !== null && typeof payload === 'object' ? payload : {}
+        const modelId = typeof body.modelId === 'string' ? body.modelId : ''
+        const disabled = body.disabled !== false
+        const readStatus = timeoutMs && timeoutMs > 30_000 ? 60_000 : 30_000
+        switch (method) {
+          case 'account.list': {
+            const data = await api('/deveco/status', { timeout: readStatus })
+            const rows = Array.isArray(data?.accounts) ? data.accounts : []
+            return {
+              accounts: rows.map(row => ({
+                id: row.id,
+                nickname: row.nickname || 'DevEco Code',
+                enabled: row.enabled !== false,
+                dead: row.dead === true,
+                deadReason: typeof row.deadReason === 'string' ? row.deadReason : '',
+                expiresAt: 0,
+                refreshable: true,
+                online: data?.signedIn === true,
+              })),
+              activeAccountId: typeof data?.activeAccountId === 'string' ? data.activeAccountId : '',
+            }
+          }
+          case 'model.list': {
+            const data = await api('/deveco/status', { timeout: readStatus })
+            // 没登录就不给目录：卡片看到非空目录而账号数是 0 时，会自动把整批模型
+            // 关掉防误用；登录之后再回来，这些模型还是关着的，用户会以为没有模型。
+            if (data?.signedIn !== true) return { models: [], catalogFallback: false, lastFetchedAt: 0 }
+            const rows = Array.isArray(data?.models) ? data.models : []
+            return {
+              models: rows.map(row => ({
+                id: row.id,
+                name: row.name || row.id,
+                disabled: row.disabled === true,
+                dead: false,
+                isFree: true,
+              })),
+              catalogFallback: data?.catalogSource !== 'remote',
+              lastFetchedAt: Number(data?.catalogFetchedAt ?? 0),
+            }
+          }
+          case 'model.refresh': {
+            let value
+            try {
+              value = await post('/deveco/refresh', {}, 60_000)
+            } catch (error) {
+              if (isMissingRoute(error)) return { refreshed: [] }
+              throw error
+            }
+            if (value?.ok === false) throw new Error(String(value?.error ?? '刷新失败'))
+            return { refreshed: ['deveco'], value }
+          }
+          case 'model.setDisabled':
+            return post('/deveco/models/toggle', { ids: [modelId], disabled }, 30_000)
+          case 'model.setAllDisabled': {
+            const data = await api('/deveco/status', { timeout: readStatus })
+            const ids = (Array.isArray(data?.models) ? data.models : []).map(row => row.id).filter(Boolean)
+            return post('/deveco/models/toggle', { ids, disabled }, 60_000)
+          }
+          case 'model.clearDead':
+            return { ok: true }
+          case 'credits.status':
+          case 'credits.balances':
+            return { accounts: [] }
+          case 'account.test': {
+            let value
+            try {
+              value = await post('/deveco/refresh', {}, 60_000)
+            } catch (error) {
+              return { ok: false, ms: 0, message: String(error?.message ?? error).slice(0, 120) }
+            }
+            return value?.ok === true
+              ? { ok: true, ms: 0, message: `目录已刷新（${Number(value.count ?? 0)} 个模型）` }
+              : { ok: false, ms: 0, message: String(value?.error ?? '刷新失败') }
+          }
+          case 'account.refresh':
+            try {
+              const value = await post('/deveco/refresh', {}, 60_000)
+              return { ok: value?.ok === true, message: String(value?.error ?? '') }
+            } catch (error) {
+              return { ok: false, message: String(error?.message ?? error).slice(0, 120) }
+            }
+          case 'account.update':
+            return { ok: true }
+          case 'account.delete':
+            return post('/deveco/logout', {}, 25_000)
+          case 'account.use':
+            return { ok: true }
+          case 'account.create': {
+            const before = await api('/deveco/status', { timeout: 15_000 }).catch(() => null)
+            loginBaseline = Array.isArray(before?.accounts) ? before.accounts.length : 0
+            const reply = await post('/deveco/login', {}, 30_000)
+            const raw = typeof reply?.url === 'string' ? reply.url : ''
+            let loginUrl = ''
+            if (raw !== '') {
+              try {
+                const target = new URL(raw)
+                if (['http:', 'https:'].includes(target.protocol) && raw.length <= 2048) loginUrl = raw
+              } catch { /* 不是绝对地址就当没有，卡片会让人手动点 */ }
+            }
+            return { accountId: 'deveco-login', loginUrl }
+          }
+          case 'login.cancel':
+            try { return await post('/deveco/login/cancel', {}, 15_000) } catch { return { pending: false, cancelled: false } }
+          case 'login.poll': {
+            const data = await api('/deveco/status', { timeout: 20_000 })
+            const state = data?.login ?? null
+            if (state !== null && state.pending === true) return { done: false }
+            if (state !== null && typeof state.error === 'string' && state.error !== '') {
+              return { done: true, success: false, error: state.error }
+            }
+            if (data?.signedIn !== true) return { done: false }
+            const rows = Array.isArray(data?.accounts) ? data.accounts : []
+            if (rows.length === 0) return { done: false }
+            if (loginBaseline > 0 && rows.length <= loginBaseline && state?.ok !== true) return { done: false }
+            const name = String(rows[rows.length - 1]?.nickname ?? '').trim() || 'DevEco Code'
+            return { done: true, success: true, login: name }
+          }
+          default:
+            return { ok: true, unsupported: String(method) }
+        }
+      }
+      call.transport = () => DEVECO_TRANSPORT
       return call
     }
     const MEOOWEB_TRANSPORT = { name: 'meoo-web-rest' }
@@ -4793,7 +4965,10 @@ function sameChannelTransport(left, right) {
             h('p', { className: 'ofm_note ofm_scanline' }, t('chan.login.waiting'))),
           h('div', { className: 'ofm_modalfoot' },
             login.url === '' ? null : h('a', { className: 'ofm_btn primary', href: login.url, target: '_blank', rel: 'noreferrer noopener' }, t('chan.login.open')),
-            h('button', { type: 'button', className: 'ofm_btn ghost', onClick: () => setLogin(null) }, t('chan.login.cancel')))))
+            h('button', { type: 'button', className: 'ofm_btn ghost', onClick: () => {
+              if (channel.id === 'deveco' && rpc) void Promise.resolve(rpc('login.cancel', {})).catch(() => {})
+              setLogin(null)
+            } }, t('chan.login.cancel')))))
       const degradeModal = degrade === null ? null : h('div', { className: 'ofm_scrim' },
         h('div', { className: 'ofm_modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('chan.degrade.title').replace('{name}', degrade.name ?? '') },
           h('div', { className: 'ofm_modalhead' }, t('chan.degrade.title').replace('{name}', degrade.name ?? '')),
@@ -5210,6 +5385,24 @@ function sameChannelTransport(left, right) {
         }
       }, [])
       useEffect(() => { void loadQwen() }, [loadQwen])
+      const devecoRpc = useMemo(() => createDevecoRpc(), [])
+      const [devecoStatus, setDevecoStatus] = useState(undefined)
+      const loadDeveco = useCallback(async () => {
+        try {
+          const data = await api('/deveco/status', { timeout: 30_000 })
+          const signedIn = data?.signedIn === true
+          const rows = Array.isArray(data?.accounts) ? data.accounts : []
+          const models = Array.isArray(data?.models) ? data.models : []
+          setDevecoStatus({
+            signedIn,
+            accounts: { total: rows.length, enabled: rows.filter(row => row?.enabled !== false).length },
+            models: { total: models.length, disabled: models.filter(row => row?.disabled === true).length },
+          })
+        } catch {
+          setDevecoStatus({ accounts: { total: 0, enabled: 0 }, models: { total: 0, disabled: 0 } })
+        }
+      }, [])
+      useEffect(() => { void loadDeveco() }, [loadDeveco])
       const meooWebRpc = useMemo(() => createMeooWebRpc(), [])
       const [meooWebStatus, setMeooWebStatus] = useState(undefined)
       const loadMeooWeb = useCallback(async () => {
@@ -5330,8 +5523,9 @@ function sameChannelTransport(left, right) {
         void loadDoubao()
         void loadQwen()
         void loadMeooWeb()
+        void loadDeveco()
         try { window.dispatchEvent(new CustomEvent('ofm:channels')) } catch { /* no window */ }
-      }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb])
+      }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb, loadDeveco])
       const onError = useCallback((channel, err) => {
         const reason = String(err?.message ?? err)
         showToast({ title: t('chan.error').replace('{reason}', reason).slice(0, 120), body: channel.name, tone: 'warn' })
@@ -5383,7 +5577,7 @@ function sameChannelTransport(left, right) {
           onError,
           onChanged,
           onRemove,
-        })), hidden.includes('qwenwork') ? null : h(ChannelCard, { key: 'qwenwork', channel: QWENWORK_CHANNEL, status: qwenStatus, rpc: qwenRpc, t, onError, onChanged, onRemove }), hidden.includes('meoo-web') ? null : h(ChannelCard, { key: 'meoo-web', channel: MEOOWEB_CHANNEL, status: meooWebStatus, rpc: meooWebRpc, t, onError, onChanged, onRemove }),
+        })), hidden.includes('qwenwork') ? null : h(ChannelCard, { key: 'qwenwork', channel: QWENWORK_CHANNEL, status: qwenStatus, rpc: qwenRpc, t, onError, onChanged, onRemove }), hidden.includes('meoo-web') ? null : h(ChannelCard, { key: 'meoo-web', channel: MEOOWEB_CHANNEL, status: meooWebStatus, rpc: meooWebRpc, t, onError, onChanged, onRemove }), hidden.includes('deveco') ? null : h(ChannelCard, { key: 'deveco', channel: DEVECO_CHANNEL, status: devecoStatus, rpc: devecoRpc, t, onError, onChanged, onRemove }),
         pendingChannel === null ? null : h(ChannelCard, {
           key: `pending-${pendingChannel.id}`,
           channel: pendingChannel,
@@ -5626,9 +5820,16 @@ function sameChannelTransport(left, right) {
 // 重连轮次必须活在 open() 之外：open() 每次重连都会重入，计数器若在里面
         let retries = 0
         api('/announcements').then(payload => { osEnabled = payload?.notifyOs === true }).catch(() => {})
-        const open = () => {
+        const open = async () => {
           if (disposed) return
-          source = new EventSource(`${API}/events`)
+          // EventSource 发不了自定义头，token 只能走 query。同源同 Host，
+          // 且 Referer 不外泄（页面本身就在宿主里），代价可接受。
+          if (source !== undefined) { try { source.close() } catch { /* 已关闭 */ } }
+          apiToken = undefined
+          const token = await ensureToken()
+          if (disposed) return
+          const query = token === '' ? '' : `?token=${encodeURIComponent(token)}`
+          source = new EventSource(`${API}/events${query}`)
 // 连续失败达到上限先关闭让出连接，但按退避（30s 翻倍、封顶 5 分钟）定时
           let errCount = 0
           source.onopen = () => { errCount = 0; retries = 0 }

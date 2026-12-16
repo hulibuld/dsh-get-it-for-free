@@ -21,7 +21,8 @@ import { createPickStats } from './src/picks.js'
 import { PluginUpdater } from './src/updater.js'
 import { selfReload, watchPackage, isReloading } from './src/reload.js'
 import { createPushHub } from './src/push.js'
-import { rejectionFor, isLoopbackHost, connectionAdmissionView } from './src/trust.js'
+import { rejectionFor, isLoopbackHost, connectionAdmissionView, isReadOnlyRoute, presentedToken } from './src/trust.js'
+import { launchToken, tokenMatches } from './src/launch-token.js'
 import { resolveAttributionUserAgent } from './adapter/kernel.js'
 import { fetchProviderModels, isAggregateEntry, testProvider } from './src/aggregate.js'
 import { buildComboCatalog, isComboEntry, normalizeCombos } from './src/combos.js'
@@ -39,6 +40,7 @@ import { resolveSecret } from './src/meoo-web/session.js'
 import { createCliLane, ANTIGRAVITY_ROUTE, CLI_ROUTE } from './src/cli-lane.js'
 import { createModelSync } from './src/model-sync.js'
 import { createDoubao } from './src/doubao/index.js'
+import { createDeveco, DEVECO_PROVIDER } from './src/deveco/provider.js'
 import { DOUBAO_PROVIDER, createDoubaoAdapter } from './src/doubao/adapter.js'
 import { readBiliCompat, setBiliPassthrough } from './src/bili-config.js'
 import { sweepCodeArts } from './src/codearts-refresh.js'
@@ -1240,7 +1242,14 @@ export function apply(ctx, config) {
 // 一个入口、一份时间戳，否则两套调度迟早互相覆盖。
   const modelSync = createModelSync({
     listProviders: async scope => {
-      const all = routes()
+      // 这个同步原先只看插件自己的运行时目录（聚合/EAC 条目），渠道包里的
+      // buddy/workbuddy 等适配器不在里面，于是每天 12:00 的同步总是 0 个渠道。
+      // 把渠道包实际注册的 provider 也并进来。
+      const pack = channelPackModule
+      const packProviders = typeof pack?.refreshableProviders === 'function' ? pack.refreshableProviders() : []
+      // deveco 是插件自挂的适配器，同样不在 channel-pack 的清单里。
+      const own = deveco !== null ? [DEVECO_PROVIDER] : []
+      const all = [...new Set([...routes(), ...packProviders, ...own])]
       if (scope !== 'logged-in') return all
       const pool = ctx.get?.('accountPool')
       const probe = typeof pool?.hasLoggedInAccount === 'function'
@@ -1249,16 +1258,57 @@ export function apply(ctx, config) {
       if (probe === undefined) return all
       const live = []
       for (const id of all) {
+        if (id === DEVECO_PROVIDER) {
+          try { if (deveco !== null && deveco.status().signedIn === true) live.push(id) } catch { /* 单通道读不出来就跳过 */ }
+          continue
+        }
         try {
           if (await probe(id)) live.push(id)
         } catch { /* 单个渠道读不出来就跳过它，不影响其它渠道 */ }
       }
       return live
     },
-    listModels: provider => ctx.llm?.listModels?.(provider),
+    listModels: async provider => {
+      const listed = await ctx.llm?.listModels?.(provider)
+      if (Array.isArray(listed) && listed.length > 0) return listed
+      // 宿主适配器这一轮没给出模型（目录拉取失败/账号全废）时，用 pack 手里
+      // 已合并的目录兜底，否则同步会把「没读到」当成「上游下线」。
+      const direct = channelPackModule?.channelPackCatalog
+      const fallback = typeof direct === 'function' ? direct(provider) : undefined
+      return fallback ?? listed
+    },
     refresh: (reason, scope) => refreshChannelModels(reason, scope),
     logger,
   })
+  let devecoBridge = {
+    status: () => ({ provider: DEVECO_PROVIDER, signedIn: false, accounts: [], models: [], error: 'DevEco 通道未挂载' }),
+    login: async () => ({ url: '', pending: false, error: 'DevEco 通道未挂载' }),
+    cancelLogin: () => ({ pending: false, cancelled: false }),
+    settleLogin: outcome => outcome ?? { ok: false, error: 'DevEco 通道未挂载' },
+    logout: () => ({ signedIn: false }),
+    refreshCatalog: async () => ({ ok: false, error: 'DevEco 通道未挂载' }),
+    setModelsDisabled: () => ({ disabledModels: [] }),
+  }
+  let deveco = null
+  try {
+    deveco = createDeveco({ logger, onTopology: () => emitTopology() })
+    ctx.llm.registerAdapter([DEVECO_PROVIDER], deveco.adapter)
+    ctx.llm.registerConfigurableProviders?.([
+      { provider: DEVECO_PROVIDER, displayName: 'DevEco Code', settingsNs: 'deveco', settingsPath: [], declared: true },
+    ])
+    ctx.effect(() => () => { deveco.dispose() }, 'get-it-for-free: deveco channel')
+    devecoBridge = {
+      status: () => deveco.status(),
+      login: () => deveco.login(),
+      cancelLogin: () => deveco.cancelLogin(),
+      settleLogin: outcome => deveco.settleLogin(outcome),
+      logout: () => deveco.logout(),
+      refreshCatalog: options => deveco.refreshCatalog(options),
+      setModelsDisabled: body => deveco.setModelsDisabled(body),
+    }
+  } catch (error) {
+    logger.warn?.(`get-it-for-free: DevEco 通道未挂载（${error?.message ?? error}）`)
+  }
   let doubaoRegistration = null
   let doubaoReannouncedAt = 0
   const reannounceDoubao = () => {
@@ -1307,6 +1357,7 @@ export function apply(ctx, config) {
     picks,
     mimo: mimoBridge,
     qwenwork: qwenworkBridge,
+    deveco: devecoBridge,
     meoo: meooBridge,
     meooWeb: meooWebBridge,
     cliLane,
@@ -1542,21 +1593,40 @@ export function apply(ctx, config) {
     push,
     connection: fenceConnection,
     rpcCall: connectionRpcCall,
+    inProcessCatalog: provider => {
+      const exported = channelPackModule?.channelPackCatalog
+      return typeof exported === 'function' ? exported(provider) : undefined
+    },
+    inProcessRpc: () => {
+      const exported = channelPackModule?.channelPackRpc
+      return typeof exported === 'function' ? exported() : undefined
+    },
     onAdmissionRejection: logAdmissionRejection('settings API'),
     lanAddresses,
     logger,
   })
   ctx.inject(['webServer'], scoped => {
     const server = scoped.webServer
-    scoped.effect(() => server.register({ kind: 'prefix', path: '/api/get-it-for-free', handler: api }), 'get-it-for-free: api routes')
-    scoped.effect(() => server.register({ kind: 'exact', path: '/api/get-it-for-free/events', handler: eventsRoute }), 'get-it-for-free: events stream')
+    // 宿主层的 auth 只能整条前缀声明一次，而插件需要按方法分读写：
+    // 所以这里声明 anonymous 让请求进到 handler，由 handler 自己按路由判：
+    // 只读用结构检查 + launch token，写路由继续调 rejectionFor 走宿主凭据链。
+    // 若声明 required，0.3.x 会在 handler 之前就 503，插件没机会分级。
+    scoped.effect(() => server.register({ kind: 'prefix', path: '/api/get-it-for-free', auth: 'anonymous', handler: api }), 'get-it-for-free: api routes')
+    scoped.effect(() => server.register({ kind: 'exact', path: '/api/get-it-for-free/events', auth: 'anonymous', handler: eventsRoute }), 'get-it-for-free: events stream')
     logger.info?.('get-it-for-free: settings API mounted at /api/get-it-for-free')
   })
   function eventsRoute(req, res) {
-    const rejection = rejectionFor(req, fenceConnection, logAdmissionRejection('events'))
+    // SSE 只能带 query 参数，不能带自定义头，所以单独按 query/结构判，且必须是只读。
+    const rejection = rejectionFor(req, undefined, logAdmissionRejection('events'))
     if (rejection !== undefined) {
       res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end(rejection === 401 ? 'unauthorized' : rejection === 503 ? 'admission unavailable' : 'forbidden')
+      res.end(admissionMessage(rejection))
+      return
+    }
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    if (!tokenMatches(presentedToken(req, url))) {
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('unauthorized')
       return
     }
     push.attach(req, res, helloPayload())
@@ -1662,6 +1732,13 @@ export function apply(ctx, config) {
 // Promise 之前就已经飞出这一行，外面挂的 `.catch` 接不到（2026-12-04 修）。
         for (const provider of refreshed) {
           void (async () => { await ctx.llm?.listModels?.(provider) })().catch(() => {})
+        }
+        // deveco 是插件自己的通道，不在 channel-pack 的清单里，得单独刷。
+        if (deveco !== null && (subset === undefined || subset.includes(DEVECO_PROVIDER))) {
+          const signedIn = deveco.status().signedIn === true
+          if (!loggedInOnly || signedIn) {
+            void deveco.refreshCatalog({ force: true }).catch(() => {})
+          }
         }
         return true
       } catch (error) {
@@ -1842,21 +1919,46 @@ function noteRpcBridge(method, durationMs, reply, error) {
   }
 }
 
+function admissionMessage(status) {
+  return status === 401 ? 'unauthorized' : status === 503 ? 'admission unavailable' : 'forbidden'
+}
+
 export function createApiRoutes(deps) {
   return async function handler(req, res) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const routePath = url.pathname.replace(/^\/api\/get-it-for-free/, '').replace(/\/+$/, '') || '/'
     const method = String(req.method ?? 'GET').toUpperCase()
-    const rejection = rejectionFor(req, deps.connection, deps.onAdmissionRejection)
     const send = (status, payload) => {
       const body = JSON.stringify(payload)
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(body)
     }
-    if (rejection !== undefined) return send(rejection, {
-      error: rejection === 401 ? 'unauthorized' : rejection === 503 ? 'admission unavailable' : 'forbidden',
-    })
+    // 0.3.x 宿主对 /api 整片要求凭据，插件却拿不到那个 connection 服务
+    // （ctx.get('connection') 在插件作用域里是 undefined），于是 admit 只剩
+    // Host/Origin 检查，写路由等于没上锁。这里改成插件自己守两道：
+    //   ① 结构性检查——非回环 Host、cross-site、非同源 Origin 一律 403；
+    //   ② launch token——除 /handshake 外所有路由都要，读写一致。
+    // 页面从 /handshake 拿 token，写操作照旧，没有任何放宽。
+    const readOnly = isReadOnlyRoute(routePath, method)
+    const handshake = method === 'GET' && routePath === '/handshake'
+    if (!handshake) {
+      // 写路由额外把宿主的凭据链串上（可见时更严，不可见时由结构检查兜底）。
+      const rejection = rejectionFor(req, readOnly ? undefined : deps.connection, deps.onAdmissionRejection)
+      if (rejection !== undefined) return send(rejection, { error: admissionMessage(rejection) })
+      if (!tokenMatches(presentedToken(req, url))) {
+        return send(401, { error: 'unauthorized' })
+      }
+    } else {
+      const rejection = rejectionFor(req, undefined, deps.onAdmissionRejection)
+      if (rejection !== undefined) return send(rejection, { error: admissionMessage(rejection) })
+    }
     try {
+      // 引导路由：页面先来这里拿一次 token，之后带着它访问受保护的只读路由。
+      // 它本身也要过结构检查（上面已做），而且只发不验——发出去的那把 token
+      // 只有在同源同 Host 的页面上才有意义，跨站拿不到（cross-site 已被拦）。
+      if (method === 'GET' && routePath === '/handshake') {
+        return send(200, { token: launchToken() })
+      }
       if (method === 'GET' && routePath === '/summary') {
         return send(200, buildSummary(deps))
       }
@@ -1878,7 +1980,13 @@ export function createApiRoutes(deps) {
         const body = await readJson(req)
         const name = typeof body?.method === 'string' ? body.method : ''
         if (name === '') return send(400, { error: 'method required' })
-        const rpc = typeof deps.rpcCall === 'function' ? deps.rpcCall() : undefined
+        // 0.3.x 的 connection 只提供 rpc.handle / rpc.intercept，没有可回调的
+        // rpc.call；页面点「刷新模型」走到的就是这里。pack 在自己进程里已经把
+        // 方法分派表挂出来，直接问它，别再绕宿主通道。
+        const inProcess = typeof deps.inProcessRpc === 'function' ? deps.inProcessRpc() : undefined
+        const rpc = typeof inProcess === 'function'
+          ? (channel, _channel, message) => inProcess(message.method, message.payload)
+          : (typeof deps.rpcCall === 'function' ? deps.rpcCall() : undefined)
         if (typeof rpc !== 'function') return send(503, { error: 'connection.rpc unavailable' })
         const startedAt = Date.now()
         try {
@@ -1907,7 +2015,24 @@ export function createApiRoutes(deps) {
         }
       }
       if (method === 'GET' && routePath === '/channels') {
-        return send(200, await readChannelStatuses())
+        const listed = await readChannelStatuses(provider => {
+          const direct = deps.inProcessCatalog
+          return typeof direct === 'function' ? direct(provider) : undefined
+        })
+        // deveco 是插件自挂的通道，不在 channel-pack 的 state.json 里，单独补一行。
+        try {
+          const state = deps.deveco?.status?.() ?? null
+          if (state !== null && typeof state === 'object') {
+            const accountRows = Array.isArray(state.accounts) ? state.accounts : []
+            const modelRows = Array.isArray(state.models) ? state.models : []
+            listed.statuses.deveco = {
+              accounts: { total: accountRows.length, enabled: accountRows.filter(row => row?.enabled !== false).length },
+              models: { total: modelRows.length, disabled: modelRows.filter(row => row?.disabled === true).length },
+              closed: accountRows.length > 0 && accountRows.every(row => row?.enabled === false),
+            }
+          }
+        } catch { /* 单个通道读不出来不拖垮整张表 */ }
+        return send(200, listed)
       }
       if (method === 'GET' && routePath === '/stats') {
         return send(200, buildStats(deps.stats.get(), deps.catalog()))
@@ -2106,6 +2231,57 @@ export function createApiRoutes(deps) {
         const force = url.searchParams.get('refresh') === '1'
         try {
           return send(200, await deps.mimo.status({ force }))
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+
+      if (method === 'GET' && routePath === '/deveco/status') {
+        try {
+          const force = url.searchParams.get('refresh') === '1'
+          const state = await deps.deveco.status()
+          if (force && state?.signedIn === true) {
+            const refreshed = await deps.deveco.refreshCatalog({ force: true })
+            return send(200, { ...state, refreshError: refreshed?.error ?? '', catalogSource: refreshed?.ok === true ? 'remote' : state.catalogSource })
+          }
+          return send(200, state)
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/deveco/login') {
+        try {
+          return send(200, await deps.deveco.login())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/deveco/login/cancel') {
+        try {
+          return send(200, deps.deveco.cancelLogin())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/deveco/logout') {
+        try {
+          return send(200, deps.deveco.logout())
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/deveco/refresh') {
+        try {
+          return send(200, await deps.deveco.refreshCatalog({ force: true }))
+        } catch (error) {
+          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/deveco/models/toggle') {
+        try {
+          const body = await readJson(req)
+          const ids = Array.isArray(body?.ids) ? body.ids.filter(id => typeof id === 'string' && id !== '') : []
+          return send(200, deps.deveco.setModelsDisabled({ ids, disabled: body?.disabled !== false }))
         } catch (error) {
           return send(500, { error: String(error?.message ?? error).slice(0, 300) })
         }
@@ -2972,7 +3148,7 @@ function publicSettings(settings, forwardInfo, egressInfo) {
 }
 
 // 宿主 RPC（`connection.rpc → /api/channel-pack`）在桌面端会挂起不返回
-async function readChannelStatuses() {
+async function readChannelStatuses(catalogOf) {
   const home = resolveDshHome()
   const file = path.join(home, 'channel-pack', 'state.json')
   const statuses = {}
@@ -2996,11 +3172,17 @@ async function readChannelStatuses() {
     if (account.enabled !== false) row.accounts.enabled += 1
   }
   const disabledModels = state?.disabledModels ?? {}
-  for (const [id, map] of Object.entries(disabledModels)) {
+  const providers = new Set([...Object.keys(disabledModels), ...accounts.map(entry => entry?.provider).filter(id => typeof id === 'string' && id !== '')])
+  for (const id of providers) {
     const row = ensure(id)
-    const entries = Object.entries(map ?? {})
-    row.models.disabled = entries.filter(([, off]) => off === true).length
-    row.models.total = entries.length
+    const map = disabledModels[id] ?? {}
+    // 总数以适配器真实目录为准：disabledModels 只是「用户关掉过哪些」，
+    // 拿它的长度当总数会把 26 个模型的渠道显示成 1 个。
+    const catalog = typeof catalogOf === 'function' ? catalogOf(id) : undefined
+    const known = Array.isArray(catalog) ? catalog : []
+    const ids = new Set([...known.map(model => model.id), ...Object.keys(map)])
+    row.models.total = ids.size
+    row.models.disabled = [...ids].filter(modelId => map[modelId] === true).length
   }
   for (const row of Object.values(statuses)) {
     row.closed = row.accounts.total > 0 && row.accounts.enabled === 0

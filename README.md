@@ -33,6 +33,7 @@ pnpm add dsh-get-it-for-free
 | Loomy（讯飞） | 微信扫码 | 模型带倍率，只消耗临时积分池 |
 | MiMo（小米） | 桌面端已登录即可 | 复用桌面端 cookie，额度按天重置 |
 | 豆包工作（字节） | 粘 cookie 或自动抓 | 活动制签到，免费号可能没有签到任务 |
+| DevEco Code（华为 CodeGenie） | 浏览器授权（本机回环回调） | 需中国区账号；模型目录由云端下发，含 GLM / DeepSeek；上游不提供余额查询，卡片不显示剩余额度 |
 
 另有聚合渠道：你自己填 key 的 76 家上游（`src/providers/registry.json`）。以及 EAC 车道，走宿主侧的 co-paid 凭据，没凭据就不出现。
 
@@ -75,6 +76,18 @@ Qoder 报「领取未成功，status=BLOCKED」不一定是真失败。它有时
 额度读活动赠送与订阅窗口（`window_type` 1 是 5 小时、2 是周、3 是活动赠送）。模型目录直接拉游客端那份菜单，倍率取 `tag_list` 里的 `0.65x` 这种，跟面板显示一致。
 
 签到是活动制的：先 `/alice/user/launch` 认出当前账号的活动组，再拉活动详情（`pc_incentive_task_mvp_v3`）找 `daily_checkin`。找不到就说「这个账号当前没有签到任务」，很多免费号今天确实没有，这不是失败。找到了提交一次 `landing/checkin`，按 0/2/4 秒回查详情，只有详情里写着「今天已签」才算成功，回执成功但详情没更新时显示「待确认」。上游要求客户端运行时生成风控参数时直接说「需客户端手点」，不伪造那几个字段。
+
+## DevEco Code
+
+华为 CodeGenie 的模型通道，走 `cn.devecostudio.huawei.com` 的 OpenAI 兼容 `/sse/codeGenie/maas/v2/chat/completions`。点卡片上的「登录」会打开华为授权页，授权后浏览器跳回本机的回环回调（端口在 10101 / 34567 起的几个里挑空闲的），插件当场换到长期令牌，再拿它换 30 分钟有效的 access token。账号必须是大陆区，插件在发请求前先说明白。账号资料里的实名标记不拿来拦请求：实测未实名（`realName:false`）的账号照样能正常出话。
+
+模型目录不是写死的：每次登录后和每小时各拉一次云端 modelConfig，按模型分别带上上下文窗口、输出上限、能否看图、思考档位；拉不到时用上次落盘的目录，再退回内置的三条（GLM-5.3 / GLM-5.1 / DeepSeek V4.1 Flash）。云端把仅内部看图用的模型列在 blacklist 里，选择器里不会出现它。
+
+发请求前插件会按上游的脾气重整请求：`developer` 角色降成 `system`，`tool_choice` 的对象形式折成 `"required"` + 收窄后的 tools（或退回 `"auto"`），`max_completion_tokens` 改写成 `max_tokens` 并夹到该模型的输出上限，思考档位对齐到云端声明的分档，并要求上游把思考放进 `reasoning_content` 而不是混在正文里。只认文字输入、只认 `max_tokens` 的模型收到带图的最新一轮时会改走视觉旁路模型，历史里的旧图换成「[图片]」占位。同一时刻只放一个上游请求（上游按账号限单并发，并上来会直接报错），排队超过三条就回一句稍后再试。每轮结束主动调用 exitSessionQueue 归还服务端的排队位。
+
+登录态存在 `~/.dsh/get-it-for-free/deveco.json`，权限 0600；access token 只在内存里，进程重启会静默用长期令牌续回来。
+
+这条通道没有余额或额度查询接口（接口清单里只有聊天、模型目录、退出排队位和令牌校验四类），所以卡片上不出现「剩余额度」那一项，也不会显示「未返回余额数据」。
 
 ## CodeBuddy CLI
 

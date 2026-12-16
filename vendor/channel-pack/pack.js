@@ -33137,6 +33137,9 @@ function jwtSubject(token) {
 var MODEL_DISPLAY_NAMES = {
   "deepseek-v4-flash": "DeepSeek V4 Flash",
   "deepseek-v4-pro": "DeepSeek V4 Pro",
+  "hy4std": "Hy4",
+  "hy4flash": "Hy4 flash",
+  "hy4flash-free": "Hy4 flash",
   "hy4-preview": "Hy4 Preview",
   "hy4-preview-x": "Hy4 Preview X",
   "hy3": "Hy3",
@@ -33395,6 +33398,33 @@ var WORKBUDDY_UA_INTL = "WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/5.5.2";
 var WORKBUDDY_UA_CN = "WorkBuddy/5.5.2 WorkBuddy/5.5.2 CLI/5.5.2";
 var CODEBUDDY_FALLBACK_MODELS = [
   {
+    id: "hy4std",
+    name: "Hy4",
+    contextWindow: 96e4,
+    supportsImages: true,
+    reasoningEfforts: ["high"],
+    defaultReasoningEffort: "high",
+    maxOutputTokens: 64e3
+  },
+  {
+    id: "hy4flash-free",
+    name: "Hy4 flash",
+    contextWindow: 96e4,
+    supportsImages: true,
+    reasoningEfforts: ["high"],
+    defaultReasoningEffort: "high",
+    maxOutputTokens: 64e3
+  },
+  {
+    id: "hy4flash",
+    name: "Hy4 flash",
+    contextWindow: 96e4,
+    supportsImages: true,
+    reasoningEfforts: ["high"],
+    defaultReasoningEffort: "high",
+    maxOutputTokens: 64e3
+  },
+  {
     id: "hy4-preview",
     name: "Hy4 preview",
     contextWindow: 1e6,
@@ -33555,6 +33585,33 @@ var WORKBUDDY_FALLBACK_MODELS = [
   { id: "balanced-model", name: "Balanced", contextWindow: 256e3, supportsImages: true, reasoningEfforts: ["medium"], maxOutputTokens: 32e3 },
   { id: "primary-model", name: "Primary", contextWindow: 272e3, supportsImages: true, reasoningEfforts: ["high"], maxOutputTokens: 72e3 },
   { id: "deep-model", name: "Deep", contextWindow: 176e3, supportsImages: true, maxOutputTokens: 24e3 },
+  {
+    id: "hy4std",
+    name: "Hy4",
+    contextWindow: 96e4,
+    supportsImages: true,
+    reasoningEfforts: ["high"],
+    defaultReasoningEffort: "high",
+    maxOutputTokens: 64e3
+  },
+  {
+    id: "hy4flash-free",
+    name: "Hy4 flash",
+    contextWindow: 96e4,
+    supportsImages: true,
+    reasoningEfforts: ["high"],
+    defaultReasoningEffort: "high",
+    maxOutputTokens: 64e3
+  },
+  {
+    id: "hy4flash",
+    name: "Hy4 flash",
+    contextWindow: 96e4,
+    supportsImages: true,
+    reasoningEfforts: ["high"],
+    defaultReasoningEffort: "high",
+    maxOutputTokens: 64e3
+  },
   {
     id: "hy4-preview-f",
     name: "Hy4 preview",
@@ -33755,6 +33812,9 @@ function isDeepSeekModel(model) {
   return /^deepseek/i.test(model.trim());
 }
 var DEFAULT_MODELS2 = [
+  "hy4std",
+  "hy4flash-free",
+  "hy4flash",
   "deepseek-v4-flash",
   "deepseek-v4-pro",
   "hy4-preview",
@@ -33772,6 +33832,9 @@ var DEFAULT_MODELS2 = [
   "minimax-m3"
 ];
 var CONTEXT_WINDOWS2 = /* @__PURE__ */ new Map([
+  ["hy4std", 96e4],
+  ["hy4flash", 96e4],
+  ["hy4flash-free", 96e4],
   ["deepseek-v4-flash", 1e6],
   ["deepseek-v4-pro", 1e6],
   ["hy4-preview", 1e6],
@@ -33789,6 +33852,9 @@ var CONTEXT_WINDOWS2 = /* @__PURE__ */ new Map([
   ["minimax-m3", 512e3]
 ]);
 var IMAGE_MODELS = /* @__PURE__ */ new Set([
+  "hy4std",
+  "hy4flash",
+  "hy4flash-free",
   "deepseek-v4-flash",
   "deepseek-v4.1-flash",
   "deepseek-v4.1-flash-sg",
@@ -33811,6 +33877,9 @@ var IMAGE_MODELS = /* @__PURE__ */ new Set([
   "minimax-m3"
 ]);
 var REASONING_EFFORTS = /* @__PURE__ */ new Map([
+  ["hy4std", ["high"]],
+  ["hy4flash", ["high"]],
+  ["hy4flash-free", ["high"]],
   ["deepseek-v4-flash", ["low", "high", "max"]],
   ["deepseek-v4.1-flash", ["low", "high", "max"]],
   ["deepseek-v4-pro", ["low", "high", "xhigh"]],
@@ -42606,15 +42675,47 @@ var BuddyAuth = class extends Service2 {
     return credential === void 0 ? true : isExpired(credential);
   }
   async fetchModels(pool) {
+    // 目录是「任一账号能看到就够用」的东西：单账号 401 不该让整条渠道变成空目录。
+    // 旧写法按用量取一个账号、拿不到就返回 []，于是被吊销的号（refresh 也废了）
+    // 会让选择器一直显示内置旧表——hy4 flash 这类新模型就再也冒不出来。
     if (pool) {
-      const available2 = await pool.getAvailableAccount(this.product.id, "");
-      if (available2) return fetchModels(available2.credential, this.fetchImpl, void 0, this.product);
+      const accounts = pool.listAccountsByProvider(this.product.id)
+        .filter((entry) => entry.enabled !== false && entry.dead !== true);
+      for (const entry of accounts) {
+        const models = await this.catalogForAccount(entry, pool);
+        if (models.length > 0) return models;
+      }
+      return [];
     }
     const resolved = await this.ctx.credentials.resolve(credentialRef3(this.credentialRefName));
     if (!resolved) return [];
     const credential = parseCredential2(resolved.value);
     if (!credential) return [];
     return fetchModels(credential, this.fetchImpl, void 0, this.product);
+  }
+  async catalogForAccount(entry, pool) {
+    try {
+      const resolved = await this.ctx.credentials.resolve(credentialRef3(entry.credentialRef));
+      if (!resolved) return [];
+      const credential = parseCredential2(resolved.value);
+      if (!credential || credential.access_token.length === 0) return [];
+      const models = await fetchModels(credential, this.fetchImpl, void 0, this.product);
+      if (models.length > 0) return models;
+      // 空目录基本都是 401（登录态被上游吊销）。续期一次：成功就再读一遍，
+      // 失败时 refreshAccountCredential 会把账号标成 dead，下一轮不再被试。
+      await this.refreshAccountCredential(entry.credentialRef, pool, entry.id);
+    } catch (error) {
+      void error;
+      return [];
+    }
+    try {
+      const updated = await this.ctx.credentials.resolve(credentialRef3(entry.credentialRef));
+      const next = updated ? parseCredential2(updated.value) : void 0;
+      if (!next) return [];
+      return await fetchModels(next, this.fetchImpl, void 0, this.product);
+    } catch {
+      return [];
+    }
   }
   get fetchImpl() {
     return this.options.fetcher ?? sanitizingFetch;
@@ -56808,6 +56909,18 @@ function registerChannelPackRpc(ctx, pool, codearts, buddy, workbuddy, lobsterai
   });
 }
 const MODEL_ADAPTERS_BY_PROVIDER = /* @__PURE__ */ new Map()
+// 进程内直达：宿主的 connection 在 0.3.x 只给 rpc.handle/rpc.intercept，
+// 没有可从插件回调的 rpc.call，插件的 /rpc 桥因此永远 503。
+// apply() 把 handleMethod 挂到这里，插件自己的路由就能直接问渠道。
+let inProcessRpc = null
+let inProcessCatalog = null
+export function channelPackRpc() {
+  return inProcessRpc
+}
+// 目录直读：不看 RPC、不看客户端的连接服务，直接问 adapter。
+export function channelPackCatalog(provider) {
+  return inProcessCatalog === null ? undefined : inProcessCatalog(provider)
+}
 function refreshModelCatalog(provider) {
   const targets = Array.isArray(provider)
     ? provider.filter((id) => typeof id === "string" && id.length > 0)
@@ -56956,6 +57069,20 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
     ctx.logger.warn("[channel-pack] connection.fetch not available, RPC endpoints not registered");
     return;
   }
+  // 0.3.x 的 connection 没有可回调的 rpc.call，插件自己的 /rpc 桥拿不到通道。
+  // 这里把分派函数和目录读取直接挂到模块上，插件进程内自己问。
+  inProcessRpc = (method, payload, signal) => handleMethod(method, payload, signal);
+  inProcessCatalog = (provider) => {
+    const adapter = provider === void 0 || provider === null || provider === ""
+      ? void 0
+      : (modelAdapters?.[provider] ?? MODEL_ADAPTERS_BY_PROVIDER.get(provider));
+    const all = adapter?.listAllModels?.();
+    return all === void 0 ? undefined : all.map((model) => ({ id: model.id, name: model.name ?? model.id }));
+  };
+  ctx.effect(() => () => {
+    inProcessRpc = null;
+    inProcessCatalog = null;
+  }, "channel-pack: in-process rpc handle");
   const qoderFamily = [
     { product: QODER, auth: qoder },
     { product: QODER_CN, auth: qoderCn }
