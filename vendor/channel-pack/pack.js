@@ -38076,6 +38076,12 @@ function canonicalReasoningEffortFor(effort) {
 
 // vendor/channel-pack/src/trae.ts
 import { createHash as createHash4 } from "node:crypto";
+import {
+  readTraeDesktopLogins,
+  traeDesktopStorageCandidates,
+  exchangeTraeDesktopToken,
+  jwtIssuedAtMs as traeJwtIssuedAtMs,
+} from "../../src/trae-desktop.js";
 
 // vendor/channel-pack/src/trae-product.ts
 var TRAE_AGENT_HOST = "https://trae-api-cn.mchost.guru";
@@ -38209,6 +38215,106 @@ function isTraeExpired(credential) {
 function isTraeRefreshable(credential) {
   return typeof credential.refresh_token === "string" && credential.refresh_token.length > 0;
 }
+
+// —— 桌面端登录态同步 ——
+// 桌面端在 storage.json 里持有自己的登录态。只读它、把账号与凭据合并进插件账号池；
+// 账号池里的凭据刷新后归插件所有，不反向写桌面端。桌面端切换了账号也不会删掉池里的旧账号。
+function traeDesktopDeviceOf(parsed) {
+  if (parsed?.deviceKeyPair === undefined) return void 0;
+  return {
+    privateKeyPEM: parsed.deviceKeyPair.privateKeyPEM,
+    publicKeyPEM: parsed.deviceKeyPair.publicKeyPEM,
+    deviceId: parsed.deviceId ?? "",
+    machineId: parsed.machineId ?? "",
+  };
+}
+function traeDesktopCredentialFields(parsed) {
+  const credential = parsed.credential;
+  return {
+    access_token: credential.access_token,
+    refresh_token: credential.refresh_token,
+    expires_at: credential.expires_at,
+    uid: credential.uid,
+    nickname: credential.nickname,
+    machine_id: credential.machine_id,
+    device_id: credential.device_id,
+    enterprise_id: credential.enterprise_id,
+    ...credential.phone === void 0 ? {} : { phone: credential.phone },
+    ...credential.email === void 0 ? {} : { email: credential.email },
+    ...credential.api_host === void 0 ? {} : { api_host: credential.api_host },
+    ...parsed.refreshExpiresAt > 0 ? { refresh_expires_at: String(parsed.refreshExpiresAt) } : {},
+  };
+}
+/**
+ * 把本机桌面端的登录态并入账号池。返回 { added, updated, skipped }。
+ * 同一 uid 已有账号时只在桌面端令牌更新（jwt iat 更晚）时覆盖凭据，不新建重复账号。
+ * 已存在的账号保留插件侧刷新过的最新凭据，除非桌面端确实更新。
+ */
+async function syncTraeDesktopLogins(ctx, pool, explicitDirs = []) {
+  let logins;
+  try {
+    logins = readTraeDesktopLogins(traeDesktopStorageCandidates(process.platform, homedir(), process.env, explicitDirs));
+  } catch {
+    return { added: 0, updated: 0, skipped: 0, accounts: [] };
+  }
+  let existing = [];
+  try {
+    existing = pool.listAccountsByProvider(TRAE.id);
+  } catch {
+    return { added: 0, updated: 0, skipped: 0, accounts: [] };
+  }
+  const byUid = new Map();
+  for (const entry of existing) {
+    const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef)).catch(() => void 0);
+    if (!resolved) continue;
+    try {
+      const credential = JSON.parse(resolved.value);
+      if (typeof credential.uid === "string" && credential.uid !== "") byUid.set(credential.uid, { entry, credential });
+    } catch {
+    }
+  }
+  let added = 0, updated = 0, skipped = 0;
+  const touched = [];
+  for (const login of logins) {
+    const current = byUid.get(login.uid);
+    if (current !== void 0) {
+      const currentIssuedAt = traeJwtIssuedAtMs(current.credential.access_token) || 0;
+      const currentExpiresAt = traeCredentialExpiresAtMs(current.credential) ?? 0;
+      if (login.issuedAt <= currentIssuedAt || login.expiresAt <= currentExpiresAt) {
+        // 插件侧已有不旧的凭据；只补设备身份字段（若有缺失）与常量昵称
+        skipped += 1;
+        continue;
+      }
+      await ctx.credentials.set(credentialRef13(current.entry.credentialRef), JSON.stringify(traeDesktopCredentialFields(login)));
+      await pool.updateAccount(current.entry.id, {
+        nickname: traeDisplayNickname(login.credential, current.entry.id),
+        expiresAt: login.expiresAt,
+        refreshable: login.credential.refresh_token.length > 0,
+      });
+      current.credential = login.credential;
+      updated += 1;
+      touched.push(current.entry.id);
+      continue;
+    }
+    const id = `${TRAE.id}-${shortId()}`;
+    const refName = `${TRAE.id.toUpperCase()}_ACCOUNT_${shortId().toUpperCase()}`;
+    await ctx.credentials.set(credentialRef13(refName), JSON.stringify(traeDesktopCredentialFields(login)));
+    await pool.addAccount({
+      id,
+      provider: TRAE.id,
+      nickname: traeDisplayNickname(login.credential, id),
+      enabled: true,
+      credentialRef: refName,
+      refreshable: login.credential.refresh_token.length > 0,
+      createdAt: Date.now(),
+      expiresAt: login.expiresAt,
+      source: "desktop",
+    });
+    added += 1;
+    touched.push(id);
+  }
+  return { added, updated, skipped, accounts: touched };
+}
 function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
   const headers = {
     "Content-Type": "application/json",
@@ -38237,8 +38343,8 @@ function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
   }
   return headers;
 }
-function traeCheckinHeaders(credential, product, userId) {
-  const deviceId = deriveDeviceId15(userId);
+function traeCheckinHeaders(credential, product, userId, deviceIdOverride) {
+  const deviceId = typeof deviceIdOverride === "string" && deviceIdOverride.length > 0 ? deviceIdOverride : deriveDeviceId15(userId);
   const marketUserId = deriveMarketUserId(userId);
   const sessionId = deriveSessionId2(userId);
   const traceId = `00-${randomHex(16)}-01`;
@@ -44176,6 +44282,32 @@ var TraeAuth = class _TraeAuth extends Service5 {
     });
   }
   async refreshCredential(credential) {
+    // 先走桌面端 v3 续期（需本机桌面端私钥签 DeviceProof）。桌面端登录的 refresh_token
+    // 绑定桌面 OAuth 客户端，旧版客户端标识换会被 10101 拒绝；换失败再回落旧接口。
+    const desktop = this.options.desktopLogins?.();
+    const desktopMatch = Array.isArray(desktop) ? desktop.find((login) => login.uid === credential.uid || login.credential?.uid === credential.uid) : void 0;
+    if (desktopMatch?.deviceKeyPair !== void 0) {
+      try {
+        const soloEdition = desktopMatch.edition === "solo" || desktopMatch.edition === "solo-sg";
+        const outcome = await exchangeTraeDesktopToken(credential, traeDesktopDeviceOf(desktopMatch), {
+          fetcher: this.fetchImpl,
+          host: credential.api_host || "https://api.trae.cn",
+          clientId: soloEdition ? "en1oxy7wnw8j9n" : "ono9krqynydwx5",
+          platformCode: soloEdition ? "SOLO_PC" : "IDE_PC",
+        });
+        const expiresAtSec = outcome.expiresAt > 0 ? outcome.expiresAt : 0;
+        return {
+          ...credential,
+          access_token: outcome.accessToken,
+          refresh_token: outcome.refreshToken.length > 0 ? outcome.refreshToken : credential.refresh_token,
+          expires_at: expiresAtSec > 0 ? String(expiresAtSec) : credential.expires_at,
+          ...outcome.refreshExpiresAt > 0 ? { refresh_expires_at: String(outcome.refreshExpiresAt) } : {},
+        };
+      } catch (error) {
+        // 业务拒绝（10101 / 401 / 403）说明 refresh_token 与桌面设备不匹配，继续走旧接口给出更明确的错误
+        if (error?.httpStatus !== 400 && error?.httpStatus !== 401 && error?.httpStatus !== 403) throw error;
+      }
+    }
     const host = credential.api_host ?? this.product.oauthHost;
     const exchangeBody = {
       ClientID: this.product.clientId,
@@ -54456,7 +54588,7 @@ function readClaimCode(body) {
   if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) return Number(raw.trim());
   return raw === void 0 ? 0 : -1;
 }
-async function postJson3(path2, credential, body, fetcher, userId) {
+async function postJson3(path2, credential, body, fetcher, userId, deviceIdOverride) {
   const uid = userId ?? credential.uid;
   if (uid.length === 0) {
     return { ok: false, message: "\u7F3A\u5C11 user_id\uFF0C\u65E0\u6CD5\u6784\u9020\u8BBE\u5907\u8EAB\u4EFD", httpStatus: 0 };
@@ -54464,7 +54596,7 @@ async function postJson3(path2, credential, body, fetcher, userId) {
   try {
     const response = await fetcher(`https://api.trae.cn${path2}`, {
       method: "POST",
-      headers: traeCheckinHeaders(credential, {}, uid),
+      headers: traeCheckinHeaders(credential, {}, uid, deviceIdOverride),
       body,
       signal: AbortSignal.timeout(TRAE_REQUEST_TIMEOUT_MS)
     });
@@ -54488,8 +54620,22 @@ async function postJson3(path2, credential, body, fetcher, userId) {
     return { ok: false, message: error instanceof Error ? error.message : String(error), httpStatus: 0 };
   }
 }
-async function fetchTraeCheckinStatus(credential, _product, fetcher = sanitizingFetch) {
-  const result = await postJson3(TRAE_CHECKIN_STATUS_PATH, credential, "{}", fetcher, credential.uid);
+// 每个账号一个稳定的 16 位数字签到设备号：上游按 x-device-id 记每日名额，
+// 整机共用一个号时同机多账号只有排在前面的能领。以凭据里的本机 device_id 为盐，
+// 同一账号每天稳定、不同账号互不相同；generation 只在被 9074 拒绝后递增换号。
+function traeCheckinDeviceId(credential, generation = 0) {
+  const base = typeof credential?.device_id === "string" && credential.device_id.length > 0
+    ? credential.device_id
+    : (typeof credential?.machine_id === "string" ? credential.machine_id : "");
+  const uid = typeof credential?.uid === "string" ? credential.uid : "";
+  if (base === "" || uid === "") return void 0;
+  const seed = `trae-checkin\0${base}\0${uid}${generation > 0 ? `\0retry\0${Math.trunc(generation)}` : ""}`;
+  const hash = createHash4("sha256").update(seed).digest();
+  const value = BigInt(`0x${hash.subarray(0, 8).toString("hex")}`);
+  return String(1000000000000000n + value % 9000000000000000n);
+}
+async function fetchTraeCheckinStatus(credential, _product, fetcher = sanitizingFetch, generation = 0) {
+  const result = await postJson3(TRAE_CHECKIN_STATUS_PATH, credential, "{}", fetcher, credential.uid, traeCheckinDeviceId(credential, generation));
   if (!result.ok) return null;
   const body = result.body;
   const code = readClaimCode(body);
@@ -54513,7 +54659,7 @@ async function claimTraeDailyCheckin(credential, product, fetcher = sanitizingFe
   const doClaim = async () => {
     let lastError = { ok: false, httpStatus: 0, message: "", code: 0 };
     for (let attempt = 0; attempt <= Math.max(0, retryCount); attempt++) {
-      const result = await postJson3(TRAE_CHECKIN_CLAIM_PATH, credential, "{}", fetcher, uid);
+      const result = await postJson3(TRAE_CHECKIN_CLAIM_PATH, credential, "{}", fetcher, uid, traeCheckinDeviceId(credential, generation));
       if (result.ok) {
         const c = readClaimCode(result.body);
         return { ok: true, body: result.body, httpStatus: result.httpStatus, message: "", code: c };
@@ -54535,6 +54681,16 @@ async function claimTraeDailyCheckin(credential, product, fetcher = sanitizingFe
   const body = response.body;
   const code = readClaimCode(body);
   if (code === 9074) {
+    // 9074：同一设备号当天被拒后基本不再放行。换下一个派生设备号（同账号、同一天确定性）
+    // 再试一次；只有第一次（generation 0）触发换号，避免无界重试。
+    if (typeof onRotate === "function" && generation === 0) {
+      try {
+        await onRotate(1);
+      } catch {
+      }
+      const retried = await claimTraeDailyCheckin(credential, product, fetcher, 1, void 0, userId, Math.min(retryCount, 1));
+      if (retried.kind === "claimed") return retried;
+    }
     return {
       kind: "failed",
       code: 9074,
@@ -57337,6 +57493,13 @@ async function handleMethod(method, payload, signal) {
     switch (method) {
       case "account.list": {
         const req = payload;
+        if (req.provider === TRAE.id) {
+          try {
+            await syncTraeDesktopLogins(ctx, pool, Array.isArray(req.dirs) ? req.dirs : []);
+          } catch (error) {
+            ctx.logger?.warn?.(`[channel-pack] TRAE 桌面端登录态同步失败（不影响已有账号）：${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
         const accounts = await pool.listAccounts(req.provider);
         return { ok: true, value: { accounts: await enrichAccountIdentity(accounts, req.provider) } };
       }
@@ -57518,6 +57681,14 @@ async function handleMethod(method, payload, signal) {
           });
           return { ok: true, value: { accountId: id, loginUrl: started.loginUrl } };
         } else if (provider === TRAE.id) {
+          if (req.source === "desktop") {
+            const result = await syncTraeDesktopLogins(ctx, pool, Array.isArray(req.dirs) ? req.dirs : []);
+            // 桌面端没有可导入的登录态（或已全部在池里且没有更新）：报错，不建占位账号
+            if (result.added === 0 && result.updated === 0) {
+              return { ok: false, error: { code: "bad-request", message: result.skipped > 0 ? "桌面端的 TRAE 账号已经在账号池里，且插件侧凭据不比桌面端旧" : "未在本机找到已登录的 TRAE 桌面端账号（支持 Trae CN / TRAE SOLO CN / Trae / TRAE SOLO）" } };
+            }
+            return { ok: true, value: { accountId: result.accounts[0] ?? id, imported: result.added, updated: result.updated, loginUrl: "" } };
+          }
           const started = await trae.startLogin({ refName });
           await pool.addAccount({
             id,
@@ -57804,9 +57975,12 @@ async function handleMethod(method, payload, signal) {
             case QODER_CN.id:
               await requireQoderFamily(entry.provider).auth.refreshAccountCredential(entry.credentialRef, pool, entry.id);
               break;
-            case TRAE.id:
-              await trae.refreshAccountCredential(entry.credentialRef, pool, entry.id);
+            case TRAE.id: {
+              await syncTraeDesktopLogins(ctx, pool, []).catch(() => void 0);
+              const freshEntry = pool.findAccount(entry.id) ?? entry;
+              await trae.refreshAccountCredential(freshEntry.credentialRef, pool, freshEntry.id);
               break;
+            }
             case CLINE.id:
               await cline.refreshAccountCredential(entry.credentialRef, pool, entry.id);
               break;
@@ -57838,6 +58012,11 @@ async function handleMethod(method, payload, signal) {
             }
           };
         }
+      }
+      case "trae.desktop.import": {
+        const req = payload;
+        const result = await syncTraeDesktopLogins(ctx, pool, Array.isArray(req?.dirs) ? req.dirs : []);
+        return { ok: true, value: result };
       }
       case "login.poll": {
         const req = payload;
@@ -58131,8 +58310,8 @@ async function handleMethod(method, payload, signal) {
           const traeStatusAccounts = await pool.listAccounts(req.provider);
           const traeValue = await collectCreditsStatus(traeStatusAccounts, void 0, {
             resolve: (ref) => ctx.credentials.resolve(ref),
-            fetchStatus: async (credential) => {
-              const status = await fetchTraeCheckinStatus(credential, TRAE, fetch);
+            fetchStatus: async (credential, _product, entry) => {
+              const status = await fetchTraeCheckinStatus(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? ""));
               return status === null ? null : { ...status, todayCredit: status.todayCheckedIn ? status.dailyCredit : 0 };
             },
             warn: (msg) => ctx.logger?.warn?.(msg)
@@ -58249,13 +58428,15 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === TRAE.id) {
           const value2 = await collectClaimResults(accounts, void 0, {
             resolve: (ref) => ctx.credentials.resolve(ref),
-            fetchStatus: (credential) => fetchTraeCheckinStatus(credential, TRAE, fetch),
+            fetchStatus: (credential, _product, entry) => fetchTraeCheckinStatus(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? "")),
             claim: (credential, _product, entry) => claimTraeDailyCheckin(
               credential,
               TRAE,
               fetch,
               pool.traeCheckinDeviceGenerationFor(entry.id),
-              (next) => pool.updateTraeCheckinDeviceGeneration(entry.id, next)
+              async (next) => {
+                await pool.updateTraeCheckinDeviceGeneration(entry.id, next);
+              }
             ),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -58305,13 +58486,12 @@ async function handleMethod(method, payload, signal) {
           };
         }
         if (req.provider === "workbuddy") {
-          return {
-            ok: false,
-            error: {
-              code: "bad-request",
-              message: "WorkBuddy \u56FD\u9645\u7248\u4E0D\u652F\u6301\u6BCF\u65E5\u7B7E\u5230\uFF08\u5176\u540E\u7AEF\u6CA1\u6709\u7B7E\u5230\u63A5\u53E3\uFF09"
-            }
-          };
+          const workbuddyAccounts = await pool.listAccounts(req.provider);
+          const value2 = await collectClaimResults(workbuddyAccounts, WORKBUDDY, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: value2 };
         }
         if (req.provider === RACCOON.id) {
           const raccoonValue = await collectClaimResults(accounts, RACCOON, {
@@ -64334,7 +64514,7 @@ function apply(ctx, config = {}) {
     product: QODER_CN,
     currentAccountId: () => activeQoderAccountId.get(QODER_CN.id)
   });
-  const trae = new TraeAuth(ctx);
+  const trae = new TraeAuth(ctx, { desktopLogins: () => readTraeDesktopLogins(traeDesktopStorageCandidates(process.platform, homedir(), process.env, config?.traeDesktopDirs ?? [])) });
   const traeAdapter = registerTraeLlm(ctx, {
     credentialRef: credentialRef16(TRAE.defaultCredentialRef),
     resolveCredential: async (modelId) => {

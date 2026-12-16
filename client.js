@@ -399,6 +399,9 @@ window.__ModuleLoader__.load({
         'chan.meta.accounts': '账号',
         'chan.meta.models': '模型',
         'chan.act.add': '添加账号',
+        'chan.trae.desktop.import': '从桌面端导入',
+        'chan.trae.desktop.done': '已从桌面端同步：新增 {added}，更新 {updated}',
+        'chan.trae.desktop.none': '没有可导入的桌面端账号（或已全部在池里且未更新）',
         'chan.hide': '把这张卡收起来',
         'chan.hide.hint': '只是从这一页收起来：账号、令牌、模型都留着，随时加回来',
         'chan.add.title': '添加渠道',
@@ -1165,6 +1168,9 @@ window.__ModuleLoader__.load({
         'chan.meta.accounts': 'Accounts',
         'chan.meta.models': 'Models',
         'chan.act.add': 'Add account',
+        'chan.trae.desktop.import': 'Import from desktop',
+        'chan.trae.desktop.done': 'Synced from desktop: {added} added, {updated} updated',
+        'chan.trae.desktop.none': 'No desktop account to import (or all already in pool and not newer)',
         'chan.hide': 'Put this card away',
         'chan.hide.hint': 'Only hides the card on this page: accounts, tokens and models stay, and the ✚ brings it back',
         'chan.add.title': 'Add channel',
@@ -3249,7 +3255,7 @@ window.__ModuleLoader__.load({
       doubao: { status: true },
       codearts: { claim: true, status: true },
       buddy: { claim: true, status: true },
-      workbuddy: {},
+      workbuddy: { claim: true, status: true },
       lobsterai: { claim: true, status: true },
       qodercn: { claim: true, status: true },
       qoder: { claim: true, status: true },
@@ -4708,6 +4714,18 @@ function sameChannelTransport(left, right) {
               ? creditCapability.quota ? t('chan.credits.loaded').replace('{count}', String((balances ?? []).filter(row => Number.isFinite(row.balance?.total)).length)) : kilo(balancesTotal)
               : balances === undefined ? '…' : '—')) : null),
         h('div', { className: 'ofm_chanacts' },
+          channel.id === 'trae' ? h('button', {
+            type: 'button', className: 'ofm_btn', disabled: busy !== '' || !rpc, 'aria-busy': busy === 'traeDesktopImport' ? 'true' : undefined,
+            title: t('chan.trae.desktop.import'),
+            onClick: () => accountAction('traeDesktopImport', '', async () => {
+              const value = await rpc('trae.desktop.import', {}, 30_000)
+              const added = Number(value?.added ?? 0), updated = Number(value?.updated ?? 0)
+              setNotice(added + updated > 0
+                ? t('chan.trae.desktop.done').replace('{added}', String(added)).replace('{updated}', String(updated))
+                : t('chan.trae.desktop.none'))
+              if (added + updated > 0) { onChanged(); await loadAccounts(); await loadModels(); void loadBalances(true) }
+            }),
+          }, busy === 'traeDesktopImport' ? '…' : t('chan.trae.desktop.import')) : null,
           h('button', { type: 'button', className: 'ofm_btn', disabled: busy !== '' || !rpc, 'aria-busy': busy === 'add' ? 'true' : undefined, onClick: startLogin }, busy === 'add' ? '…' : t('chan.act.add')),
           accountsCount > 0 ? h('button', {
             type: 'button', className: 'ofm_btn ghost', disabled: busy !== '' || !rpc, 'aria-busy': busy === 'refreshAll' ? 'true' : undefined,
