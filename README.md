@@ -19,11 +19,13 @@ pnpm add dsh-get-it-for-free
 
 从 3.8.2 起，`/api/get-it-for-free` 下的路由由插件自己守门：先查 Host / Origin 是否同源回环，再校验页面从 `/handshake` 拿到的一次性进程内令牌。DSH 0.3 的宿主把 `/api` 整片按 `auth: required` 处理，凭据链一出错就回 503，设置页便显示「无法连接插件后端 / admission unavailable」；3.8.1 的 npm 包里还没有这个修法，装到新机器上就会撞上，升级到 3.8.2 即可。写入类请求（改设置、登录、退出等）仍会再走一遍宿主的凭据校验。
 
+3.8.3 这一版修了几处会中断会话的毛病：CodeArts 续期加了跨进程锁，豆包只列对话类模型，热重载后取凭据改从最新的插件实例取，DevEco Code 每个会话固定 Chat-Id。细节见下面「修过的坑」。
+
 ## 支持的渠道
 
 | 渠道 | 登录方式 | 备注 |
 | --- | --- | --- |
-| 华为云 CodeArts | 浏览器授权 / AK-SK | 积分制，按账号发现可用模型 |
+| 华为云 CodeArts | 浏览器授权 / AK-SK | 积分制，按账号发现可用模型；临时令牌到期前自动续期，续期带跨进程锁；凭据已失效的账号标红提示重新登录 |
 | 腾讯 CodeBuddy / WorkBuddy | 浏览器授权 / 桌面端已登录即可 | 免费档，含每日签到；WorkBuddy 国际版同样支持一键领取、自动签到，并可从本机 WorkBuddy AI 桌面端只读导入登录态 |
 | Qoder（国际 / 国内） | 浏览器授权 | 两版都有一键领取；每日活动 10:00 刷新，国际版走 qoder.com |
 | TRAE | 设备码 / 浏览器授权 / 桌面端已登录即可 | 含签到；可从本机桌面端只读导入并优先按桌面端方式续期 |
@@ -34,8 +36,8 @@ pnpm add dsh-get-it-for-free
 | ZCode | 浏览器授权 | — |
 | Loomy（讯飞） | 微信扫码 | 模型带倍率，只消耗临时积分池 |
 | MiMo（小米） | 桌面端已登录即可 | 复用桌面端 cookie，额度按天重置 |
-| 豆包工作（字节） | 粘 cookie 或自动抓 | 活动制签到，免费号可能没有签到任务 |
-| DevEco Code（华为 CodeGenie） | 浏览器授权（本机回环回调） | 需中国区账号；模型目录由云端下发，含 GLM / DeepSeek；上游不提供余额查询，卡片不显示剩余额度 |
+| 豆包工作（字节） | 粘 cookie 或自动抓 | 活动制签到，免费号可能没有签到任务；只列对话类模型，「工作任务」通道的模型（含 `person-*`）不进选择器 |
+| DevEco Code（华为 CodeGenie） | 浏览器授权（本机回环回调） | 需中国区账号；模型目录由云端下发，含 GLM / DeepSeek；上游不提供余额查询，卡片不显示剩余额度；同一会话固定 Chat-Id |
 
 另有聚合渠道：你自己填 key 的 76 家上游（`src/providers/registry.json`）。以及 EAC 车道，走宿主侧的 co-paid 凭据，没凭据就不出现。
 
@@ -95,6 +97,8 @@ Qoder 报「领取未成功，status=BLOCKED」不一定是真失败。它有时
 
 签到是活动制的：先 `/alice/user/launch` 认出当前账号的活动组，再拉活动详情（`pc_incentive_task_mvp_v3`）找 `daily_checkin`。找不到就说「这个账号当前没有签到任务」，很多免费号今天确实没有，这不是失败。找到了提交一次 `landing/checkin`，按 0/2/4 秒回查详情，只有详情里写着「今天已签」才算成功，回执成功但详情没更新时显示「待确认」。上游要求客户端运行时生成风控参数时直接说「需客户端手点」，不伪造那几个字段。
 
+模型目录里标着「工作任务」通道的条目不进选择器：`default_mode` 为 `3`、或 `conversation_mode_list` 里没有 `chat` 的（包括全部 `person-*` 第三方模型）都算这类。它们的执行运行时在豆包客户端进程里，外部客户端用对话模式发过去必回 `710020702 system error`。插件发请求一律用对话模式；会话里如果还指着这类模型，会直接提示改选「快速」「专家」等对话模型。
+
 ## DevEco Code
 
 华为 CodeGenie 的模型通道，走 `cn.devecostudio.huawei.com` 的 OpenAI 兼容 `/sse/codeGenie/maas/v2/chat/completions`。点卡片上的「登录」会打开华为授权页，授权后浏览器跳回本机的回环回调（端口在 10101 / 34567 起的几个里挑空闲的），插件当场换到长期令牌，再拿它换 30 分钟有效的 access token。账号必须是大陆区，插件在发请求前先说明白。账号资料里的实名标记不拿来拦请求：实测未实名（`realName:false`）的账号照样能正常出话。
@@ -106,6 +110,8 @@ Qoder 报「领取未成功，status=BLOCKED」不一定是真失败。它有时
 登录态存在 `~/.dsh/get-it-for-free/deveco.json`，权限 0600；access token 只在内存里，进程重启会静默用长期令牌续回来。
 
 这条通道没有余额或额度查询接口（接口清单里只有聊天、模型目录、退出排队位和令牌校验四类），所以卡片上不出现「剩余额度」那一项，也不会显示「未返回余额数据」。
+
+同一个 DSH 会话在上游算同一个会话：插件按会话 id 固定一组 `Session-Id` / `Chat-Id`（拿不到会话 id 时退到首条用户消息），落盘在 `~/.dsh/get-it-for-free/deveco-sessions.json`，热重载和重启后继续沿用，每轮只换任务 id。以前每轮都随机生成 Chat-Id，上游把它算成新会话，工具调用轮数一多就撞上 `UserSessionLimitExceeded`（`New session request rate exceeded…`，HTTP 200 的包体里 `error.code` 是 `"403"`）。现在这个失败归为限流（`RATE_LIMIT`），附中文说明与原文，不再显示成 `code UNKNOWN`。
 
 ## CodeBuddy CLI
 
@@ -130,6 +136,14 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 `/v1/models`、`/v1/chat/completions`、`/v1/responses` 三条路由都在，任何认 OpenAI 协议的客户端都能直接用。卡上有「复制 base_url + Key」和一个「自检」，当场验证端口通不通、错 key 会不会被挡。开关关着时不监听 8326，key 照样能看能复制。
 
 ## 修过的坑
+
+DevEco Code 报 `New session request rate exceeded. Please retry later or set up a custom model.`：上游按 `(Session-Id, Chat-Id)` 认一个新会话，以前每轮都重新生成随机 Chat-Id，几轮工具调用就被记成连开新会话，撞上 `UserSessionLimitExceeded`。现在每个 DSH 会话固定一组 `Session-Id` / `Chat-Id` 并落盘，热重载、重启后沿用；这类失败归为 `RATE_LIMIT`，给出中文说明与原文，不再以 `code UNKNOWN` 的英文原文抛到界面上。详见上面「DevEco Code」一节。
+
+豆包报 `710020702 system error`：上游目录里 `default_mode` 为 `3` 或 `conversation_mode_list` 不含 `chat` 的模型（含全部 `person-*`）走的是「工作任务」通道，要靠豆包客户端进程里的执行运行时，外部客户端进不去；旧版只按模型名是否以「工作任务」开头判断，把 `person-*` 当成对话模型发了出去。现在这类模型不进选择器，会话里若还指着它会直接提示改选「快速 / 专家」等对话类模型；发往豆包的请求固定为对话模式，不再发任务模式。
+
+CodeArts 续期偶发把一个好账号打成失效：定时续期、手动续期和命令行脚本可能同时拿同一份一次性 `refresh_token` 去换新令牌，后到的请求收到 `STS5.1806`（refresh_token 已被用过），旧逻辑直接判死。现在续期用一把跨进程文件锁，锁内先重读磁盘，别的进程已换好就直接采用；仍被拒且重读无果才标「需重新登录」，网络错误只算可重试、不判死。失效账号不再反复请求上游，卡片上显示红色的「授权已失效，需重新登录」。命令行脚本 `scripts/codearts-refresh.mjs` 共用同一把锁与同一套判断。
+
+CodeBuddy 等渠道在插件热重载后报 `cannot get required service "credentials" in inactive context`：插件包里的认证器、账号池和各适配器长期持有旧的 Cordis 上下文，热重载后旧上下文失活，再取 `ctx.credentials` 就报这句。现在凭据统一从最新的插件实例上下文取，取不到时短暂退避重试；旧上下文只在仍可用时兜底，全部失活时抛出「插件正在重载，请稍后重试」的中文提示并保留原始错误。备份导出 / 导入同样走这条取法。
 
 Qoder 的模型表把最新旗舰一直标成旧名，还留着已经下架的预览版，所以点「刷新模型」永远刷不出正式版。现在兜底表把 `qmodel_latest` 正名为 Qwen4-Max、按官方倍率 0.4 计，并删掉了预览版那一条。
 

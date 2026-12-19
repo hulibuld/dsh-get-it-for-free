@@ -26,11 +26,14 @@ import { createSession } from './session.js'
 import {
   clearCredential,
   disabledModelSet,
+  conversationKey,
+  readConversationMap,
   readCredential,
+  rememberConversation,
   writeCredential,
 } from './store.js'
 import { toChatMessages, toToolDefs } from '../messages.js'
-import { readSse } from '../http.js'
+import { CODE, UpstreamError, classifyFailure, readSse } from '../http.js'
 import { createChannel } from '../channel.js'
 import { finishReason, readStream } from '../stream.js'
 
@@ -60,6 +63,36 @@ function randomId(length = 32) {
   let out = ''
   for (const byte of bytes) out += byte.toString(16).padStart(2, '0')
   return out.slice(0, length)
+}
+
+// 上游把「新会话创建」按 (Session-Id, Chat-Id) 计数；每轮都发随机 Chat-Id 会被当成
+// 每轮新开会话，几轮之后就会收到 UserSessionLimitExceeded / New session request rate
+// exceeded。按 DSH 会话固定同一组 id，并落盘跨热重载复用。
+function pinnedIds(options, env) {
+  const key = conversationKey(options?.sessionId ?? options?.conversationId, options?.messages)
+  const map = readConversationMap(env)
+  const known = map.get(key)
+  if (known !== undefined && known.chatId !== '') {
+    return { sessionId: affinityOf(key) || known.sessionId, chatId: known.chatId, taskId: randomId(32), key }
+  }
+  const chatId = randomId(32)
+  map.set(key, { chatId, sessionId: affinityOf(key), at: Date.now() })
+  rememberConversation(map, key, map.get(key), env)
+  return { sessionId: affinityOf(key), chatId, taskId: randomId(32), key }
+}
+
+// 把已经归类的上游失败翻成宿主认的 finish 事件；直接抛 Error 会被宿主显示成
+// code UNKNOWN 的原文，既看不出是限流，也不会触发任何退避或换路。
+function failureOf(error) {
+  if (error instanceof UpstreamError && typeof error.code === 'string' && error.code !== '') {
+    let message = error.message
+    if (error.type === 'UserSessionLimitExceeded' || /new session request rate exceeded/i.test(message)) {
+      message = `DevEco Code 新会话配额暂时用满（UserSessionLimitExceeded，上游 403）：上游按会话限流，请稍等几分钟再发。` +
+        `本插件已为当前会话固定 Chat-Id，继续在同一会话里发即可，不用新开会话或换模型。原文：${error.message}`
+    }
+    return { message, code: error.code }
+  }
+  return { message: `DevEco Code 上游报错：${String(error?.message ?? error)}`, code: CODE.transport }
 }
 
 // 上游把 Session-Id 当标识符：只收 32 位以内的十六进制，超长要压成定长摘要。
@@ -184,11 +217,7 @@ export function createDeveco({ logger = console, onTopology = () => {}, env = pr
     if (account === null) throw new Error('DevEco Code 还没登录：点卡片上的「登录」完成一次华为授权')
     assertUsable(account)
 
-    const ids = {
-      sessionId: affinityOf(options?.sessionId ?? options?.conversationId ?? '') || randomId(32),
-      chatId: randomId(32),
-      taskId: randomId(32),
-    }
+    const ids = pinnedIds(options, env)
     const entry = entryOf(modelId)
     const declared = {
       textOnly: entry === null ? false : textOnlyOf(entry),
@@ -283,7 +312,12 @@ export function createDeveco({ logger = console, onTopology = () => {}, env = pr
           }
         }
         if (!response.ok) {
-          channel.push(new Error(`DevEco Code 返回 HTTP ${response.status}：${await errorDetail(response)}`))
+          const detail = await errorDetail(response)
+          const failure = classifyFailure(response.status, { error: { message: detail, code: String(response.status), type: '' } })
+          if (!(failure.type === 'UserSessionLimitExceeded' || /new session request rate exceeded/i.test(detail))) {
+            failure.message = `DevEco Code 返回 HTTP ${response.status}：${detail}`
+          }
+          channel.push(failure)
           return
         }
         if (response.body === null) {
@@ -302,13 +336,7 @@ export function createDeveco({ logger = console, onTopology = () => {}, env = pr
       } catch (error) {
         if (signal?.aborted === true) channel.push(undefined)
         else if (error?.name === 'AbortError') channel.push(new Error('DevEco Code 上游超过 120 秒没有新数据，已断开'))
-        else if (error instanceof Error && typeof error.code === 'string' && error.code !== '') {
-          // 已经被归过类的上游失败（配额、限流、区域、超长…）：原样交给宿主，
-          // 它认得这些 code，自己会决定要不要重试、要不要换模型。
-          channel.push(error)
-        } else {
-          channel.push(new Error(`DevEco Code 上游报错：${String(error?.message ?? error)}`))
-        }
+        else channel.push(error)
       } finally {
         void finish()
       }
@@ -318,6 +346,10 @@ export function createDeveco({ logger = console, onTopology = () => {}, env = pr
       const outcome = yield* readStream(channel.read(), 'chat', new Map(), () => Date.now(), {})
       if (outcome.sawUsage === true) yield { type: 'usage', usage: outcome.usage }
       yield { type: 'finish', reason: outcome.brokenToolCall === true ? { kind: 'max-tokens' } : finishReason(outcome.finish) }
+    } catch (error) {
+      // 宿主只认 finish.reason.kind='error' + failure{message,code}；把 Error 直接抛出
+      // 会被显示成 code UNKNOWN 的原文，限流/配额也就不会触发退避或换路。
+      yield { type: 'finish', reason: { kind: 'error', failure: failureOf(error) } }
     } finally {
       await finish()
     }

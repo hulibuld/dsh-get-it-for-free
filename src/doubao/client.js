@@ -251,8 +251,11 @@ function readModelItem(item) {
   return {
     id: key,
     name,
-// 2026-11-30 实测：本机这份目录 12 个模型**全部**是 `default_mode: '3'`
-    isTaskMode: name.startsWith('工作任务'),
+// 对话入口只能跑对话模式（agent_mode=2）。上游目录里 default_mode==='3' 或
+// conversation_mode_list 不含 'chat' 的条目（含 person-* 第三方模型）都是「工作任务」
+// 通道；外部客户端没有 tool_local 运行时，发过去必回 710020702 system error。
+    isTaskMode: isTaskOnlyModel(item, name),
+    defaultMode: typeof item?.default_mode === 'string' ? item.default_mode : '',
     ratio: ratioTag ? `${ratioTag[1]}x` : '',
     tags,
     contextWindow: Number(item?.model_extra_params?.total_window_size) || 0,
@@ -260,6 +263,14 @@ function readModelItem(item) {
       ? optionList.map(option => ({ level: option?.level, name: String(option?.name ?? '') }))
       : [],
   }
+}
+
+export function isTaskOnlyModel(item, name = '') {
+  if (name.startsWith('工作任务')) return true
+  if (String(item?.default_mode ?? '') === '3') return true
+  const modes = item?.conversation_mode_list
+  if (Array.isArray(modes) && modes.length > 0 && !modes.includes('chat')) return true
+  return false
 }
 
 export async function fetchModels(cookieHeader, { botId = '7338286299411103781', ...options } = {}) {

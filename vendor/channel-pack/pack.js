@@ -1,4 +1,8 @@
 import { createRequire as __ofmCreateRequire } from 'node:module'
+import { readFile as readFileCodeArtsLock, writeFile as writeFileCodeArtsLock, unlink as unlinkCodeArtsLock, mkdir as mkdirCodeArtsLock, link as linkCodeArtsLock, rename as renameCodeArtsLock, stat as statCodeArtsLock } from "node:fs/promises";
+import { randomBytes as randomBytesCodeArtsLock } from "node:crypto";
+import { homedir as homedirCodeArtsLock } from "node:os";
+import { join as joinCodeArtsLock, dirname as dirnameCodeArtsLock } from "node:path";
 const require = __ofmCreateRequire(import.meta.url)
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -27699,6 +27703,13 @@ async function requestToken(body, keyPair, fetcher = fetch) {
     if (data?.error === "invalid_grant" || errorCode.includes("ExpiredRefreshToken")) {
       throw new RefreshTokenExpiredError(message2);
     }
+    if (errorCode === "STS5.1806" || /has been used|invalid refresh token/i.test(String(data?.error_msg ?? ""))) {
+      const used = new Error(message2);
+      used.tokenUsed = true;
+      used.status = response.status;
+      used.code = errorCode || "STS5.1806";
+      throw used;
+    }
     throw new Error(message2);
   }
   return data;
@@ -28136,6 +28147,55 @@ import { join } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
 
 // vendor/channel-pack/src/settings-compat.ts
+const PACK_RUNTIME_KEY = Symbol.for("get-it-for-free.pack-runtime");
+function isInactiveContextError(error) {
+  if (!error) return false;
+  if (error.code === "INACTIVE_EFFECT") return true;
+  return /inactive context/i.test(String(error && error.message ? error.message : error));
+}
+function packRuntime() { try { return globalThis[PACK_RUNTIME_KEY] ?? void 0; } catch { return void 0; } }
+function markPackRuntime(ctx) {
+  let creds;
+  try { creds = ctx && ctx.credentials; } catch {}
+  const runtime = { ctx, creds, at: Date.now() };
+  try { globalThis[PACK_RUNTIME_KEY] = runtime; } catch {}
+  return runtime;
+}
+function clearPackRuntime(runtime) {
+  try { if (globalThis[PACK_RUNTIME_KEY] === runtime) globalThis[PACK_RUNTIME_KEY] = void 0; } catch {}
+}
+function liveCredentials(fallbackCtx) {
+  const call = async (op, args) => {
+    let lastError;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const rt = packRuntime();
+      const candidates = [];
+      const pushCtx = (c) => {
+        if (!c) return;
+        try { const creds = c.credentials; if (creds && !candidates.includes(creds)) candidates.push(creds); } catch (error) { if (isInactiveContextError(error)) lastError = error; else throw error; }
+      };
+      pushCtx(rt && rt.ctx);
+      if (rt && rt.creds && !candidates.includes(rt.creds)) candidates.push(rt.creds);
+      pushCtx(fallbackCtx);
+      for (const creds of candidates) {
+        try {
+          const fn = creds && creds[op];
+          if (typeof fn !== "function") continue;
+          return await fn.apply(creds, args);
+        } catch (error) {
+          if (isInactiveContextError(error)) { lastError = error; continue; }
+          throw error;
+        }
+      }
+      if (attempt < 11) await new Promise((resolve) => { setTimeout(resolve, 120 + attempt * 80); });
+    }
+    const wrapped = new Error("channel-pack: 插件上下文正在切换，凭据服务暂不可用，请稍后重试");
+    wrapped.code = "PLUGIN_RELOADING";
+    wrapped.cause = lastError;
+    throw wrapped;
+  };
+  return { resolve: (ref) => call("resolve", [ref]), set: (ref, value) => call("set", [ref, value]), describe: (ref) => call("describe", [ref]), unset: (ref) => call("unset", [ref]) };
+}
 function readService(ctx, key) {
   const get = ctx?.get;
   if (typeof get !== "function") return void 0;
@@ -28724,7 +28784,7 @@ var AccountPool = class {
     for (const entry of filtered) {
       const status = { ...entry };
       try {
-        const info = await this.ctx.credentials.describe(credentialRef(entry.credentialRef));
+        const info = await liveCredentials(this.ctx).describe(credentialRef(entry.credentialRef));
         status.source = info.source;
       } catch {
       }
@@ -28741,7 +28801,7 @@ var AccountPool = class {
       if (entry.provider !== product.id) continue;
       let domain = "";
       try {
-        const resolved = await this.ctx.credentials.resolve(credentialRef(entry.credentialRef));
+        const resolved = await liveCredentials(this.ctx).resolve(credentialRef(entry.credentialRef));
         if (resolved === void 0) continue;
         const parsed = JSON.parse(resolved.value);
         domain = typeof parsed.domain === "string" ? parsed.domain : "";
@@ -28772,7 +28832,7 @@ var AccountPool = class {
     const entry = this.readAccounts().find((a) => a.id === id);
     if (!entry) return;
     try {
-      await this.ctx.credentials.unset(credentialRef(entry.credentialRef));
+      await liveCredentials(this.ctx).unset(credentialRef(entry.credentialRef));
     } catch {
     }
     await this.writeAccounts(this.readAccounts().filter((a) => a.id !== id));
@@ -28817,7 +28877,7 @@ var AccountPool = class {
   }
   async resolveCredentialByRef(refName) {
     try {
-      const resolved = await this.ctx.credentials.resolve(credentialRef(refName));
+      const resolved = await liveCredentials(this.ctx).resolve(credentialRef(refName));
       if (!resolved) return void 0;
       const parsed = JSON.parse(resolved.value);
       return typeof parsed === "object" && parsed !== null ? parsed : void 0;
@@ -28901,12 +28961,18 @@ var AccountPool = class {
     return earliest;
   }
   async getAvailableAccount(provider, modelId, excludeAccountIds) {
-    const candidates = this.readAccounts().filter((a) => a.provider === provider && a.enabled && a.dead !== true).filter((a) => excludeAccountIds === void 0 || !excludeAccountIds.has(a.id)).filter((a) => {
+    let candidates = this.readAccounts().filter((a) => a.provider === provider && a.enabled && a.dead !== true && a.needsRelogin !== true).filter((a) => excludeAccountIds === void 0 || !excludeAccountIds.has(a.id)).filter((a) => {
       if (modelId.length === 0) return true;
       if (!a.modelRateLimits) return true;
       const resetAt = a.modelRateLimits[modelId];
       return resetAt === void 0 || resetAt === 0 || Date.now() >= resetAt;
     });
+    // CodeArts 临时令牌 2 小时到期；已过期的账号不应再被路由，哪怕它还没被标死（等下一轮续期或用户重登）。
+    if (provider === "codearts") {
+      const fresh = candidates.filter((a) => typeof a.expiresAt !== "number" || a.expiresAt <= 0 || a.expiresAt > Date.now());
+      if (fresh.length > 0) candidates = fresh;
+      else this.ctx.logger?.warn?.("[channel-pack] codearts 所有可用账号的临时令牌都已过期，需等待续期或重新登录");
+    }
     if (candidates.length === 0) return null;
     const usageOf = (entry) => {
       const used = ledgerUsageForAccount(entry.id, 7);
@@ -28920,7 +28986,7 @@ var AccountPool = class {
     for (const entry of ranked) {
       let resolved;
       try {
-        resolved = await this.ctx.credentials.resolve(credentialRef(entry.credentialRef));
+        resolved = await liveCredentials(this.ctx).resolve(credentialRef(entry.credentialRef));
       } catch (error) {
         failures.push(`${entry.id}: \u8BFB\u53D6\u51ED\u636E\u5931\u8D25 (${String(error)})`);
         continue;
@@ -33018,7 +33084,9 @@ async function markAccountDead(pool, provider, accountId, reason) {
     await pool.updateAccount(accountId, {
       dead: true,
       deadReason: String(reason).slice(0, 160),
-      refreshable: false
+      refreshable: false,
+      needsRelogin: true,
+      needsReloginAt: Date.now()
     });
     console.warn(`[${provider}] 账号 ${accountId} 登录态已失效，已标记为需重新登录：${String(reason).slice(0, 160)}`);
   } catch {
@@ -33028,8 +33096,8 @@ async function clearAccountDead(pool, accountId) {
   if (pool === void 0 || typeof accountId !== "string" || accountId.length === 0) return;
   try {
     const entry = pool.findAccount(accountId);
-    if (entry === void 0 || entry.dead !== true) return;
-    await pool.updateAccount(accountId, { dead: false, deadReason: "" });
+    if (entry === void 0 || (entry.dead !== true && entry.needsRelogin !== true)) return;
+    await pool.updateAccount(accountId, { dead: false, deadReason: "", needsRelogin: false, needsReloginAt: 0 });
   } catch {
   }
 }
@@ -38446,7 +38514,7 @@ async function syncTraeDesktopLogins(ctx, pool, explicitDirs = []) {
   }
   const byUid = new Map();
   for (const entry of existing) {
-    const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef)).catch(() => void 0);
+    const resolved = await liveCredentials(ctx).resolve(credentialRef13(entry.credentialRef)).catch(() => void 0);
     if (!resolved) continue;
     try {
       const credential = JSON.parse(resolved.value);
@@ -38466,7 +38534,7 @@ async function syncTraeDesktopLogins(ctx, pool, explicitDirs = []) {
         skipped += 1;
         continue;
       }
-      await ctx.credentials.set(credentialRef13(current.entry.credentialRef), JSON.stringify(traeDesktopCredentialFields(login)));
+      await liveCredentials(ctx).set(credentialRef13(current.entry.credentialRef), JSON.stringify(traeDesktopCredentialFields(login)));
       await pool.updateAccount(current.entry.id, {
         nickname: traeDisplayNickname(login.credential, current.entry.id),
         expiresAt: login.expiresAt,
@@ -38479,7 +38547,7 @@ async function syncTraeDesktopLogins(ctx, pool, explicitDirs = []) {
     }
     const id = `${TRAE.id}-${shortId()}`;
     const refName = `${TRAE.id.toUpperCase()}_ACCOUNT_${shortId().toUpperCase()}`;
-    await ctx.credentials.set(credentialRef13(refName), JSON.stringify(traeDesktopCredentialFields(login)));
+    await liveCredentials(ctx).set(credentialRef13(refName), JSON.stringify(traeDesktopCredentialFields(login)));
     await pool.addAccount({
       id,
       provider: TRAE.id,
@@ -38543,7 +38611,7 @@ async function syncWorkbuddyDesktopLogins(ctx, pool) {
   }
   const byUid = new Map();
   for (const entry of existing) {
-    const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef)).catch(() => void 0);
+    const resolved = await liveCredentials(ctx).resolve(credentialRef13(entry.credentialRef)).catch(() => void 0);
     if (!resolved) continue;
     try {
       const credential = JSON.parse(resolved.value);
@@ -38559,7 +38627,7 @@ async function syncWorkbuddyDesktopLogins(ctx, pool) {
     if (login.expiresAt <= currentExpiresAt && workbuddyJwtIssuedAtMs(login.accessToken) <= currentIssuedAt) {
       return { added: 0, updated: 0, skipped: 1, accounts: [] };
     }
-    await ctx.credentials.set(credentialRef13(current.entry.credentialRef), JSON.stringify(workbuddyDesktopCredentialFields(login)));
+    await liveCredentials(ctx).set(credentialRef13(current.entry.credentialRef), JSON.stringify(workbuddyDesktopCredentialFields(login)));
     await pool.updateAccount(current.entry.id, {
       nickname: login.nickname || login.email || current.entry.id,
       expiresAt: login.expiresAt,
@@ -38569,7 +38637,7 @@ async function syncWorkbuddyDesktopLogins(ctx, pool) {
   }
   const id = `${WORKBUDDY.id}-${shortId()}`;
   const refName = `${WORKBUDDY.id.toUpperCase()}_ACCOUNT_${shortId().toUpperCase()}`;
-  await ctx.credentials.set(credentialRef13(refName), JSON.stringify(workbuddyDesktopCredentialFields(login)));
+  await liveCredentials(ctx).set(credentialRef13(refName), JSON.stringify(workbuddyDesktopCredentialFields(login)));
   await pool.addAccount({
     id,
     provider: WORKBUDDY.id,
@@ -42487,6 +42555,101 @@ function parseCredential(value) {
     return void 0;
   }
 }
+const CODEARTS_LOCK_STALE_MS = 90000;
+const CODEARTS_LOCK_WAIT_MS = 8000;
+const CODEARTS_LOCK_POLL_MS = 50;
+const CODEARTS_LOCK_RENEW_MS = 20000;
+const CODEARTS_LOCK_UNREADABLE_GRACE_MS = 1500;
+function codeArtsLockDirOf(ctx, options = {}) {
+  if (typeof options.lockDir === "string" && options.lockDir.length > 0) return options.lockDir;
+  const base = process.env.DSH_HOME && process.env.DSH_HOME.trim() !== "" ? process.env.DSH_HOME.trim() : joinCodeArtsLock(homedirCodeArtsLock(), ".dsh");
+  return joinCodeArtsLock(base, "channel-pack", "locks");
+}
+function codeArtsLockFile(lockDir, refName) {
+  const safe = String(refName ?? "default").replace(/[^A-Za-z0-9_.-]/g, "_");
+  return joinCodeArtsLock(lockDir, "codearts-" + safe + ".lock");
+}
+function codeArtsLockPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  if (process.platform === "win32") return true;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+async function codeArtsReadLockFile(lockPath) {
+  try {
+    const parsed = JSON.parse(await readFileCodeArtsLock(lockPath, "utf8"));
+    if (typeof parsed?.pid === "number" && typeof parsed?.at === "number") return parsed;
+  } catch {}
+  return void 0;
+}
+function codeArtsLockSleep(ms) { return new Promise((resolve) => { setTimeout(resolve, ms); }); }
+async function codeArtsAcquireLock(lockPath, waitMs = CODEARTS_LOCK_WAIT_MS) {
+  try { await mkdirCodeArtsLock(dirnameCodeArtsLock(lockPath), { recursive: true }); } catch {}
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const payload = { pid: process.pid, at: Date.now(), nonce: randomBytesCodeArtsLock(8).toString("hex") };
+    // 原子发布：内容先完整写进同目录临时文件，再用 link 挂成锁文件；
+    // 读者从第一刻起看到的都是完整 JSON，不会出现「文件在、内容空」被误删锁的窗口。
+    const temp = lockPath + "." + process.pid + "." + payload.nonce + ".tmp";
+    try {
+      await writeFileCodeArtsLock(temp, JSON.stringify(payload), { mode: 0o600, flag: "wx" });
+      await linkCodeArtsLock(temp, lockPath);
+      await unlinkCodeArtsLock(temp).catch(() => {});
+      let released = false;
+      const renew = setInterval(() => {
+        if (released) return;
+        void (async () => {
+          const current = await codeArtsReadLockFile(lockPath);
+          if (current === void 0 || current.pid !== payload.pid || current.nonce !== payload.nonce) { clearInterval(renew); return; }
+          payload.at = Date.now();
+          const tmp = lockPath + "." + payload.pid + "." + payload.nonce + ".renew";
+          try {
+            await writeFileCodeArtsLock(tmp, JSON.stringify(payload), { mode: 0o600 });
+            await renameCodeArtsLock(tmp, lockPath);
+          } catch { await unlinkCodeArtsLock(tmp).catch(() => {}); }
+        })();
+      }, CODEARTS_LOCK_RENEW_MS);
+      renew.unref?.();
+      return async () => {
+        if (released) return;
+        released = true;
+        clearInterval(renew);
+        const now = await codeArtsReadLockFile(lockPath);
+        if (now !== void 0 && (now.pid !== payload.pid || now.nonce !== payload.nonce)) return;
+        try { await unlinkCodeArtsLock(lockPath); } catch {}
+      };
+    } catch (error) {
+      await unlinkCodeArtsLock(temp).catch(() => {});
+      if (error?.code !== "EEXIST") return void 0;
+    }
+    const held = await codeArtsReadLockFile(lockPath);
+    if (held === void 0) {
+      // 读不出内容：可能磁盘慢或别的写入方留下的半截文件；宽限期内只等待不删。
+      let age = Infinity;
+      try { age = Date.now() - (await statCodeArtsLock(lockPath)).mtimeMs; } catch { age = Infinity; }
+      if (age >= CODEARTS_LOCK_UNREADABLE_GRACE_MS) { try { await unlinkCodeArtsLock(lockPath); } catch {} continue; }
+      if (Date.now() >= deadline) return void 0;
+      await codeArtsLockSleep(CODEARTS_LOCK_POLL_MS + Math.floor(Math.random() * CODEARTS_LOCK_POLL_MS));
+      continue;
+    }
+    if (Date.now() - held.at > CODEARTS_LOCK_STALE_MS || !codeArtsLockPidAlive(held.pid)) {
+      const again = await codeArtsReadLockFile(lockPath);
+      if (again !== void 0 && again.pid === held.pid && again.at === held.at && again.nonce === held.nonce) {
+        try { await unlinkCodeArtsLock(lockPath); } catch {}
+      }
+      continue;
+    }
+    if (Date.now() >= deadline) return void 0;
+    await codeArtsLockSleep(CODEARTS_LOCK_POLL_MS + Math.floor(Math.random() * CODEARTS_LOCK_POLL_MS));
+  }
+}
+async function codeArtsMarkNeedsRelogin(pool, accountId, reason, ctx) {
+  if (pool === void 0 || !accountId) return;
+  try {
+    await pool.updateAccount(accountId, { dead: true, deadReason: String(reason).slice(0, 160), refreshable: false, needsRelogin: true, needsReloginAt: Date.now() });
+    ctx?.logger?.warn?.("[codearts] 账号 " + accountId + " 已标记为需重新登录：" + String(reason).slice(0, 160));
+  } catch {}
+}
 var CodeArtsAuth = class extends Service {
   active = true;
   fetchImpl = directFetch;
@@ -42495,6 +42658,7 @@ var CodeArtsAuth = class extends Service {
   constructor(ctx, options = {}) {
     super(ctx, "codeartsAuth");
     if (options.fetcher) this.fetchImpl = options.fetcher;
+    this.lockDir = codeArtsLockDirOf(ctx, options);
   }
   queueFor(refName) {
     let queue = this.refreshQueues.get(refName);
@@ -42505,7 +42669,7 @@ var CodeArtsAuth = class extends Service {
     return queue;
   }
   async readCredential(refName) {
-    const resolved = await this.ctx.credentials.resolve(credentialRef2(refName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef2(refName));
     if (!resolved) return void 0;
     return parseCredential(resolved.value);
   }
@@ -42528,7 +42692,7 @@ var CodeArtsAuth = class extends Service {
   async persistLogin(flow, options = {}) {
     const refName = options.refName ?? CODEARTS_CREDENTIAL_REF;
     const ref = credentialRef2(refName);
-    await this.ctx.credentials.set(ref, flow.access);
+    await liveCredentials(this.ctx).set(ref, flow.access);
     if (options.pool) {
       void this.refreshModels(options.pool).catch(() => {
       });
@@ -42556,43 +42720,136 @@ var CodeArtsAuth = class extends Service {
     };
   }
   async refreshAccountCredential(refName, pool, accountId, options = {}) {
+    if (!this.active) return;
     await this.queueFor(refName).run(async () => {
+      if (!this.active) return;
       const ref = credentialRef2(refName);
-      const credential = await this.readCredential(refName);
-      if (credential === void 0) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
-      if (!isCodeArtsRefreshable(credential)) throw new Error("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
-      if (options.force !== true && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(credential))) {
-        await syncAccountExpiry({
-          pool,
-          provider: "codearts",
-          credential,
-          accessors: CODEARTS_EXPIRY_ACCESSORS,
-          accountId,
-          tag: "[codearts]",
-          warn: (message2) => this.ctx.logger?.warn?.(message2)
-        });
+      const initial = await this.readCredential(refName);
+      if (initial === void 0) throw new Error("凭证未配置");
+      const entryBefore = pool?.findAccount?.(accountId);
+      if (entryBefore !== void 0 && (entryBefore.needsRelogin === true || entryBefore.dead === true)) {
+        const stale = new Error("账号登录态已失效，请重新登录这个账号（不再消耗 refresh_token）");
+        stale.code = "RELOGIN_REQUIRED";
+        stale.needsRelogin = true;
+        throw stale;
+      }
+      if (!isCodeArtsRefreshable(initial)) {
+        if (pool !== void 0 && accountId) await codeArtsMarkNeedsRelogin(pool, accountId, "无 refresh_token，需重新登录", this.ctx);
+        throw new Error("无 refresh_token，请重新登录");
+      }
+      if (options.force !== true && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(initial))) {
+        if (pool !== void 0 && accountId) {
+          await syncAccountExpiry({
+            pool,
+            provider: "codearts",
+            credential: initial,
+            accessors: CODEARTS_EXPIRY_ACCESSORS,
+            accountId,
+            tag: "[codearts]",
+            warn: (message2) => this.ctx.logger?.warn?.(message2)
+          });
+        }
         return;
       }
-      const refreshed = await this.refreshCredential(credential);
-      await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
-      await syncAccountExpiry({
-        pool,
-        provider: "codearts",
-        credential: refreshed,
-        accessors: CODEARTS_EXPIRY_ACCESSORS,
-        accountId,
-        tag: "[codearts]",
-        warn: (message2) => this.ctx.logger?.warn?.(message2)
-      });
+      const release = await codeArtsAcquireLock(codeArtsLockFile(this.lockDir, refName));
+      if (release === void 0) {
+        this.ctx.logger?.info?.("[codearts] 账号 " + (accountId ?? refName) + " 续期跳过：另一个写入方正持有续期锁，本轮不消耗 refresh_token");
+        return;
+      }
+      try {
+        const latest = (await this.readCredential(refName)) ?? initial;
+        if (!isCodeArtsRefreshable(latest)) {
+          if (pool !== void 0 && accountId) await codeArtsMarkNeedsRelogin(pool, accountId, "无 refresh_token，需重新登录", this.ctx);
+          throw new Error("无 refresh_token，请重新登录");
+        }
+        if (!this.sameCredential(latest, initial)) {
+          if (pool !== void 0 && accountId) {
+            await clearAccountDead(pool, accountId);
+            await syncAccountExpiry({
+              pool,
+              provider: "codearts",
+              credential: latest,
+              accessors: CODEARTS_EXPIRY_ACCESSORS,
+              accountId,
+              tag: "[codearts]",
+              warn: (message2) => this.ctx.logger?.warn?.(message2)
+            });
+          }
+          return;
+        }
+        if (options.force !== true && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(latest))) {
+          if (pool !== void 0 && accountId) {
+            await syncAccountExpiry({
+              pool,
+              provider: "codearts",
+              credential: latest,
+              accessors: CODEARTS_EXPIRY_ACCESSORS,
+              accountId,
+              tag: "[codearts]",
+              warn: (message2) => this.ctx.logger?.warn?.(message2)
+            });
+          }
+          return;
+        }
+        let refreshed;
+        try {
+          refreshed = await this.refreshCredential(latest);
+        } catch (error) {
+          if (error?.tokenUsed) {
+            await codeArtsLockSleep(300);
+            const again = await this.readCredential(refName);
+            if (again !== void 0 && isCodeArtsRefreshable(again) && (again.refresh_token !== latest.refresh_token || again.security_token !== latest.security_token)) {
+              this.ctx.logger?.info?.("[codearts] 账号 " + (accountId ?? refName) + " 的旧 refresh_token 已被用掉，但磁盘已是别处刚写回的新凭据，采纳新值");
+              if (pool !== void 0 && accountId) {
+                await clearAccountDead(pool, accountId);
+                await syncAccountExpiry({
+                  pool,
+                  provider: "codearts",
+                  credential: again,
+                  accessors: CODEARTS_EXPIRY_ACCESSORS,
+                  accountId,
+                  tag: "[codearts]",
+                  warn: (message2) => this.ctx.logger?.warn?.(message2)
+                });
+              }
+              return;
+            }
+            if (pool !== void 0 && accountId) await codeArtsMarkNeedsRelogin(pool, accountId, "授权已失效（refresh_token 已被用掉，STS5.1806），需要重新登录", this.ctx);
+            const used = new Error("refresh_token 已被用掉（STS5.1806），授权已失效，请重新登录这个账号");
+            used.code = "RELOGIN_REQUIRED";
+            used.needsRelogin = true;
+            throw used;
+          }
+          if (error instanceof RefreshTokenExpiredError) {
+            if (pool !== void 0 && accountId) await codeArtsMarkNeedsRelogin(pool, accountId, error.message || "refresh_token 已失效，需要重新登录", this.ctx);
+            throw error;
+          }
+          throw error;
+        }
+        if (!this.active) return;
+        await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
+        if (pool !== void 0 && accountId) {
+          await clearAccountDead(pool, accountId);
+          await syncAccountExpiry({
+            pool,
+            provider: "codearts",
+            credential: refreshed,
+            accessors: CODEARTS_EXPIRY_ACCESSORS,
+            accountId,
+            tag: "[codearts]",
+            warn: (message2) => this.ctx.logger?.warn?.(message2)
+          });
+        }
+      } finally {
+        await release();
+      }
     });
   }
   async refreshCredentialUnderLock(refName, credential) {
     return await this.queueFor(refName).run(async () => {
-      const latest = await this.readCredential(refName) ?? credential;
+      const latest = (await this.readCredential(refName)) ?? credential;
       if (!this.sameCredential(latest, credential) && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(latest))) {
-        this.ctx.logger?.info?.(
-          `[codearts] \u51ED\u636E\u5DF2\u88AB\u4ED6\u5904\u7EED\u671F\uFF0C\u8DF3\u8FC7\u672C\u6B21\u7EED\u671F\u8BF7\u6C42\uFF08\u907F\u514D\u91CD\u590D\u6D88\u8D39 refresh_token\uFF09`
-        );
+        this.ctx.logger?.info?.("[codearts] 凭据已被他处续期，跳过本次续期请求（避免重复消费 refresh_token）");
         return latest;
       }
       return await this.refreshCredential(latest);
@@ -42603,7 +42860,7 @@ var CodeArtsAuth = class extends Service {
     const codeVerifier = credential.code_verifier;
     const dpopJwk = credential.dpop_private_key_jwk;
     if (!refreshToken2 || !codeVerifier || !dpopJwk) {
-      throw new Error("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
+      throw new Error("无 refresh_token，请重新登录");
     }
     const keyPair = keyPairFromStoredJwk(dpopJwk);
     const token = await exchangeRefreshToken(refreshToken2, codeVerifier, keyPair, this.fetchImpl);
@@ -42615,77 +42872,14 @@ var CodeArtsAuth = class extends Service {
     return refreshed;
   }
   async refreshAll(pool) {
+    if (!this.active) return;
     const accounts = await pool.listAccounts("codearts");
     for (const entry of accounts) {
-      const ref = credentialRef2(entry.credentialRef);
-      let credential;
+      if (entry.enabled === false || entry.dead === true || entry.needsRelogin === true) continue;
       try {
-        const resolved = await this.ctx.credentials.resolve(ref);
-        if (!resolved) {
-          if (entry.refreshable) await pool.updateAccount(entry.id, { refreshable: false });
-          continue;
-        }
-        credential = parseCredential(resolved.value);
-        if (credential === void 0 || !isCodeArtsRefreshable(credential)) {
-          if (entry.refreshable) await pool.updateAccount(entry.id, { refreshable: false });
-          continue;
-        }
-        if (!entry.refreshable) {
-          this.ctx.logger?.info?.(
-            `[codearts] \u8D26\u53F7 ${entry.id} \u7684\u51ED\u636E\u5177\u5907\u7EED\u671F\u6750\u6599\uFF0C\u672C\u8F6E\u6062\u590D\u81EA\u52A8\u7EED\u671F\uFF08\u6B64\u524D\u7684\u6807\u8BB0\u4E0E\u51ED\u636E\u4E0D\u7B26\uFF09`
-          );
-        }
-        await refreshAccountWithReconcile({
-          pool,
-          provider: "codearts",
-          tag: "[codearts]",
-          accountId: entry.id,
-          credential,
-          accessors: CODEARTS_EXPIRY_ACCESSORS,
-          current: entry,
-          refresh: (c) => this.refreshCredentialUnderLock(entry.credentialRef, c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
-          warn: (message2) => this.ctx.logger?.warn?.(message2),
-          info: (message2) => this.ctx.logger?.info?.(message2)
-        });
+        await this.refreshAccountCredential(entry.credentialRef, pool, entry.id, { force: false });
       } catch (error) {
-        if (error instanceof RefreshTokenExpiredError) {
-          const detail = error instanceof Error ? error.message : String(error);
-          const latest = await this.readCredential(entry.credentialRef).catch(() => void 0);
-          if (latest !== void 0 && isCodeArtsRefreshable(latest) && credential !== void 0 && latest.refresh_token !== credential.refresh_token) {
-            this.ctx.logger?.info?.(
-              `[codearts] \u8D26\u53F7 ${entry.id} \u7EED\u671F\u88AB\u62D2\u4F46\u51ED\u636E\u5DF2\u88AB\u4ED6\u5904\u66F4\u65B0\uFF08\u5E76\u53D1\u91CD\u653E\uFF09\uFF0C\u6309\u6700\u65B0\u51ED\u636E\u5BF9\u8D26\uFF0C\u4E0D\u6807\u8BB0\u4E3A\u4E0D\u53EF\u7EED\u671F`
-            );
-            await syncAccountExpiry({
-              pool,
-              provider: "codearts",
-              credential: latest,
-              accessors: CODEARTS_EXPIRY_ACCESSORS,
-              accountId: entry.id,
-              current: entry,
-              tag: "[codearts]",
-              warn: (message2) => this.ctx.logger?.warn?.(message2)
-            });
-            continue;
-          }
-          if (entry.refreshable) {
-            try {
-              await pool.updateAccount(entry.id, { refreshable: false });
-            } catch {
-            }
-          }
-          const last = this.terminalWarned.get(entry.credentialRef);
-          if (last !== detail) {
-            this.terminalWarned.set(entry.credentialRef, detail);
-            this.ctx.logger?.warn?.(
-              `[codearts] \u8D26\u53F7 ${entry.id} \u7684 refresh_token \u5DF2\u5931\u6548\uFF0C\u5DF2\u6807\u8BB0\u4E3A\u4E0D\u53EF\u7EED\u671F\uFF08\u9700\u91CD\u65B0\u767B\u5F55\uFF09\uFF1B\u670D\u52A1\u7AEF\u539F\u6587\uFF1A${detail}`
-            );
-          }
-        } else {
-          this.ctx.logger?.warn?.(
-            `[codearts] \u8D26\u53F7 ${entry.id} \u7EED\u671F\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`
-          );
-        }
+        this.ctx.logger?.warn?.("[codearts] 账号 " + entry.id + " 续期失败：" + (error instanceof Error ? error.message : String(error)));
       }
     }
     await dedupeCodeArtsAccounts(this.ctx, pool);
@@ -42693,6 +42887,7 @@ var CodeArtsAuth = class extends Service {
   stop() {
     this.active = false;
   }
+
   async refreshModels(pool) {
     if (!this.active) return [];
     const credential = await this.firstUsableCredential(pool);
@@ -42706,7 +42901,7 @@ var CodeArtsAuth = class extends Service {
   }
   async firstUsableCredential(pool) {
     for (const entry of pool.listAccountsByProvider("codearts")) {
-      const resolved = await this.ctx.credentials.resolve(credentialRef2(entry.credentialRef));
+      const resolved = await liveCredentials(this.ctx).resolve(credentialRef2(entry.credentialRef));
       if (!resolved) continue;
       const credential = parseCredential(resolved.value);
       if (credential?.access_key_id && credential.secret_access_key) return credential;
@@ -43069,7 +43264,7 @@ var BuddyAuth = class extends Service2 {
       ...flowOptions,
       product: flowOptions.product ?? this.product
     });
-    await this.ctx.credentials.set(ref, flow.access);
+    await liveCredentials(this.ctx).set(ref, flow.access);
     this.refreshTokenInvalid = false;
     this.lastRefreshError = void 0;
     this.scheduleRefresh();
@@ -43097,7 +43292,7 @@ var BuddyAuth = class extends Service2 {
   async saveCredential(credentialJson, refName, accountId, pool) {
     this.active = true;
     const ref = credentialRef3(refName);
-    await this.ctx.credentials.set(ref, credentialJson);
+    await liveCredentials(this.ctx).set(ref, credentialJson);
     this.refreshTokenInvalid = false;
     this.lastRefreshError = void 0;
     this.scheduleRefresh();
@@ -43112,11 +43307,11 @@ var BuddyAuth = class extends Service2 {
   }
   async status() {
     const ref = credentialRef3(this.credentialRefName);
-    const info = await this.ctx.credentials.describe(ref);
+    const info = await liveCredentials(this.ctx).describe(ref);
     if (!info.configured) return { configured: false, refreshable: false };
     let expiresAt;
     let refreshable = false;
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (resolved) {
       const credential = parseCredential2(resolved.value);
       if (credential) {
@@ -43134,7 +43329,7 @@ var BuddyAuth = class extends Service2 {
   }
   async refresh() {
     const ref = credentialRef3(this.credentialRefName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u672A\u914D\u7F6E\u51ED\u636E\uFF0C\u8BF7\u5148\u767B\u5F55");
     const credential = parseCredential2(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -43144,7 +43339,7 @@ var BuddyAuth = class extends Service2 {
     try {
       const refreshed = await this.refreshCredential(credential);
       if (!this.active) return;
-      await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
       this.refreshTokenInvalid = false;
       this.lastRefreshError = void 0;
       this.scheduleRefresh();
@@ -43168,7 +43363,7 @@ var BuddyAuth = class extends Service2 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef3(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseCredential2(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -43185,7 +43380,7 @@ var BuddyAuth = class extends Service2 {
       }
       throw error;
     }
-    await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
     await syncAccountExpiry({
       pool,
       provider: this.product.id,
@@ -43203,7 +43398,7 @@ var BuddyAuth = class extends Service2 {
       if (!entry.refreshable) continue;
       try {
         const ref = credentialRef3(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) {
           await pool.updateAccount(entry.id, { refreshable: false });
           continue;
@@ -43222,7 +43417,7 @@ var BuddyAuth = class extends Service2 {
           accessors: BUDDY_EXPIRY_ACCESSORS,
           current: entry,
           refresh: (c) => this.refreshCredential(c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+          save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
         await clearAccountDead(pool, entry.id);
@@ -43243,14 +43438,14 @@ var BuddyAuth = class extends Service2 {
   async logout() {
     this.active = false;
     this.scheduler.stop();
-    await this.ctx.credentials.unset(credentialRef3(this.credentialRefName));
+    await liveCredentials(this.ctx).unset(credentialRef3(this.credentialRefName));
   }
   stop() {
     this.active = false;
     this.scheduler.stop();
   }
   scheduleRefresh() {
-    void this.ctx.credentials.resolve(credentialRef3(this.credentialRefName)).then((resolved) => {
+    void liveCredentials(this.ctx).resolve(credentialRef3(this.credentialRefName)).then((resolved) => {
       if (!resolved) return;
       const credential = parseCredential2(resolved.value);
       if (!credential || !isRefreshable(credential)) return;
@@ -43259,7 +43454,7 @@ var BuddyAuth = class extends Service2 {
     });
   }
   async checkExpired() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef3(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef3(this.credentialRefName));
     if (!resolved) return true;
     const credential = parseCredential2(resolved.value);
     return credential === void 0 ? true : isExpired(credential);
@@ -43277,7 +43472,7 @@ var BuddyAuth = class extends Service2 {
       }
       return [];
     }
-    const resolved = await this.ctx.credentials.resolve(credentialRef3(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef3(this.credentialRefName));
     if (!resolved) return [];
     const credential = parseCredential2(resolved.value);
     if (!credential) return [];
@@ -43285,7 +43480,7 @@ var BuddyAuth = class extends Service2 {
   }
   async catalogForAccount(entry, pool) {
     try {
-      const resolved = await this.ctx.credentials.resolve(credentialRef3(entry.credentialRef));
+      const resolved = await liveCredentials(this.ctx).resolve(credentialRef3(entry.credentialRef));
       if (!resolved) return [];
       const credential = parseCredential2(resolved.value);
       if (!credential || credential.access_token.length === 0) return [];
@@ -43299,7 +43494,7 @@ var BuddyAuth = class extends Service2 {
       return [];
     }
     try {
-      const updated = await this.ctx.credentials.resolve(credentialRef3(entry.credentialRef));
+      const updated = await liveCredentials(this.ctx).resolve(credentialRef3(entry.credentialRef));
       const next = updated ? parseCredential2(updated.value) : void 0;
       if (!next) return [];
       return await fetchModels(next, this.fetchImpl, void 0, this.product);
@@ -43560,7 +43755,7 @@ var LobsteraiAuth = class extends Service3 {
   }
   async persistLogin(flow, flowOptions = {}) {
     const ref = flowOptions.refName ? credentialRef4(flowOptions.refName) : credentialRef4(this.credentialRefName);
-    await this.ctx.credentials.set(ref, flow.access);
+    await liveCredentials(this.ctx).set(ref, flow.access);
     this.refreshTokenInvalid = false;
     this.lastRefreshError = void 0;
     this.scheduleRefresh();
@@ -43597,7 +43792,7 @@ var LobsteraiAuth = class extends Service3 {
       this.fetchImpl
     );
     const access = JSON.stringify(credential);
-    await this.ctx.credentials.set(ref, access);
+    await liveCredentials(this.ctx).set(ref, access);
     this.refreshTokenInvalid = false;
     this.lastRefreshError = void 0;
     this.scheduleRefresh();
@@ -43623,11 +43818,11 @@ var LobsteraiAuth = class extends Service3 {
   }
   async status() {
     const ref = credentialRef4(this.credentialRefName);
-    const info = await this.ctx.credentials.describe(ref);
+    const info = await liveCredentials(this.ctx).describe(ref);
     if (!info.configured) return { configured: false, refreshable: false };
     let expiresAt;
     let refreshable = false;
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (resolved) {
       const credential = parseCredential3(resolved.value);
       if (credential) {
@@ -43645,7 +43840,7 @@ var LobsteraiAuth = class extends Service3 {
   }
   async refresh() {
     const ref = credentialRef4(this.credentialRefName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u672A\u914D\u7F6E\u51ED\u636E\uFF0C\u8BF7\u5148\u767B\u5F55");
     const credential = parseCredential3(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -43655,7 +43850,7 @@ var LobsteraiAuth = class extends Service3 {
     try {
       const refreshed = await this.refreshCredential(credential);
       if (!this.active) return;
-      await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
       this.refreshTokenInvalid = false;
       this.lastRefreshError = void 0;
       this.scheduleRefresh();
@@ -43666,7 +43861,7 @@ var LobsteraiAuth = class extends Service3 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef4(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseCredential3(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -43674,7 +43869,7 @@ var LobsteraiAuth = class extends Service3 {
       throw new RefreshTokenExpiredError3("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
     const refreshed = await this.refreshCredential(credential);
-    await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
     await syncAccountExpiry({
       pool,
       provider: this.product.id,
@@ -43695,7 +43890,7 @@ var LobsteraiAuth = class extends Service3 {
     }
     for (const entry of entries) {
       try {
-        const resolved = await this.ctx.credentials.resolve(credentialRef4(entry.credentialRef));
+        const resolved = await liveCredentials(this.ctx).resolve(credentialRef4(entry.credentialRef));
         if (!resolved) continue;
         const credential = parseCredential3(resolved.value);
         if (credential === void 0) continue;
@@ -43753,7 +43948,7 @@ var LobsteraiAuth = class extends Service3 {
       if (!entry.refreshable) continue;
       try {
         const ref = credentialRef4(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) {
           await pool.updateAccount(entry.id, { refreshable: false });
           continue;
@@ -43772,7 +43967,7 @@ var LobsteraiAuth = class extends Service3 {
           accessors: LOBSTERAI_EXPIRY_ACCESSORS,
           current: entry,
           refresh: (c) => this.refreshCredential(c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+          save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
       } catch (error) {
@@ -43795,14 +43990,14 @@ var LobsteraiAuth = class extends Service3 {
   async logout() {
     this.active = false;
     this.scheduler.stop();
-    await this.ctx.credentials.unset(credentialRef4(this.credentialRefName));
+    await liveCredentials(this.ctx).unset(credentialRef4(this.credentialRefName));
   }
   stop() {
     this.active = false;
     this.scheduler.stop();
   }
   scheduleRefresh() {
-    void this.ctx.credentials.resolve(credentialRef4(this.credentialRefName)).then((resolved) => {
+    void liveCredentials(this.ctx).resolve(credentialRef4(this.credentialRefName)).then((resolved) => {
       if (!resolved) return;
       const credential = parseCredential3(resolved.value);
       if (!credential || !isLobsteraiRefreshable(credential)) return;
@@ -43811,13 +44006,13 @@ var LobsteraiAuth = class extends Service3 {
     });
   }
   async checkExpired() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef4(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef4(this.credentialRefName));
     if (!resolved) return true;
     const credential = parseCredential3(resolved.value);
     return credential === void 0 ? true : isLobsteraiExpired(credential);
   }
   async resolveStoredCredential() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef4(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef4(this.credentialRefName));
     if (!resolved) return void 0;
     return parseCredential3(resolved.value);
   }
@@ -44030,7 +44225,7 @@ var QoderAuth = class extends Service4 {
   }
   async persistLogin(flow, flowOptions = {}) {
     const ref = flowOptions.refName ? credentialRef5(flowOptions.refName) : credentialRef5(this.credentialRefName);
-    await this.ctx.credentials.set(ref, flow.access);
+    await liveCredentials(this.ctx).set(ref, flow.access);
     this.refreshTokenInvalid = false;
     this.lastRefreshError = void 0;
     this.scheduleRefresh();
@@ -44057,11 +44252,11 @@ var QoderAuth = class extends Service4 {
   }
   async status() {
     const ref = credentialRef5(this.credentialRefName);
-    const info = await this.ctx.credentials.describe(ref);
+    const info = await liveCredentials(this.ctx).describe(ref);
     if (!info.configured) return { configured: false, refreshable: false };
     let expiresAt;
     let refreshable = false;
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (resolved) {
       const credential = parseCredential4(resolved.value);
       if (credential) {
@@ -44079,7 +44274,7 @@ var QoderAuth = class extends Service4 {
   }
   async refresh() {
     const ref = credentialRef5(this.credentialRefName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u672A\u914D\u7F6E\u51ED\u636E\uFF0C\u8BF7\u5148\u767B\u5F55");
     const credential = parseCredential4(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -44089,7 +44284,7 @@ var QoderAuth = class extends Service4 {
     try {
       const refreshed = await this.refreshCredential(credential);
       if (!this.active) return;
-      await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
       this.refreshTokenInvalid = false;
       this.lastRefreshError = void 0;
       this.scheduleRefresh();
@@ -44100,7 +44295,7 @@ var QoderAuth = class extends Service4 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef5(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseCredential4(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -44108,7 +44303,7 @@ var QoderAuth = class extends Service4 {
       throw new RefreshTokenExpiredError4("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
     const refreshed = await this.refreshCredential(credential);
-    await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
     await syncAccountExpiry({
       pool,
       provider: this.product.id,
@@ -44160,7 +44355,7 @@ var QoderAuth = class extends Service4 {
       if (!entry.refreshable) continue;
       try {
         const ref = credentialRef5(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) {
           await pool.updateAccount(entry.id, { refreshable: false });
           continue;
@@ -44179,7 +44374,7 @@ var QoderAuth = class extends Service4 {
           accessors: QODER_EXPIRY_ACCESSORS,
           current: entry,
           refresh: (c) => this.refreshCredential(c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+          save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
       } catch (error) {
@@ -44202,14 +44397,14 @@ var QoderAuth = class extends Service4 {
   async logout() {
     this.active = false;
     this.scheduler.stop();
-    await this.ctx.credentials.unset(credentialRef5(this.credentialRefName));
+    await liveCredentials(this.ctx).unset(credentialRef5(this.credentialRefName));
   }
   stop() {
     this.active = false;
     this.scheduler.stop();
   }
   scheduleRefresh() {
-    void this.ctx.credentials.resolve(credentialRef5(this.credentialRefName)).then((resolved) => {
+    void liveCredentials(this.ctx).resolve(credentialRef5(this.credentialRefName)).then((resolved) => {
       if (!resolved) return;
       const credential = parseCredential4(resolved.value);
       if (!credential || !isQoderRefreshable(credential)) return;
@@ -44218,13 +44413,13 @@ var QoderAuth = class extends Service4 {
     });
   }
   async checkExpired() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef5(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef5(this.credentialRefName));
     if (!resolved) return true;
     const credential = parseCredential4(resolved.value);
     return credential === void 0 ? true : isQoderExpired(credential);
   }
   async resolveStoredCredential() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef5(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef5(this.credentialRefName));
     if (!resolved) return void 0;
     return parseCredential4(resolved.value);
   }
@@ -44675,7 +44870,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
   }
   async persistLogin(flow, flowOptions = {}) {
     const ref = flowOptions.refName ? credentialRef6(flowOptions.refName) : credentialRef6(this.credentialRefName);
-    await this.ctx.credentials.set(ref, flow.access);
+    await liveCredentials(this.ctx).set(ref, flow.access);
     this.refreshTokenInvalid = false;
     this.lastRefreshError = void 0;
     this.modelsCache = void 0;
@@ -44703,11 +44898,11 @@ var TraeAuth = class _TraeAuth extends Service5 {
   }
   async status() {
     const ref = credentialRef6(this.credentialRefName);
-    const info = await this.ctx.credentials.describe(ref);
+    const info = await liveCredentials(this.ctx).describe(ref);
     if (!info.configured) return { configured: false, refreshable: false };
     let expiresAt;
     let refreshable = false;
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (resolved) {
       const credential = parseCredential5(resolved.value);
       if (credential) {
@@ -44725,7 +44920,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
   }
   async refresh() {
     const ref = credentialRef6(this.credentialRefName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u672A\u914D\u7F6E\u51ED\u636E\uFF0C\u8BF7\u5148\u767B\u5F55");
     const credential = parseCredential5(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -44735,7 +44930,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
     try {
       const refreshed = await this.refreshCredential(credential);
       if (!this.active) return;
-      await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
       this.refreshTokenInvalid = false;
       this.lastRefreshError = void 0;
       this.scheduleRefresh();
@@ -44746,7 +44941,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef6(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseCredential5(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -44754,7 +44949,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
       throw new RefreshTokenExpiredError5("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
     const refreshed = await this.refreshCredential(credential);
-    await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
     await syncAccountExpiry({
       pool,
       provider: this.product.id,
@@ -44837,7 +45032,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
       if (!entry.refreshable) continue;
       try {
         const ref = credentialRef6(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) {
           await pool.updateAccount(entry.id, { refreshable: false });
           continue;
@@ -44856,7 +45051,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
           accessors: TRAE_EXPIRY_ACCESSORS,
           current: entry,
           refresh: (c) => this.refreshCredential(c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+          save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
       } catch (error) {
@@ -44885,7 +45080,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
     for (const entry of entries) {
       try {
         const ref = credentialRef6(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) continue;
         let credential = parseCredential5(resolved.value);
         if (credential === void 0) continue;
@@ -44893,7 +45088,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
           const info = await this.fetchUserContact(credential);
           if (info === void 0) continue;
           credential = withTraePhone(credential, info.phone, info.email);
-          await this.ctx.credentials.set(ref, JSON.stringify(credential));
+          await liveCredentials(this.ctx).set(ref, JSON.stringify(credential));
         }
         const target = traeDisplayNickname(credential, entry.id);
         if (target !== entry.nickname) {
@@ -44932,7 +45127,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
   async logout() {
     this.active = false;
     this.scheduler.stop();
-    await this.ctx.credentials.unset(credentialRef6(this.credentialRefName));
+    await liveCredentials(this.ctx).unset(credentialRef6(this.credentialRefName));
     this.modelsCache = void 0;
   }
   stop() {
@@ -44940,7 +45135,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
     this.scheduler.stop();
   }
   scheduleRefresh() {
-    void this.ctx.credentials.resolve(credentialRef6(this.credentialRefName)).then((resolved) => {
+    void liveCredentials(this.ctx).resolve(credentialRef6(this.credentialRefName)).then((resolved) => {
       if (!resolved) return;
       const credential = parseCredential5(resolved.value);
       if (!credential || !isTraeRefreshable(credential)) return;
@@ -44949,7 +45144,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
     });
   }
   async checkExpired() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef6(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef6(this.credentialRefName));
     if (!resolved) return true;
     const credential = parseCredential5(resolved.value);
     return credential === void 0 ? true : isTraeExpired(credential);
@@ -44970,7 +45165,7 @@ var TraeAuth = class _TraeAuth extends Service5 {
       if (available2) credential = available2.credential;
     }
     if (credential === void 0) {
-      const resolved = await this.ctx.credentials.resolve(credentialRef6(this.credentialRefName));
+      const resolved = await liveCredentials(this.ctx).resolve(credentialRef6(this.credentialRefName));
       if (!resolved) return [];
       credential = parseCredential5(resolved.value);
       if (credential === void 0) return [];
@@ -45315,7 +45510,7 @@ var ClineAuth = class extends Service6 {
   }
   async persistLogin(flow, flowOptions = {}) {
     const ref = flowOptions.refName ? credentialRef7(flowOptions.refName) : credentialRef7(this.credentialRefName);
-    await this.ctx.credentials.set(ref, flow.access);
+    await liveCredentials(this.ctx).set(ref, flow.access);
     this.refreshTokenInvalid = false;
     this.lastRefreshError = void 0;
     this.scheduleRefresh();
@@ -45343,11 +45538,11 @@ var ClineAuth = class extends Service6 {
   }
   async status() {
     const ref = credentialRef7(this.credentialRefName);
-    const info = await this.ctx.credentials.describe(ref);
+    const info = await liveCredentials(this.ctx).describe(ref);
     if (!info.configured) return { configured: false, refreshable: false };
     let expiresAt;
     let refreshable = false;
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (resolved) {
       const credential = parseCredential6(resolved.value);
       if (credential) {
@@ -45365,7 +45560,7 @@ var ClineAuth = class extends Service6 {
   }
   async refresh() {
     const ref = credentialRef7(this.credentialRefName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u672A\u914D\u7F6E\u51ED\u636E\uFF0C\u8BF7\u5148\u767B\u5F55");
     const credential = parseCredential6(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -45375,7 +45570,7 @@ var ClineAuth = class extends Service6 {
     try {
       const refreshed = await this.refreshCredential(credential);
       if (!this.active) return;
-      await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
       this.refreshTokenInvalid = false;
       this.lastRefreshError = void 0;
       this.scheduleRefresh();
@@ -45386,7 +45581,7 @@ var ClineAuth = class extends Service6 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef7(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseCredential6(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -45394,7 +45589,7 @@ var ClineAuth = class extends Service6 {
       throw new RefreshTokenExpiredError6("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
     const refreshed = await this.refreshCredential(credential);
-    await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(refreshed));
     await syncAccountExpiry({
       pool,
       provider: this.product.id,
@@ -45446,7 +45641,7 @@ var ClineAuth = class extends Service6 {
       if (!entry.refreshable) continue;
       try {
         const ref = credentialRef7(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) {
           await pool.updateAccount(entry.id, { refreshable: false });
           continue;
@@ -45465,7 +45660,7 @@ var ClineAuth = class extends Service6 {
           accessors: CLINE_EXPIRY_ACCESSORS,
           current: entry,
           refresh: (c) => this.refreshCredential(c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+          save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
       } catch (error) {
@@ -45488,14 +45683,14 @@ var ClineAuth = class extends Service6 {
   async logout() {
     this.active = false;
     this.scheduler.stop();
-    await this.ctx.credentials.unset(credentialRef7(this.credentialRefName));
+    await liveCredentials(this.ctx).unset(credentialRef7(this.credentialRefName));
   }
   stop() {
     this.active = false;
     this.scheduler.stop();
   }
   scheduleRefresh() {
-    void this.ctx.credentials.resolve(credentialRef7(this.credentialRefName)).then((resolved) => {
+    void liveCredentials(this.ctx).resolve(credentialRef7(this.credentialRefName)).then((resolved) => {
       if (!resolved) return;
       const credential = parseCredential6(resolved.value);
       if (!credential || !isClineRefreshable(credential)) return;
@@ -45504,13 +45699,13 @@ var ClineAuth = class extends Service6 {
     });
   }
   async checkExpired() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef7(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef7(this.credentialRefName));
     if (!resolved) return true;
     const credential = parseCredential6(resolved.value);
     return credential === void 0 ? true : isClineExpired(credential);
   }
   async resolveStoredCredential() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef7(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef7(this.credentialRefName));
     if (!resolved) return void 0;
     return parseCredential6(resolved.value);
   }
@@ -46460,7 +46655,7 @@ var LoomyAuth = class extends Service7 {
     );
     const refName = flowOptions.refName ?? this.credentialRefName;
     const ref = credentialRef8(refName);
-    await this.ctx.credentials.set(ref, JSON.stringify(credential));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(credential));
     this.lastRefreshError = void 0;
     try {
       await claimLoomyDailyQuota(credential, this.product, this.fetchImpl);
@@ -46482,7 +46677,7 @@ var LoomyAuth = class extends Service7 {
     const credential = this.buildCredential(result.session, result.userid, phone);
     const refName = flowOptions.refName ?? this.credentialRefName;
     const ref = credentialRef8(refName);
-    await this.ctx.credentials.set(ref, JSON.stringify(credential));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(credential));
     this.lastRefreshError = void 0;
     try {
       await claimLoomyDailyQuota(credential, this.product, this.fetchImpl);
@@ -46508,7 +46703,7 @@ var LoomyAuth = class extends Service7 {
     };
   }
   async resolveDefaultCredential() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef8(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef8(this.credentialRefName));
     return resolved === void 0 ? void 0 : parseCredential7(resolved.value);
   }
   async status() {
@@ -46531,7 +46726,7 @@ var LoomyAuth = class extends Service7 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef8(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseCredential7(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -46579,7 +46774,7 @@ var LoomyAuth = class extends Service7 {
       const ref = credentialRef8(entry.credentialRef);
       let credential;
       try {
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) continue;
         credential = parseCredential7(resolved.value);
       } catch {
@@ -46616,7 +46811,7 @@ var LoomyAuth = class extends Service7 {
   }
   async logout() {
     this.active = false;
-    await this.ctx.credentials.unset(credentialRef8(this.credentialRefName));
+    await liveCredentials(this.ctx).unset(credentialRef8(this.credentialRefName));
     this.lastRefreshError = void 0;
   }
   scheduleRefresh() {
@@ -48188,7 +48383,7 @@ var RaccoonAuth = class extends Service8 {
       };
     }
     const ref = credentialRef9(refName);
-    await this.ctx.credentials.set(ref, JSON.stringify(enriched));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(enriched));
     this.lastRefreshError = void 0;
     try {
       await claimRaccoonLoginReward(this.product, enriched, this.fetchImpl);
@@ -48218,7 +48413,7 @@ var RaccoonAuth = class extends Service8 {
   }
   async resolveDefaultCredential() {
     try {
-      const resolved = await this.ctx.credentials.resolve(credentialRef9(this.credentialRefName));
+      const resolved = await liveCredentials(this.ctx).resolve(credentialRef9(this.credentialRefName));
       return resolved === void 0 ? void 0 : parseRaccoonCredential(resolved.value);
     } catch {
       return void 0;
@@ -48232,7 +48427,7 @@ var RaccoonAuth = class extends Service8 {
     }
     try {
       const next = await refreshRaccoonCredential(this.product, credential, this.fetchImpl);
-      await this.ctx.credentials.set(credentialRef9(this.credentialRefName), JSON.stringify(next));
+      await liveCredentials(this.ctx).set(credentialRef9(this.credentialRefName), JSON.stringify(next));
       this.lastRefreshError = void 0;
     } catch (error) {
       const message2 = error instanceof Error ? error.message : String(error);
@@ -48243,7 +48438,7 @@ var RaccoonAuth = class extends Service8 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef9(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseRaccoonCredential(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -48252,7 +48447,7 @@ var RaccoonAuth = class extends Service8 {
     }
     try {
       const next = await refreshRaccoonCredential(this.product, credential, this.fetchImpl);
-      await this.ctx.credentials.set(ref, JSON.stringify(next));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(next));
       await syncAccountExpiry({
         pool,
         provider: this.product.id,
@@ -48272,7 +48467,7 @@ var RaccoonAuth = class extends Service8 {
     const accounts = await pool.listAccounts(this.product.id);
     for (const entry of accounts) {
       if (!entry.refreshable) continue;
-      const resolved = await this.ctx.credentials.resolve(credentialRef9(entry.credentialRef));
+      const resolved = await liveCredentials(this.ctx).resolve(credentialRef9(entry.credentialRef));
       if (!resolved) continue;
       const credential = parseRaccoonCredential(resolved.value);
       if (credential === void 0) continue;
@@ -48306,7 +48501,7 @@ var RaccoonAuth = class extends Service8 {
     }
   }
   async logout() {
-    await this.ctx.credentials.unset(credentialRef9(this.credentialRefName));
+    await liveCredentials(this.ctx).unset(credentialRef9(this.credentialRefName));
     this.lastRefreshError = void 0;
   }
   async fetchModels(pool) {
@@ -48366,7 +48561,7 @@ var RaccoonAuth = class extends Service8 {
     for (const entry of entries) {
       try {
         const ref = credentialRef9(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) continue;
         const credential = parseRaccoonCredential(resolved.value);
         if (credential === void 0) continue;
@@ -48382,7 +48577,7 @@ var RaccoonAuth = class extends Service8 {
           };
           const changed = JSON.stringify(patched) !== JSON.stringify(credential);
           if (changed) {
-            await this.ctx.credentials.set(ref, JSON.stringify(patched));
+            await liveCredentials(this.ctx).set(ref, JSON.stringify(patched));
             next = patched;
           }
         }
@@ -50780,7 +50975,7 @@ var ZcodeAuth = class extends Service9 {
   }
   async readCredentialFromRef(ref) {
     try {
-      const resolved = await this.ctx.credentials.resolve(ref);
+      const resolved = await liveCredentials(this.ctx).resolve(ref);
       if (resolved === void 0 || resolved === null) return void 0;
       const parsed = JSON.parse(resolved.value);
       if (!isUsableZcodeCredential(parsed)) return void 0;
@@ -50859,7 +51054,7 @@ var ZcodeAuth = class extends Service9 {
         ...credential,
         ...credential.zai_access_token !== void 0 ? { coding_plan_key_zai: codingPlanKey } : { coding_plan_key_bigmodel: codingPlanKey }
       };
-      await this.ctx.credentials.set(ref, JSON.stringify(withPlanKey));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(withPlanKey));
       return { refName: ref, credential: withPlanKey };
     })();
     result.catch((error) => {
@@ -50908,7 +51103,7 @@ var ZcodeAuth = class extends Service9 {
       );
     }
     const ref = refName ?? this.product.defaultCredentialRef;
-    await this.ctx.credentials.set(ref, JSON.stringify(credential));
+    await liveCredentials(this.ctx).set(ref, JSON.stringify(credential));
     return { refName: ref, credential };
   }
   async fetchCaptchaConfig() {
@@ -51231,7 +51426,7 @@ var ZcodeAuth = class extends Service9 {
   async refreshAccountCredential(refName, pool, accountId) {
     const own = await this.readCredentialFromRef(refName);
     if (own !== void 0) {
-      await this.ctx.credentials.set(refName, JSON.stringify(own));
+      await liveCredentials(this.ctx).set(refName, JSON.stringify(own));
       return;
     }
     void pool;
@@ -51252,7 +51447,7 @@ var ZcodeAuth = class extends Service9 {
           );
           continue;
         }
-        await this.ctx.credentials.set(ref, JSON.stringify(own));
+        await liveCredentials(this.ctx).set(ref, JSON.stringify(own));
       } catch {
       }
     }
@@ -56555,7 +56750,7 @@ async function handleOpencodeRpc(ctx, pool, method, payload) {
           return done({ accountId: id, existed: true });
         }
         const nickname = typeof req.nickname === "string" && req.nickname.trim().length > 0 ? req.nickname.trim() : `OpenCode ${apiKey.slice(-6)}`;
-        await ctx.credentials.set(credentialRef12(refName), JSON.stringify({
+        await liveCredentials(ctx).set(credentialRef12(refName), JSON.stringify({
           api_key: apiKey,
           nickname,
           fingerprint: newAccountFingerprint(apiKey)
@@ -56577,7 +56772,7 @@ async function handleOpencodeRpc(ctx, pool, method, payload) {
         const refName = `OPENCODE_ANON_${randomBytes10(4).toString("hex").toUpperCase()}`;
         const count2 = pool.listAccountsByProvider(OPENCODE.id).filter((a) => a.id.startsWith(`${OPENCODE.id}-anon-`)).length;
         const nickname = typeof req?.nickname === "string" && req.nickname.trim().length > 0 ? req.nickname.trim() : `\u533F\u540D\u901A\u9053 ${count2 + 1}`;
-        await ctx.credentials.set(credentialRef12(refName), JSON.stringify({
+        await liveCredentials(ctx).set(credentialRef12(refName), JSON.stringify({
           api_key: OPENCODE.anonymousKey,
           nickname
         }));
@@ -57823,7 +58018,7 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
     const out = [];
     for (const account of accounts) {
       try {
-        const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+        const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
         if (!resolved) {
           out.push(account);
           continue;
@@ -57905,7 +58100,7 @@ async function dedupeCodeArtsAccounts(ctx, pool) {
   for (const entry of accounts) {
     let credential;
     try {
-      const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef13(entry.credentialRef));
       if (!resolved) continue;
       credential = parseCodeArtsCredential(resolved.value);
     } catch {
@@ -57948,7 +58143,7 @@ function codeArtsRenewer(ctx, codearts, pool, entry) {
       );
       return void 0;
     }
-    const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef));
+    const resolved = await liveCredentials(ctx).resolve(credentialRef13(entry.credentialRef));
     if (resolved === void 0) return void 0;
     try {
       return JSON.parse(resolved.value);
@@ -58017,7 +58212,7 @@ async function handleMethod(method, payload, signal) {
             createdAt: Date.now()
           });
           started.result.then(async (credential) => {
-            await ctx.credentials.set(ref, JSON.stringify(credential));
+            await liveCredentials(ctx).set(ref, JSON.stringify(credential));
             await pool.updateAccount(id, {
               nickname: typeof credential?.email === "string" && credential.email !== "" ? credential.email : id,
               refreshable: typeof credential?.refresh_token === "string" && credential.refresh_token !== ""
@@ -58060,7 +58255,7 @@ async function handleMethod(method, payload, signal) {
           });
           runBuddyLoginFlow({ openBrowser: () => {
           }, state, product }).then(async (flow) => {
-            await ctx.credentials.set(ref, flow.access);
+            await liveCredentials(ctx).set(ref, flow.access);
             (product.id === CODEBUDDY.id ? buddy : workbuddy).scheduleRefresh();
             const credential = parseBuddyCredential(flow.access);
             await pool.updateAccount(id, {
@@ -58096,14 +58291,23 @@ async function handleMethod(method, payload, signal) {
                 if (entry.id === id) continue;
                 let other;
                 try {
-                  const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef));
+                  const resolved = await liveCredentials(ctx).resolve(credentialRef13(entry.credentialRef));
                   if (resolved) other = parseCodeArtsCredential(resolved.value);
                 } catch {
                   other = void 0;
                 }
                 if (other === void 0 || codeArtsIdentityOf(other) !== identity) continue;
-                await ctx.credentials.set(credentialRef13(entry.credentialRef), loginResult.access);
-                await pool.updateAccount(entry.id, { nickname, expiresAt, refreshable: Boolean(credential?.refresh_token), enabled: true });
+                await liveCredentials(ctx).set(credentialRef13(entry.credentialRef), loginResult.access);
+                await pool.updateAccount(entry.id, {
+                  nickname,
+                  expiresAt,
+                  refreshable: Boolean(credential?.refresh_token),
+                  enabled: true,
+                  dead: false,
+                  deadReason: "",
+                  needsRelogin: false,
+                  needsReloginAt: 0
+                });
                 ctx.logger.warn(`[channel-pack] codearts 该账号（account_id=${identity}）已存在于 ${entry.id}，本次登录只更新凭据，不再新建账号`);
                 pendingLoginSuccesses.set(id, { accountId: entry.id, login: nickname });
                 void pool.removeAccount(id).catch(() => {
@@ -58111,7 +58315,15 @@ async function handleMethod(method, payload, signal) {
                 return;
               }
             }
-            await pool.updateAccount(id, { nickname, expiresAt, refreshable: Boolean(credential?.refresh_token) });
+            await pool.updateAccount(id, {
+              nickname,
+              expiresAt,
+              refreshable: Boolean(credential?.refresh_token),
+              dead: false,
+              deadReason: "",
+              needsRelogin: false,
+              needsReloginAt: 0
+            });
           }).catch((error) => {
             ctx.logger.warn(`[channel-pack] background codearts login failed for ${id}: ${String(error)}`);
             pendingLoginFailures.set(id, (error instanceof Error ? error.message : String(error)).slice(0, 500));
@@ -58163,7 +58375,7 @@ async function handleMethod(method, payload, signal) {
               nickname = await fetchQoderUserNickname(credential, product2);
               if (nickname !== void 0 && loginResult.access.length > 0) {
                 const updated = withQoderNickname(credential, nickname);
-                await ctx.credentials.set(credentialRef13(refName), JSON.stringify(updated));
+                await liveCredentials(ctx).set(credentialRef13(refName), JSON.stringify(updated));
               }
             }
             await pool.updateAccount(id, {
@@ -58539,7 +58751,7 @@ async function handleMethod(method, payload, signal) {
         const entry = accounts.find((a) => a.id === req.accountId);
         if (!entry) return { ok: true, value: { done: false } };
         const ref = credentialRef13(entry.credentialRef);
-        const resolved = await ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(ctx).resolve(ref);
         if (!resolved) return { ok: true, value: { done: false } };
         if (entry.provider === ZCODE.id) {
           let parsed;
@@ -58615,7 +58827,7 @@ async function handleMethod(method, payload, signal) {
         if (account === void 0) {
           return { ok: false, error: { code: "bad-request", message: "\u8D26\u53F7\u4E0D\u5B58\u5728" } };
         }
-        const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+        const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
         if (!resolved) {
           return { ok: false, error: { code: "bad-request", message: "\u51ED\u636E\u672A\u914D\u7F6E" } };
         }
@@ -58684,7 +58896,7 @@ async function handleMethod(method, payload, signal) {
         if (account === void 0) {
           return { ok: false, error: { code: "bad-request", message: "\u8D26\u53F7\u4E0D\u5B58\u5728" } };
         }
-        const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+        const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
         if (!resolved) {
           return { ok: false, error: { code: "bad-request", message: "\u51ED\u636E\u672A\u914D\u7F6E" } };
         }
@@ -58790,7 +59002,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === "codearts") {
           const codeartsStatusAccounts = await pool.listAccounts(req.provider);
           const value = await collectCreditsStatus(codeartsStatusAccounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             prepare: (entry) => ensureCodeArtsAccountFresh(ctx, codearts, pool, entry),
             fetchStatus: (credential, _product, entry) => fetchCodeArtsCheckinStatus(
               credential,
@@ -58805,7 +59017,7 @@ async function handleMethod(method, payload, signal) {
           const { product: qoderProduct } = requireQoderFamily(req.provider);
           const qoderStatusAccounts = await pool.listAccounts(req.provider);
           const qoderValue = await collectCreditsStatus(qoderStatusAccounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential) => fetchQoderCheckinStatus(credential, qoderProduct),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -58814,7 +59026,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === TRAE.id) {
           const traeStatusAccounts = await pool.listAccounts(req.provider);
           const traeValue = await collectCreditsStatus(traeStatusAccounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: async (credential, _product, entry) => {
               const status = await fetchTraeCheckinStatus(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? ""));
               return status === null ? null : { ...status, todayCredit: status.todayCheckedIn ? status.dailyCredit : 0 };
@@ -58827,7 +59039,7 @@ async function handleMethod(method, payload, signal) {
           const lobsterClientVersion = await lobsterai.resolveClientVersion();
           const lobsterStatusAccounts = await pool.listAccounts(req.provider);
           const lobsterValue = await collectCreditsStatus(lobsterStatusAccounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential) => fetchLobsteraiCheckinStatus(credential, LOBSTERAI, lobsterClientVersion),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -58836,7 +59048,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === ZCODE.id) {
           const zcodeStatusAccounts = await pool.listAccounts(req.provider);
           const zcodeValue2 = await collectCreditsStatus(zcodeStatusAccounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential) => fetchZcodeCheckinStatus(credential, fetch),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -58854,7 +59066,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === LOOMY.id) {
           const loomyStatusAccounts = await pool.listAccounts(req.provider);
           const loomyValue = await collectCreditsStatus(loomyStatusAccounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential) => fetchLoomyCheckinStatus(credential, LOOMY),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -58866,7 +59078,7 @@ async function handleMethod(method, payload, signal) {
             minimaxStatusAccounts,
             void 0,
             {
-              resolve: (ref) => ctx.credentials.resolve(ref),
+              resolve: (ref) => liveCredentials(ctx).resolve(ref),
               fetchStatus: (credential) => fetchMinimaxSigninStatus(credential),
               warn: (msg) => ctx.logger?.warn?.(msg)
             }
@@ -58876,7 +59088,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === RACCOON.id) {
           const raccoonStatusAccounts = await pool.listAccounts(req.provider);
           const raccoonValue = await collectCreditsStatus(raccoonStatusAccounts, RACCOON, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential, product2) => fetchRaccoonCheckinStatus(product2 ?? RACCOON, credential),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -58888,7 +59100,7 @@ async function handleMethod(method, payload, signal) {
         }
         const accounts = await pool.listAccounts(req.provider);
         const results = await collectCreditsStatus(accounts, product, {
-          resolve: (ref) => ctx.credentials.resolve(ref),
+          resolve: (ref) => liveCredentials(ctx).resolve(ref),
           warn: (msg) => ctx.logger?.warn?.(msg)
         });
         return { ok: true, value: { accounts: results } };
@@ -58899,7 +59111,7 @@ async function handleMethod(method, payload, signal) {
         if (isQoderFamily(req.provider)) {
           const { product: product2 } = requireQoderFamily(req.provider);
           const value2 = await collectClaimResults(accounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             claim: (credential) => claimQoderDailyCheckin(credential, product2),
             precheckStatus: false,
             warn: (msg) => ctx.logger?.warn?.(msg)
@@ -58908,7 +59120,7 @@ async function handleMethod(method, payload, signal) {
         }
         if (req.provider === "codearts") {
           const value2 = await collectClaimResults(accounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             prepare: (entry) => ensureCodeArtsAccountFresh(ctx, codearts, pool, entry),
             claim: (credential, _product, entry) => claimCodeArtsDailyCheckin(
               credential,
@@ -58923,7 +59135,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === LOBSTERAI.id) {
           const clientVersion = await lobsterai.resolveClientVersion();
           const value2 = await collectClaimResults(accounts, LOBSTERAI, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             claim: (credential, product2) => claimLobsteraiDailyCheckin(credential, product2, clientVersion),
             precheckStatus: false,
             warn: (msg) => ctx.logger?.warn?.(msg)
@@ -58932,7 +59144,7 @@ async function handleMethod(method, payload, signal) {
         }
         if (req.provider === TRAE.id) {
           const value2 = await collectClaimResults(accounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential, _product, entry) => fetchTraeCheckinStatus(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? "")),
             claim: (credential, _product, entry) => claimTraeDailyCheckin(
               credential,
@@ -58950,7 +59162,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === LOOMY.id) {
           const values = [];
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+            const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
             if (!resolved) {
               values.push({
                 accountId: account.id,
@@ -58993,14 +59205,14 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === "workbuddy") {
           const workbuddyAccounts = await pool.listAccounts(req.provider);
           const value2 = await collectClaimResults(workbuddyAccounts, WORKBUDDY, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
           return { ok: true, value: value2 };
         }
         if (req.provider === RACCOON.id) {
           const raccoonValue = await collectClaimResults(accounts, RACCOON, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential, product2) => fetchRaccoonCheckinStatus(product2 ?? RACCOON, credential),
             claim: (credential, product2) => claimRaccoonDailyReward(product2 ?? RACCOON, credential),
             precheckStatus: false,
@@ -59010,7 +59222,7 @@ async function handleMethod(method, payload, signal) {
         }
         if (req.provider === MINIMAX.id) {
           const value2 = await collectClaimResults(accounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: (credential) => fetchMinimaxSigninStatus(credential),
             claim: (credential) => claimMinimaxDailyCheckin(credential),
             warn: (msg) => ctx.logger?.warn?.(msg)
@@ -59021,7 +59233,7 @@ async function handleMethod(method, payload, signal) {
           const results = [];
           const outcomes = [];
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+            const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
             let accountOutcomes;
             if (!resolved) {
               accountOutcomes = [{ kind: "failed", code: -1, message: "\u51ED\u636E\u672A\u914D\u7F6E" }];
@@ -59055,7 +59267,7 @@ async function handleMethod(method, payload, signal) {
           return { ok: false, error: { code: "bad-request", message: `unsupported provider: ${req.provider}` } };
         }
         const value = await collectClaimResults(accounts, product, {
-          resolve: (ref) => ctx.credentials.resolve(ref),
+          resolve: (ref) => liveCredentials(ctx).resolve(ref),
           warn: (msg) => ctx.logger?.warn?.(msg)
         });
         config.balanceSelectors?.[req.provider]?.invalidate?.();
@@ -59066,7 +59278,7 @@ async function handleMethod(method, payload, signal) {
         const accounts = await pool.listAccounts(req.provider);
         if (req.provider === "codearts") {
           const values2 = await collectCreditBalances(accounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             prepare: (entry) => ensureCodeArtsAccountFresh(ctx, codearts, pool, entry),
             fetchBalanceDetailed: async (credential, _product, entry) => {
               const renew = entry === void 0 ? void 0 : codeArtsRenewer(ctx, codearts, pool, entry);
@@ -59088,7 +59300,7 @@ async function handleMethod(method, payload, signal) {
         }
         if (req.provider === LOBSTERAI.id) {
           const values2 = await collectCreditBalances(accounts, LOBSTERAI, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchBalance: (credential, product2) => fetchLobsteraiCreditBalance(credential, product2),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -59104,7 +59316,7 @@ async function handleMethod(method, payload, signal) {
           const { product: product2 } = requireQoderFamily(req.provider);
           const values2 = [];
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+            const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
             if (!resolved) {
               values2.push({
                 accountId: account.id,
@@ -59169,7 +59381,7 @@ async function handleMethod(method, payload, signal) {
         }
         if (req.provider === TRAE.id) {
           const values2 = await collectCreditBalances(accounts, TRAE, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchBalance: (credential, product2) => fetchTraeCreditBalance(credential, product2),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -59183,7 +59395,7 @@ async function handleMethod(method, payload, signal) {
         }
         if (req.provider === MINIMAX.id) {
           const values2 = await collectCreditBalances(accounts, void 0, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchBalance: (credential) => fetchMinimaxCreditBalance(credential),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
@@ -59191,7 +59403,7 @@ async function handleMethod(method, payload, signal) {
         }
         if (req.provider === GEMINI.id) {
           const values2 = await collectCreditBalances(accounts, GEMINI, {
-            resolve: (ref) => ctx.credentials.resolve(ref),
+            resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchBalanceDetailed: async (credential) => {
               const { balance, error, tier } = await fetchGeminiCreditBalance(credential, GEMINI, { force: req.force === true });
               const extra = tier === void 0 ? void 0 : { accountTier: { label: tier.label, title: `${tier.name}\uFF08${tier.id}\uFF09` } };
@@ -59208,7 +59420,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === CLINE.id) {
           const values2 = [];
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+            const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
             if (!resolved) {
               values2.push({
                 accountId: account.id,
@@ -59243,7 +59455,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === LOOMY.id) {
           const values2 = [];
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+            const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
             if (!resolved) {
               values2.push({
                 accountId: account.id,
@@ -59278,7 +59490,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === RACCOON.id) {
           const values2 = [];
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+            const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
             if (!resolved) {
               values2.push({
                 accountId: account.id,
@@ -59313,7 +59525,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === ZCODE.id) {
           const values2 = [];
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+            const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
             if (!resolved) {
               values2.push({
                 accountId: account.id,
@@ -59367,7 +59579,7 @@ async function handleMethod(method, payload, signal) {
           return { ok: false, error: { code: "bad-request", message: `unsupported provider: ${req.provider}` } };
         }
         const values = await collectCreditBalances(accounts, product, {
-          resolve: (ref) => ctx.credentials.resolve(ref),
+          resolve: (ref) => liveCredentials(ctx).resolve(ref),
           warn: (msg) => ctx.logger?.warn?.(msg)
         });
         return {
@@ -59386,7 +59598,7 @@ async function handleMethod(method, payload, signal) {
         const accounts = await pool.listAccounts(req.provider);
         const values = [];
         for (const account of accounts) {
-          const resolved = await ctx.credentials.resolve(credentialRef13(account.credentialRef));
+          const resolved = await liveCredentials(ctx).resolve(credentialRef13(account.credentialRef));
           if (!resolved) {
             values.push({
               accountId: account.id,
@@ -59947,7 +60159,7 @@ async function handleMethod(method, payload, signal) {
         return { ok: true, value };
       }
       case "backup.export": {
-        const result = await exportBackup(pool, ctx.credentials);
+        const result = await exportBackup(pool, liveCredentials(ctx));
         const value = {
           payload: result.payload,
           warnings: result.warnings
@@ -59956,7 +60168,7 @@ async function handleMethod(method, payload, signal) {
       }
       case "backup.import": {
         const req = payload;
-        const result = await importBackup(ctx.credentials, pool, req.payload);
+        const result = await importBackup(liveCredentials(ctx), pool, req.payload);
         broadcastCatalogChanged(ctx);
         const value = {
           credentialsImported: result.credentialsImported,
@@ -62586,12 +62798,12 @@ var MinimaxAuth = class extends Service10 {
       ...credential,
       ...options.nickname === void 0 ? {} : { nickname: options.nickname }
     };
-    await this.ctx.credentials.set(credentialRef14(options.refName), JSON.stringify(payload));
+    await liveCredentials(this.ctx).set(credentialRef14(options.refName), JSON.stringify(payload));
     this.lastRefreshError = void 0;
     return { ...credential.account_id === void 0 ? {} : { accountId: credential.account_id } };
   }
   async resolveDefaultCredential() {
-    const resolved = await this.ctx.credentials.resolve(credentialRef14(this.credentialRefName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef14(this.credentialRefName));
     if (!resolved) return void 0;
     return parseMinimaxCredential(resolved.value);
   }
@@ -62609,7 +62821,7 @@ var MinimaxAuth = class extends Service10 {
         this.fetchImpl,
         this.product
       );
-      await this.ctx.credentials.set(credentialRef14(this.credentialRefName), JSON.stringify(next));
+      await liveCredentials(this.ctx).set(credentialRef14(this.credentialRefName), JSON.stringify(next));
       this.lastRefreshError = void 0;
     } catch (error) {
       const message2 = error instanceof Error ? error.message : String(error);
@@ -62619,7 +62831,7 @@ var MinimaxAuth = class extends Service10 {
   }
   async refreshAccountCredential(refName, pool, accountId) {
     const ref = credentialRef14(refName);
-    const resolved = await this.ctx.credentials.resolve(ref);
+    const resolved = await liveCredentials(this.ctx).resolve(ref);
     if (!resolved) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
     const credential = parseMinimaxCredential(resolved.value);
     if (!credential) throw new Error("\u51ED\u636E\u89E3\u6790\u5931\u8D25");
@@ -62628,7 +62840,7 @@ var MinimaxAuth = class extends Service10 {
     }
     if (pool === void 0) {
       const next = await this.refreshCredentialFor(credential);
-      await this.ctx.credentials.set(ref, JSON.stringify(next));
+      await liveCredentials(this.ctx).set(ref, JSON.stringify(next));
       return;
     }
     await refreshAccountWithReconcile({
@@ -62639,7 +62851,7 @@ var MinimaxAuth = class extends Service10 {
       credential,
       accessors: MINIMAX_EXPIRY_ACCESSORS,
       refresh: (c) => this.refreshCredentialFor(c),
-      save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+      save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
       warn: (message2) => this.ctx.logger?.warn?.(message2),
       info: (message2) => this.ctx.logger?.info?.(message2)
     });
@@ -62650,7 +62862,7 @@ var MinimaxAuth = class extends Service10 {
       if (!entry.refreshable) continue;
       try {
         const ref = credentialRef14(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) {
           await pool.updateAccount(entry.id, { refreshable: false });
           continue;
@@ -62669,7 +62881,7 @@ var MinimaxAuth = class extends Service10 {
           accessors: MINIMAX_EXPIRY_ACCESSORS,
           current: entry,
           refresh: (c) => this.refreshCredentialFor(c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+          save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
       } catch (error) {
@@ -63652,7 +63864,7 @@ var GeminiAuth = class extends Service11 {
     return queue;
   }
   async readCredential(refName) {
-    const resolved = await this.ctx.credentials.resolve(credentialRef15(refName));
+    const resolved = await liveCredentials(this.ctx).resolve(credentialRef15(refName));
     if (!resolved) return void 0;
     return parseGeminiCredential(resolved.value);
   }
@@ -63674,7 +63886,7 @@ var GeminiAuth = class extends Service11 {
     return started;
   }
   async persistLogin(credential, options) {
-    await this.ctx.credentials.set(credentialRef15(options.refName), JSON.stringify(credential));
+    await liveCredentials(this.ctx).set(credentialRef15(options.refName), JSON.stringify(credential));
     return credential.sub === void 0 ? {} : { accountId: credential.sub };
   }
   async resolveDefaultCredential() {
@@ -63689,7 +63901,7 @@ var GeminiAuth = class extends Service11 {
       throw new GeminiRefreshTokenExpiredError("\u51ED\u636E\u7F3A\u5C11 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
     }
     const next = await this.refreshCredential(credential);
-    await this.ctx.credentials.set(credentialRef15(this.credentialRefName), JSON.stringify(next));
+    await liveCredentials(this.ctx).set(credentialRef15(this.credentialRefName), JSON.stringify(next));
   }
   async refreshAccountCredential(refName, pool, accountId) {
     await this.queueFor(refName).run(async () => {
@@ -63701,7 +63913,7 @@ var GeminiAuth = class extends Service11 {
       const ref = credentialRef15(refName);
       if (pool === void 0) {
         const next = await this.refreshCredential(credential);
-        await this.ctx.credentials.set(ref, JSON.stringify(next));
+        await liveCredentials(this.ctx).set(ref, JSON.stringify(next));
         return;
       }
       await refreshAccountWithReconcile({
@@ -63712,7 +63924,7 @@ var GeminiAuth = class extends Service11 {
         credential,
         accessors: GEMINI_EXPIRY_ACCESSORS,
         refresh: (c) => this.refreshCredential(c),
-        save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+        save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
         warn: (message2) => this.ctx.logger?.warn?.(message2),
         info: (message2) => this.ctx.logger?.info?.(message2)
       });
@@ -63724,7 +63936,7 @@ var GeminiAuth = class extends Service11 {
       const ref = credentialRef15(entry.credentialRef);
       let credential;
       try {
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) {
           if (entry.refreshable) await pool.updateAccount(entry.id, { refreshable: false });
           continue;
@@ -63748,7 +63960,7 @@ var GeminiAuth = class extends Service11 {
           accessors: GEMINI_EXPIRY_ACCESSORS,
           current: entry,
           refresh: (c) => this.refreshCredentialUnderLock(entry.credentialRef, c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+          save: (c) => liveCredentials(this.ctx).set(ref, JSON.stringify(c)),
           warn: (message2) => this.ctx.logger?.warn?.(message2),
           info: (message2) => this.ctx.logger?.info?.(message2)
         });
@@ -63804,7 +64016,7 @@ var GeminiAuth = class extends Service11 {
     for (const entry of entries) {
       try {
         const ref = credentialRef15(entry.credentialRef);
-        const resolved = await this.ctx.credentials.resolve(ref);
+        const resolved = await liveCredentials(this.ctx).resolve(ref);
         if (!resolved) continue;
         let credential = parseGeminiCredential(resolved.value);
         if (credential === void 0) continue;
@@ -63814,7 +64026,7 @@ var GeminiAuth = class extends Service11 {
           credential = { ...credential };
           if (info.sub !== void 0) credential.sub = info.sub;
           if (info.email !== void 0) credential.email = info.email;
-          await this.ctx.credentials.set(ref, JSON.stringify(credential));
+          await liveCredentials(this.ctx).set(ref, JSON.stringify(credential));
         }
         const target = geminiAccountLabel(credential);
         if (target !== void 0 && target !== entry.nickname) {
@@ -64715,6 +64927,8 @@ function makeReadImageRequest(ctx) {
   };
 }
 function apply(ctx, config = {}) {
+  const runtime = markPackRuntime(ctx);
+  ctx.effect(() => () => { clearPackRuntime(runtime); }, "channel-pack: runtime lifetime");
   const network = createChannelFetch({ outlet: config.outlet });
   const signedNetwork = createDirectFetch({ outlet: config.outlet });
   const detachSignedNetwork = attachDirectFetch(signedNetwork.fetch);
@@ -64742,7 +64956,7 @@ function apply(ctx, config = {}) {
     "llm-zcode",
     "llm-gemini"
   );
-  const service = new CodeArtsAuth(ctx, { fetcher: signedNetwork.fetch });
+  const service = new CodeArtsAuth(ctx, { fetcher: signedNetwork.fetch, ...(typeof config.codeArtsLockDir === "string" && config.codeArtsLockDir.length > 0 ? { lockDir: config.codeArtsLockDir } : {}) });
   const pool = new AccountPool(ctx);
   configureDeadModelStore(ctx);
   const tokenLedgerStore = createTokenLedgerStore(ctx);
@@ -64784,7 +64998,7 @@ function apply(ctx, config = {}) {
     accountPool: pool
   });
   const resolveBuddyCredentialByRef = async (refName) => {
-    const resolved = await ctx.credentials.resolve(credentialRef16(refName));
+    const resolved = await liveCredentials(ctx).resolve(credentialRef16(refName));
     if (!resolved) return void 0;
     try {
       return JSON.parse(resolved.value);
@@ -64883,7 +65097,7 @@ function apply(ctx, config = {}) {
         return available2.credential;
       }
       throwIfAllAccountsRateLimited(CODEBUDDY, modelId);
-      const resolved = await ctx.credentials.resolve(credentialRef16(BUDDY_CREDENTIAL_REF));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(BUDDY_CREDENTIAL_REF));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -64918,7 +65132,7 @@ function apply(ctx, config = {}) {
         return available2.credential;
       }
       throwIfAllAccountsRateLimited(WORKBUDDY, modelId);
-      const resolved = await ctx.credentials.resolve(credentialRef16(WORKBUDDY.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(WORKBUDDY.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -64943,7 +65157,7 @@ function apply(ctx, config = {}) {
         reportLedgerAccount(LOBSTERAI.id, available2.entry.id);
         return available2.credential;
       }
-      const resolved = await ctx.credentials.resolve(credentialRef16(LOBSTERAI.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(LOBSTERAI.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -64976,7 +65190,7 @@ function apply(ctx, config = {}) {
       }
       activeQoderAccountId.set(QODER.id, void 0);
       throwIfAllAccountsRateLimited(QODER, modelId);
-      const resolved = await ctx.credentials.resolve(credentialRef16(QODER.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(QODER.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65007,7 +65221,7 @@ function apply(ctx, config = {}) {
       }
       activeQoderAccountId.set(QODER_CN.id, void 0);
       throwIfAllAccountsRateLimited(QODER_CN, modelId);
-      const resolved = await ctx.credentials.resolve(credentialRef16(QODER_CN.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(QODER_CN.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65035,7 +65249,7 @@ function apply(ctx, config = {}) {
         reportLedgerAccount(TRAE.id, available2.entry.id);
         return available2.credential;
       }
-      const resolved = await ctx.credentials.resolve(credentialRef16(TRAE.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(TRAE.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65065,7 +65279,7 @@ function apply(ctx, config = {}) {
       if (activeClineAccountId.length > 0) reportLedgerAccount(CLINE.id, activeClineAccountId);
       if (available2) return available2.credential;
       throwIfAllAccountsRateLimited(CLINE, modelId);
-      const resolved = await ctx.credentials.resolve(credentialRef16(CLINE.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(CLINE.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65086,7 +65300,7 @@ function apply(ctx, config = {}) {
   });
   const loomy = new LoomyAuth(ctx);
   const resolveLoomyCredentialByRef = async (refName) => {
-    const resolved = await ctx.credentials.resolve(credentialRef16(refName));
+    const resolved = await liveCredentials(ctx).resolve(credentialRef16(refName));
     if (!resolved) return void 0;
     try {
       return JSON.parse(resolved.value);
@@ -65130,7 +65344,7 @@ function apply(ctx, config = {}) {
         }
       }
       throwIfAllAccountsRateLimited(LOOMY, modelId);
-      const resolved = await ctx.credentials.resolve(credentialRef16(LOOMY.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(LOOMY.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65143,7 +65357,7 @@ function apply(ctx, config = {}) {
       if (accountId !== void 0 && entry === void 0) throw new Error("loomy: account no longer exists");
       if (entry) await loomy.refreshAccountCredential(entry.credentialRef, pool, entry.id);
       else await loomy.refresh();
-      const resolved = await ctx.credentials.resolve(credentialRef16(entry?.credentialRef ?? LOOMY.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(entry?.credentialRef ?? LOOMY.defaultCredentialRef));
       if (!resolved) throw new Error("loomy: credential no longer exists");
       return JSON.parse(resolved.value);
     },
@@ -65158,7 +65372,7 @@ function apply(ctx, config = {}) {
     },
     fetchRemoteModels: async () => {
       const available2 = await pool.getAvailableAccount(LOOMY.id, "");
-      const resolved = available2 !== null && available2 !== void 0 ? { value: JSON.stringify(available2.credential) } : await ctx.credentials.resolve(credentialRef16(LOOMY.defaultCredentialRef));
+      const resolved = available2 !== null && available2 !== void 0 ? { value: JSON.stringify(available2.credential) } : await liveCredentials(ctx).resolve(credentialRef16(LOOMY.defaultCredentialRef));
       if (resolved === void 0) return [];
       let credential;
       try {
@@ -65187,7 +65401,7 @@ function apply(ctx, config = {}) {
         return available2.credential;
       }
       throwIfAllAccountsRateLimited(RACCOON, modelId);
-      const resolved = await ctx.credentials.resolve(credentialRef16(RACCOON.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(RACCOON.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65200,7 +65414,7 @@ function apply(ctx, config = {}) {
       if (accountId !== void 0 && entry === void 0) throw new Error("raccoon: account no longer exists");
       if (entry) await raccoon.refreshAccountCredential(entry.credentialRef, pool, entry.id);
       else await raccoon.refresh();
-      const resolved = await ctx.credentials.resolve(credentialRef16(entry?.credentialRef ?? RACCOON.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(entry?.credentialRef ?? RACCOON.defaultCredentialRef));
       if (!resolved) throw new Error("raccoon: credential no longer exists");
       return JSON.parse(resolved.value);
     },
@@ -65225,7 +65439,7 @@ function apply(ctx, config = {}) {
         reportLedgerAccount(MINIMAX.id, available2.entry.id);
         return available2.credential;
       }
-      const resolved = await ctx.credentials.resolve(credentialRef16(MINIMAX.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(MINIMAX.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65263,7 +65477,7 @@ function apply(ctx, config = {}) {
         reportLedgerAccount(GEMINI.id, available2.entry.id);
         return available2.credential;
       }
-      const resolved = await ctx.credentials.resolve(credentialRef16(GEMINI.defaultCredentialRef));
+      const resolved = await liveCredentials(ctx).resolve(credentialRef16(GEMINI.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
         return JSON.parse(resolved.value);
@@ -65292,7 +65506,7 @@ function apply(ctx, config = {}) {
     persistProject: async (value) => {
       const available2 = await pool.getAvailableAccount(GEMINI.id, "");
       const ref = available2 ? available2.entry.credentialRef : credentialRef16(GEMINI.defaultCredentialRef);
-      await ctx.credentials.set(credentialRef16(ref), value);
+      await liveCredentials(ctx).set(credentialRef16(ref), value);
     },
     ...ctx.logger === void 0 ? {} : { logger: ctx.logger }
   });
@@ -65388,7 +65602,6 @@ function apply(ctx, config = {}) {
   });
   const REFRESH_INTERVAL_MS = 30 * 60 * 1e3;
   const refreshTargets = [
-    ["codearts", (p) => service.refreshAll(p)],
     ["buddy", (p) => buddy.refreshAll(p)],
     ["workbuddy", (p) => workbuddy.refreshAll(p)],
     ["lobsterai", (p) => lobsterai.refreshAll(p)],
@@ -65456,7 +65669,7 @@ function apply(ctx, config = {}) {
     opencodeAdapter = registerOpencodeLlm(ctx, {
       identitySlots: async () => listIdentitySlots(
         await Promise.all(pool.listAccountsByProvider(OPENCODE.id).map(async (entry) => {
-          const resolved = await ctx.credentials.resolve(credentialRef16(entry.credentialRef)).catch(() => void 0);
+          const resolved = await liveCredentials(ctx).resolve(credentialRef16(entry.credentialRef)).catch(() => void 0);
           let parsed = {};
           if (resolved !== void 0) {
             try {
@@ -65494,7 +65707,7 @@ function apply(ctx, config = {}) {
     });
     void ensureDefaultAnonymousSlot(
       (entry) => pool.addAccount(entry),
-      (refName, value) => ctx.credentials.set(credentialRef16(refName), value),
+      (refName, value) => liveCredentials(ctx).set(credentialRef16(refName), value),
       () => pool.listAccountsByProvider(OPENCODE.id),
       () => pool.listAccountsByProvider(OPENCODE.id).some((e) => e.id.startsWith(`${OPENCODE.id}-anon-`))
     ).then((id) => {
@@ -65555,6 +65768,7 @@ function apply(ctx, config = {}) {
   void pool.sweepExpiredRateLimits().catch((error) => {
     ctx.logger?.warn?.(`[channel-pack] 清理过期限流标记失败：${String(error)}`);
   });
+  return { pool, service, buddy, workbuddy, adapters: modelAdapters };
 }
 export {
   Config,

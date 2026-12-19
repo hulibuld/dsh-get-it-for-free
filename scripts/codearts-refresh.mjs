@@ -16,7 +16,7 @@
 // 依赖：只用 node 内置模块。ES256 签名自己拼（不依赖 jose）。
 
 import { createRequire } from 'node:module';
-import { readFileSync, writeFileSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, copyFileSync, unlinkSync, statSync, linkSync, mkdirSync } from 'node:fs';
 import { createPrivateKey, sign as cryptoSign, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -95,7 +95,9 @@ async function refreshCredential(cred) {
     const msg = `STS ${res.status}${data ? ' ' + JSON.stringify(data) : ''}`;
     const err = new Error(msg);
     const code = String(data?.error_code ?? '');
-    err.terminal = data?.error === 'invalid_grant' || code.includes('ExpiredRefreshToken');
+    const tokenUsed = res.status === 400 && (code === 'STS5.1806' || /has been used|invalid refresh token/i.test(String(data?.error_msg ?? data?.error ?? '')));
+    err.tokenUsed = tokenUsed;
+    err.terminal = !tokenUsed && (data?.error === 'invalid_grant' || code.includes('ExpiredRefreshToken'));
     throw err;
   }
   return {
@@ -110,46 +112,132 @@ async function refreshCredential(cred) {
 }
 
 const rows = [];
-const text = readFileSync(credPath, 'utf8');
 let changed = 0;
-const lines = text.split('\n');
-const out = [];
+// 与插件里的 sweeper 共用同一份只供一个写入方的约定：同一 credentialRef 靠跨进程文件锁互斥，
+// 进锁后必须重读文件里最新的那一份；拿不到锁就跳过这个账号（下轮再来），绝不拿旧 refresh_token 去撞。
+const LOCK_STALE_MS = 90_000;
+const LOCK_WAIT_MS = 8_000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function lockPathOf(ref) {
+  const safe = String(ref || 'default').replace(/[^A-Za-z0-9_.-]/g, '_');
+  return join(homedir(), '.dsh', 'channel-pack', 'locks', `codearts-${safe}.lock`);
+}
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid || process.platform === 'win32') return true;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+async function withLock(ref, fn) {
+  const lockPath = lockPathOf(ref);
+  try { mkdirSync(join(homedir(), '.dsh', 'channel-pack', 'locks'), { recursive: true }); } catch {}
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let payload;
+  for (;;) {
+    payload = { pid: process.pid, at: Date.now(), nonce: randomBytes(8).toString('hex') };
+    const temp = lockPath + '.' + process.pid + '.' + payload.nonce + '.tmp';
+    let acquired = false;
+    try {
+      writeFileSync(temp, JSON.stringify(payload), { mode: 0o600, flag: 'wx' });
+      linkSync(temp, lockPath);
+      acquired = true;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') { try { unlinkSync(temp); } catch {} return undefined; }
+    } finally {
+      try { unlinkSync(temp); } catch {}
+    }
+    if (acquired) break;
+    let held;
+    try { held = JSON.parse(readFileSync(lockPath, 'utf8')); } catch { held = undefined; }
+    if (held === undefined) {
+      let age = Infinity;
+      try { age = Date.now() - statSync(lockPath).mtimeMs; } catch { age = Infinity; }
+      if (age >= 1500) { try { unlinkSync(lockPath); } catch {} continue; }
+      if (Date.now() >= deadline) return undefined;
+      await sleep(50 + Math.floor(Math.random() * 50));
+      continue;
+    }
+    if (Date.now() - held.at > LOCK_STALE_MS || !pidAlive(held.pid)) {
+      try {
+        const again = JSON.parse(readFileSync(lockPath, 'utf8'));
+        if (again.pid === held.pid && again.at === held.at && again.nonce === held.nonce) unlinkSync(lockPath);
+      } catch {}
+      continue;
+    }
+    if (Date.now() >= deadline) return undefined;
+    await sleep(50 + Math.floor(Math.random() * 50));
+  }
+  try { return await fn(); }
+  finally {
+    try {
+      const now = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (now.pid === payload.pid && now.nonce === payload.nonce) unlinkSync(lockPath);
+    } catch {}
+  }
+}
+function lineFor(ref, cred) {
+  const indent = '  ';
+  return `${indent}${ref}: '${JSON.stringify(cred)}'`;
+}
 
-for (const line of lines) {
+const originalLines = readFileSync(credPath, 'utf8').split('\n');
+
+for (const line of originalLines) {
   const m = REF_LINE_RE.exec(line);
-  if (!m) { out.push(line); continue; }
-  const [, indent, ref, raw] = m;
+  if (!m) continue;
+  const [, , ref, raw] = m;
   let cred;
-  try { cred = JSON.parse(raw); } catch { out.push(line); continue; }
+  try { cred = JSON.parse(raw); } catch { continue; }
   const exp = cred.expires_at ? Date.parse(cred.expires_at) : NaN;
   const left = Number.isFinite(exp) ? exp - Date.now() : NaN;
   const row = { ref, expiresAt: cred.expires_at ?? null, minutesLeft: Number.isFinite(left) ? Math.round(left / 60000) : null };
   rows.push(row);
 
   const ready = Boolean(cred.refresh_token && cred.code_verifier && cred.dpop_private_key_jwk);
-  if (dry) { row.action = ready ? 'would-check' : 'no-refresh-material'; out.push(line); continue; }
-  if (!ready) { row.action = 'no-refresh-material'; out.push(line); continue; }
-  if (!force && Number.isFinite(left) && left > EARLY_MS) { row.action = 'fresh'; out.push(line); continue; }
+  if (dry) { row.action = ready ? 'would-check' : 'no-refresh-material'; continue; }
+  if (!ready) { row.action = 'no-refresh-material'; continue; }
+  if (!force && Number.isFinite(left) && left > EARLY_MS) { row.action = 'fresh'; continue; }
 
   try {
-    const next = await refreshCredential(cred);
-    row.action = 'refreshed';
-    row.newExpiresAt = next.expires_at;
-    row.akChanged = next.access_key_id !== cred.access_key_id;
-    out.push(`${indent}${ref}: '${JSON.stringify(next)}'`);
-    changed++;
+    await withLock(ref, async () => {
+      // 锁内重读最新值：别的进程（插件 sweeper）可能刚轮换过，拿到新值就采纳，不再用旧 token。
+      const freshText = readFileSync(credPath, 'utf8');
+      const freshLine = freshText.split('\n').find((l) => l.startsWith(`  ${ref}: '`));
+      const fresh = freshLine ? (() => { try { return JSON.parse(REF_LINE_RE.exec(freshLine)[3]); } catch { return null; } })() : null;
+      if (fresh && fresh.refresh_token && fresh.refresh_token !== cred.refresh_token) {
+        row.action = 'refreshed-externally';
+        row.newExpiresAt = fresh.expires_at ?? null;
+        return;
+      }
+      const next = await refreshCredential(fresh ?? cred);
+      row.action = 'refreshed';
+      row.newExpiresAt = next.expires_at;
+      row.akChanged = next.access_key_id !== (fresh ?? cred).access_key_id;
+      // 只改这一行，保留文件其余内容（注释、缩进、其它账号）不动。
+      const latestLines = readFileSync(credPath, 'utf8').split('\n');
+      const idx = latestLines.findIndex((l) => l.startsWith(`  ${ref}: '`));
+      if (idx >= 0) latestLines[idx] = lineFor(ref, next);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      copyFileSync(credPath, `${credPath}.bak-codearts-${stamp}`);
+      writeFileSync(credPath, latestLines.join('\n'));
+      changed++;
+    });
   } catch (err) {
     row.action = 'failed';
     row.error = String(err.message).slice(0, 300);
     row.terminal = Boolean(err.terminal);
-    out.push(line);
+    if (err?.tokenUsed) {
+      await sleep(300);
+      const again = readFileSync(credPath, 'utf8').split('\n').find((l) => l.startsWith(`  ${ref}: '`));
+      let adopted = null;
+      try { adopted = again ? JSON.parse(REF_LINE_RE.exec(again)[3]) : null; } catch {}
+      if (adopted && adopted.refresh_token && adopted.refresh_token !== cred.refresh_token) {
+        row.action = 'refreshed-externally';
+        row.newExpiresAt = adopted.expires_at ?? null;
+        row.terminal = false;
+        delete row.error;
+      }
+    }
   }
-}
-
-if (!dry && changed > 0) {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  copyFileSync(credPath, `${credPath}.bak-codearts-${stamp}`);
-  writeFileSync(credPath, out.join('\n'));
 }
 
 console.log(JSON.stringify({ file: credPath, dry, force, refreshed: changed, accounts: rows }, null, 2));

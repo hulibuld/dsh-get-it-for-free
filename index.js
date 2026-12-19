@@ -1099,6 +1099,7 @@ export function apply(ctx, config) {
   let channelPack = { state: 'pending', error: '' }
 // 动态 import 进来的 channel-pack 模块——每日刷新模型目录时直接用它，比绕宿主 RPC 可靠。
   let channelPackModule
+  let channelPackRuntime = null
   ctx.inject(['credentials', 'commands', 'llm'], scoped => {
     let stopped = false
 // CLI 通道要读同一批令牌：凭据服务在宿主里，这里把作用域里的那份留给它用。
@@ -1114,7 +1115,8 @@ export function apply(ctx, config) {
       }
       return credentialRefOf === null ? name : credentialRefOf(name)
     }
-    codeArtsSweep = async ({ force = false } = {}) => {
+    let codeArtsSweepInFlight = null
+    const runCodeArtsSweep = async ({ force = false } = {}) => {
       const service = credentialsService
       if (service === undefined) return { checked: 0, skipped: true, reason: '凭据服务未就绪' }
       const result = await sweepCodeArts({
@@ -1130,7 +1132,14 @@ export function apply(ctx, config) {
           return rows
             .filter(row => row !== null && typeof row === 'object' && row.provider === 'codearts')
             .filter(row => typeof row.credentialRef === 'string' && row.credentialRef !== '')
-            .map(row => ({ id: String(row.id), credentialRef: String(row.credentialRef), nickname: row.nickname }))
+            .map(row => ({
+              id: String(row.id),
+              credentialRef: String(row.credentialRef),
+              nickname: row.nickname,
+              enabled: row.enabled !== false,
+              dead: row.dead === true,
+              needsRelogin: row.needsRelogin === true,
+            }))
         },
         read: async ref => {
           const resolved = await service.resolve(await refOfCodeArts(ref))
@@ -1138,6 +1147,26 @@ export function apply(ctx, config) {
         },
         write: async (ref, value) => {
           await service.set(await refOfCodeArts(ref), value)
+        },
+        isAlive: () => !stopped,
+        markDead: async (row, reason) => {
+          const pool = channelPackRuntime?.pool
+          if (pool === undefined || typeof pool.updateAccount !== 'function') return
+          await pool.updateAccount(row.id, {
+            dead: true,
+            deadReason: String(reason).slice(0, 160),
+            refreshable: false,
+            needsRelogin: true,
+            needsReloginAt: Date.now(),
+          })
+        },
+        revive: async (row, next) => {
+          const pool = channelPackRuntime?.pool
+          if (pool === undefined || typeof pool.updateAccount !== 'function') return
+          const patch = { dead: false, deadReason: '', refreshable: true, needsRelogin: false, needsReloginAt: 0 }
+          const exp = next?.expires_at ? Date.parse(next.expires_at) : Number.NaN
+          if (Number.isFinite(exp)) patch.expiresAt = exp
+          await pool.updateAccount(row.id, patch)
         },
         log: line => {
           if (String(line).includes('[WARN]')) logger.warn?.(`get-it-for-free: ${line}`)
@@ -1153,6 +1182,18 @@ export function apply(ctx, config) {
       codeArtsLastSweep = result
       if (result.refreshed > 0) emitTopology()
       return result
+    }
+// 同一时刻只允许一轮；手动触发/预热/定时共用在飞的这一轮，热重载后由 stopped 让旧一轮自行收尾。
+    codeArtsSweep = async options => {
+      if (stopped) return { checked: 0, refreshed: 0, skipped: true, reason: '插件已停止' }
+      if (codeArtsSweepInFlight !== null) return codeArtsSweepInFlight
+      const pending = runCodeArtsSweep(options)
+      codeArtsSweepInFlight = pending
+      try {
+        return await pending
+      } finally {
+        if (codeArtsSweepInFlight === pending) codeArtsSweepInFlight = null
+      }
     }
 // 接线处兜底：见 backgroundSweep 的注释（2026-12-04 ENOTFOUND 崩溃）。
     codeArtsSweep = backgroundSweep('CodeArts 令牌续期', codeArtsSweep, reason => ({ checked: 0, refreshed: 0, skipped: true, reason }))
@@ -1224,10 +1265,11 @@ export function apply(ctx, config) {
     void import('./vendor/channel-pack/pack.js').then(pack => {
       if (stopped) return
       channelPackModule = pack
-      pack.apply(scoped, {
+      channelPackRuntime = pack.apply(scoped, {
         disableOpencode: true,
         outlet: { active: egressActive, fetch: egressFetch, fetchSigned: (input, init, send) => egressFetch(input, init, send) },
-      })
+      }) ?? null
+      if (stopped) { channelPackRuntime = null; return }
       channelPack = { state: 'ready', error: '' }
       logger.info?.('get-it-for-free: free-channel pack mounted (CodeArts, CodeBuddy, and 11 more)')
     }).catch(error => {
@@ -2045,9 +2087,12 @@ export function createApiRoutes(deps) {
                 ...reply.value,
                 accounts: reply.value.accounts.map(row => {
                   const auth = byId.get(row.id)
-                  return auth !== undefined && (auth.authExpiresAt !== undefined || auth.authDaysLeft !== undefined)
+                  const merged = auth !== undefined && (auth.authExpiresAt !== undefined || auth.authDaysLeft !== undefined)
                     ? { ...row, authExpiresAt: auth.authExpiresAt ?? null, authDaysLeft: auth.authDaysLeft ?? null }
                     : row
+                  return auth?.needsRelogin === true || merged.needsRelogin === true
+                    ? { ...merged, needsRelogin: true, needsReloginAt: auth?.needsReloginAt ?? merged.needsReloginAt ?? null }
+                    : merged
                 }),
               },
             }

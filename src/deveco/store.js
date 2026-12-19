@@ -22,6 +22,7 @@ function paths(env) {
     dir,
     credential: path.join(dir, 'deveco.json'),
     models: path.join(dir, 'deveco-models.json'),
+    conversations: path.join(dir, 'deveco-sessions.json'),
   }
 }
 
@@ -167,5 +168,77 @@ export function writeModelCache(entry, env = process.env) {
   } catch {
     return false
   }
+}
+
+// ---------------------------------------------------------------------------
+// 会话亲和：上游按 (Session-Id, Chat-Id) 认「一个会话」，每轮都换 Chat-Id 会被
+// 当成每轮新开一个会话，几轮就把「New session request rate exceeded」配额打满。
+// 按 DSH 会话 id（拿不到时按首条用户消息）映射一份固定的 Chat-Id，落盘以便
+// 插件热重载 / 进程重启后继续复用同一个上游会话。
+// ---------------------------------------------------------------------------
+
+const CONVERSATION_MAP_LIMIT = 500
+const HEX32 = /^[0-9a-f]{32}$/
+
+export function readConversationMap(env = process.env) {
+  const out = new Map()
+  const raw = readJson(paths(env).conversations)
+  const rows = raw?.conversations
+  if (rows === null || typeof rows !== 'object' || Array.isArray(rows)) return out
+  for (const [key, value] of Object.entries(rows)) {
+    if (!HEX32.test(key)) continue
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
+    const chatId = typeof value.chatId === 'string' && HEX32.test(value.chatId) ? value.chatId : ''
+    if (chatId === '') continue
+    out.set(key, {
+      chatId,
+      sessionId: typeof value.sessionId === 'string' ? value.sessionId : '',
+      at: Number(value.at) || 0,
+    })
+  }
+  return out
+}
+
+export function rememberConversation(map, key, record, env = process.env) {
+  if (!HEX32.test(key)) return false
+  const rows = {}
+  const entries = [...map.entries()].sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0)).slice(0, CONVERSATION_MAP_LIMIT)
+  for (const [entryKey, value] of entries) {
+    if (!HEX32.test(entryKey)) continue
+    rows[entryKey] = { chatId: String(value.chatId ?? ''), sessionId: String(value.sessionId ?? ''), at: Number(value.at) || 0 }
+  }
+  try {
+    writeJson(paths(env).conversations, { version: 1, at: Date.now(), conversations: rows })
+    return true
+  } catch {
+    return false
+  }
+}
+
+// 会话键：优先用宿主给的真实会话 id（稳定、不随系统提示词里的时间/路径变化）；
+// 没有就退到第一条用户消息的摘要（官方客户端也是这么稳定会话的）。
+export function conversationKey(sessionId, messages) {
+  const rawId = typeof sessionId === 'string' ? sessionId.trim() : ''
+  const seed = rawId !== '' ? rawId : firstUserText(messages)
+  let hash = 2166136261
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i)
+    hash = Math.imul(hash, 16777619) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0').repeat(4)
+}
+
+function firstUserText(messages) {
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role !== 'user') continue
+    if (typeof message.content === 'string' && message.content.trim() !== '') return message.content.trim()
+    if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (typeof part === 'string' && part.trim() !== '') return part.trim()
+        if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim() !== '') return part.text.trim()
+      }
+    }
+  }
+  return 'global'
 }
 

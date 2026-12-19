@@ -57,6 +57,12 @@ export function classifyFailure(status, payload, retryAfterMs) {
   if (type !== 'permission_error' && (type === 'insufficient_quota' || error.code === 'insufficient_quota')) {
     return new UpstreamError(message, CODE.exhausted, { status, type })
   }
+  // DevEco 的「新会话数限流」：HTTP 200 + JSON/SSE 包里的 error，
+  // type=UserSessionLimitExceeded、code="403"，文案是 New session request rate exceeded。
+  // 它不是登录失效，也不是模型不可用；按配额/限流处理（RATE_LIMIT），别落到兜底 SERVER。
+  if (type === 'UserSessionLimitExceeded' || /new session request rate exceeded/i.test(flat)) {
+    return new UpstreamError(message, CODE.quota, { status: status ?? 403, type, providerRetryAfterMs: retryAfterMs })
+  }
   if (type !== 'permission_error' && (status === 429 || type === 'FreeUsageLimitError' || /usage limit|rate limit/i.test(flat))) {
     return new UpstreamError(message, CODE.quota, { status, type, providerRetryAfterMs: retryAfterMs })
   }

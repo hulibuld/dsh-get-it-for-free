@@ -445,6 +445,7 @@ window.__ModuleLoader__.load({
         'chan.login.failed': '登录未完成：{reason}',
         'chan.paste.done': '已接入秒悟。',
         'chan.acct.dead': '需要重新登录',
+        'chan.auth.needsRelogin': '授权已失效，需重新登录',
         'chan.acct.relogin': '重登此账号',
         'chan.login.window': '正在等你在登录窗里完成登录…',
         'chan.test.ok': '连接正常（{ms} ms）',
@@ -1217,6 +1218,7 @@ window.__ModuleLoader__.load({
         'chan.login.failed': 'Sign-in did not complete: {reason}',
         'chan.paste.done': 'Connected: 秒悟.',
         'chan.acct.dead': 'Sign in again',
+        'chan.auth.needsRelogin': 'Authorization expired — sign in again',
         'chan.acct.relogin': 'Reconnect this account',
         'chan.login.window': 'Waiting for you to finish signing in the login window…',
         'chan.test.ok': 'Connection healthy ({ms} ms)',
@@ -4217,6 +4219,13 @@ function sameChannelTransport(left, right) {
       return ago(entry.expiresAt, t.locale)
     }
     function authExpiryBadge(entry, t) {
+// 续期被上游判为已失效（refresh_token 已作废或已被用掉）时，JWT 里的 exp 还没到也不代表还能用。
+      if (entry?.needsRelogin === true || entry?.dead === true) {
+        return h('span', {
+          className: 'ofm_tagpill authdanger',
+          title: t('chan.auth.needsRelogin'),
+        }, t('chan.auth.needsRelogin'))
+      }
       const days = entry?.authDaysLeft
       if (!Number.isFinite(days)) return null
       const at = typeof entry?.authExpiresAt === 'string' ? Date.parse(entry.authExpiresAt) : Number.NaN

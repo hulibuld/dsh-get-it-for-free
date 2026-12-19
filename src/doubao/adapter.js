@@ -20,6 +20,12 @@ const DEFAULT_MAX_TOKENS = 8192
 const RETRY_MAX = 3
 const RETRY_DELAYS_MS = [1500, 4000, 9000]
 const RETRYABLE_CODES = new Set([ERROR.RISK_CONTROL, 'TM.00001041'])
+// 豆包目录里 header 为 default_mode '3' 的条目都归「工作任务」通道（含全部 person-* 第三方模型）；
+// 对话形态能用的只有 default_mode '1' 的「快速」「专家」。这里是缓存还没刷新时的兜底判据。
+const KNOWN_TASK_ONLY_IDS = new Set(['9', 'seed-lite-7b', '5'])
+function looksTaskOnlyModel(id) {
+  return KNOWN_TASK_ONLY_IDS.has(id) || /^person-/.test(id)
+}
 
 function sleep(ms) {
   return new Promise(resolve => { setTimeout(resolve, ms) })
@@ -210,9 +216,15 @@ function explain(error) {
     }
     if (error.code === 'TM.00001041') return new Error('豆包这个账号的并发会话已满（3 个）：稍等再试')
     if (error.code === ERROR.SYSTEM_ERROR) {
+      if (error.taskMode === true) {
+        return new Error(
+          '豆包回 710020702 system error：这一轮走的是「工作任务」模式（agent_mode=1），它的执行运行时在豆包客户端进程里，外部客户端进不去（换模型、换账号、重试都一样）。' +
+          '选一个对话类模型再发；必须在任务模式下做的事，去豆包官方客户端里跑',
+        )
+      }
       return new Error(
-        '豆包回 710020702 system error：这一轮走的是「工作任务」模式，它的执行运行时在豆包客户端进程里，外部客户端进不去（换模型、换账号、重试都一样）。' +
-        '选一个对话类模型再发；必须在任务模式下做的事，去豆包官方客户端里跑',
+        '豆包回 710020702 system error：上游本轮返回系统错误（本次按对话模式发送，不是工作任务模式，也不是额度不足或登录失效）。' +
+        '若所选模型是「工作任务」专用（自动 / 2.1 Lite / 2.1 Pro 等），请改选对话类模型（豆包快速、专家等）；已在对话模式仍报此码时，稍后重试或换一个对话模型',
       )
     }
     return new Error(`豆包返回错误${error.code === '' ? '' : ` ${error.code}`}：${error.message}`)
@@ -336,9 +348,18 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
       'content-type': 'application/json',
     }
     const entry = (await roster()).find(row => row.id === modelId) ?? { id: modelId }
+// 本适配器没有实现豆包客户端的 tool_local 应答运行时：绝不能发 agent_mode=1（工作任务），
+// 否则上游必然回 710020702 system error。默认模式为「工作任务」的条目（含 person-* 第三方模型）
+// 在官方目录里就是任务通道，选到它们直接给出可行动提示，不拿对话形态去撞 710020702。
+    if (entry.isTaskMode === true || looksTaskOnlyModel(modelId)) {
+      throw new Error(
+        `豆包模型「${entry.name ?? modelId}」属于「工作任务」通道，它的执行运行时在豆包客户端进程里，当前渠道没有该运行时，发过去必回 710020702 system error。` +
+        '请在模型选择器改选对话类模型（豆包「快速」「专家」等）后再发；必须在任务模式下做的事，去豆包官方客户端里跑',
+      )
+    }
     const body = JSON.stringify(buildChatBody(prompt, {
       modelId,
-      taskMode: entry.isTaskMode === true,
+      taskMode: false,
       reasoningLevel: reasoningLevelOf(entry, options?.reasoningEffort),
     }))
     if (typeof globalThis.fetch !== 'function') {
@@ -393,7 +414,10 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
                 code = String(payload?.error_code ?? '')
                 message = String(payload?.error_msg ?? message)
               } catch { /* 用默认文案 */ }
-              throw new DoubaoError(code || 'STREAM_ERROR', message)
+              const failure = new DoubaoError(code || 'STREAM_ERROR', message)
+              failure.modelId = modelId
+              failure.taskMode = false
+              throw failure
             }
             if (frame.event === 'SSE_REPLY_END') {
               ended = true
@@ -468,7 +492,8 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
     },
     async listModels(provider) {
       const entries = await roster()
-      return entries.map(entry => {
+// 任务专用模型（名字以「工作任务」开头）当前渠道跑不了，不放进选择器，避免用户选中后整轮必败。
+      return entries.filter(entry => entry.isTaskMode !== true).map(entry => {
         const menu = effortMenuOf(entry)
         return {
           provider,
