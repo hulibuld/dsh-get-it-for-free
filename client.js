@@ -402,6 +402,9 @@ window.__ModuleLoader__.load({
         'chan.trae.desktop.import': '从桌面端导入',
         'chan.trae.desktop.done': '已从桌面端同步：新增 {added}，更新 {updated}',
         'chan.trae.desktop.none': '没有可导入的桌面端账号（或已全部在池里且未更新）',
+        'chan.wb.desktop.import': '从桌面端导入',
+        'chan.wb.desktop.done': '已从桌面端同步：新增 {added}，更新 {updated}',
+        'chan.wb.desktop.none': '没有可导入的 WorkBuddy AI 桌面端账号（或已全部在池里且未更新）',
         'chan.hide': '把这张卡收起来',
         'chan.hide.hint': '只是从这一页收起来：账号、令牌、模型都留着，随时加回来',
         'chan.add.title': '添加渠道',
@@ -1171,6 +1174,9 @@ window.__ModuleLoader__.load({
         'chan.trae.desktop.import': 'Import from desktop',
         'chan.trae.desktop.done': 'Synced from desktop: {added} added, {updated} updated',
         'chan.trae.desktop.none': 'No desktop account to import (or all already in pool and not newer)',
+        'chan.wb.desktop.import': 'Import from desktop',
+        'chan.wb.desktop.done': 'Synced from desktop: {added} added, {updated} updated',
+        'chan.wb.desktop.none': 'No WorkBuddy AI desktop account to import (or all already in pool and not newer)',
         'chan.hide': 'Put this card away',
         'chan.hide.hint': 'Only hides the card on this page: accounts, tokens and models stay, and the ✚ brings it back',
         'chan.add.title': 'Add channel',
@@ -4726,6 +4732,18 @@ function sameChannelTransport(left, right) {
               if (added + updated > 0) { onChanged(); await loadAccounts(); await loadModels(); void loadBalances(true) }
             }),
           }, busy === 'traeDesktopImport' ? '…' : t('chan.trae.desktop.import')) : null,
+          channel.id === 'workbuddy' ? h('button', {
+            type: 'button', className: 'ofm_btn', disabled: busy !== '' || !rpc, 'aria-busy': busy === 'wbDesktopImport' ? 'true' : undefined,
+            title: t('chan.wb.desktop.import'),
+            onClick: () => accountAction('wbDesktopImport', '', async () => {
+              const value = await rpc('workbuddy.desktop.import', {}, 30_000)
+              const added = Number(value?.added ?? 0), updated = Number(value?.updated ?? 0)
+              setNotice(added + updated > 0
+                ? t('chan.wb.desktop.done').replace('{added}', String(added)).replace('{updated}', String(updated))
+                : t('chan.wb.desktop.none'))
+              if (added + updated > 0) { onChanged(); await loadAccounts(); await loadModels(); void loadBalances(true) }
+            }),
+          }, busy === 'wbDesktopImport' ? '…' : t('chan.wb.desktop.import')) : null,
           h('button', { type: 'button', className: 'ofm_btn', disabled: busy !== '' || !rpc, 'aria-busy': busy === 'add' ? 'true' : undefined, onClick: startLogin }, busy === 'add' ? '…' : t('chan.act.add')),
           accountsCount > 0 ? h('button', {
             type: 'button', className: 'ofm_btn ghost', disabled: busy !== '' || !rpc, 'aria-busy': busy === 'refreshAll' ? 'true' : undefined,

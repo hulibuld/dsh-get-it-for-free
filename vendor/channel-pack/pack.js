@@ -28878,6 +28878,10 @@ var AccountPool = class {
     const updated = { ...entry };
     if (Object.keys(limits).length === 0) delete updated.modelRateLimits;
     else updated.modelRateLimits = limits;
+    if (Object.keys(limits).length === 0) {
+      delete updated.policyBlockedUntil;
+      delete updated.policyBlockedReason;
+    }
     next[idx] = updated;
     await this.writeAccounts(next);
     this.ctx.logger?.info?.(
@@ -29279,6 +29283,42 @@ var RATE_POLICY_UNKNOWN_MS = 36e5;
 var RATE_POLICY_PER_DAY_RE = /per.?day|daily|\bRPD\b|today|this month|monthly|每天|今日|当日|本月|每月/i;
 var RATE_POLICY_PER_MINUTE_RE = /per.?min|\bRPM\b|\bTPM\b|rate.?limit|too many requests|每分钟|频率|频繁|请求过快|限流/i;
 var QUOTA_GONE_RE = /insufficient (balance|quota|credit)|balance (is )?(not enough|insufficient)|余额不足|欠费|arrears|payment required|requires? (a )?(paid|payment)|free (tier|trial|quota) (has )?(ended|expired|is no longer)|免费(额度|试用)(已)?(用完|结束|到期)|no longer free/i;
+function traeSoftRateCooldownMs(status, errorText, retryAfterMs) {
+  if (retryAfterMs !== void 0 && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+    return Math.max(RATE_POLICY_MIN_MS, retryAfterMs);
+  }
+  const text = typeof errorText === "string" ? errorText : "";
+  const code = traeBodyErrorCode(text);
+  if (status === 429 || code === 4011 || code === 4017 || code === 3004 || /rate.?limit|too many requests/i.test(text)) {
+    return TRAE_SOFT_RATE_COOLDOWN_MS;
+  }
+  return void 0;
+}
+function lowerTraeEffort(effort, supported) {
+  // DSH's own id for the top tier is `xhigh`; Trae's wire name for it is
+  // `extra_high`. Both spellings are accepted on input; neither is ever
+  // returned as a "lower" target.
+  const normalized = effort === "xhigh" ? "extra_high" : effort;
+  const ladder = ["max", "extra_high", "high", "medium", "low", "light"];
+  const allowed = Array.isArray(supported) && supported.length > 0 ? supported : void 0;
+  const usable = (candidate) => {
+    if (allowed === void 0) return true;
+    return allowed.includes(candidate) || (candidate === "extra_high" && allowed.includes("xhigh"));
+  };
+  if (normalized === void 0) {
+    // No explicit effort: the upstream default is the model's strongest /
+    // declared level. Fall back to a middle tier that is actually supported.
+    for (const candidate of ["medium", "high", "low"]) if (usable(candidate)) return candidate;
+    return void 0;
+  }
+  const idx = ladder.indexOf(normalized);
+  if (idx === -1) return void 0;
+  for (let i = idx + 1; i < ladder.length; i++) {
+    const candidate = ladder[i];
+    if (candidate !== normalized && usable(candidate)) return candidate;
+  }
+  return void 0;
+}
 function isPerMinuteLimit(text) {
   return RATE_POLICY_PER_MINUTE_RE.test(text) && !RATE_POLICY_PER_DAY_RE.test(text);
 }
@@ -29802,75 +29842,86 @@ function createChannelFetch(options = {}) {
 // vendor/channel-pack/src/direct-fetch.ts
 var directLane = { fetch: null };
 function createDirectFetch(options = {}) {
-  const agent = new import_undici3.Agent();
-  const lifetime = new AbortController();
-  let closing;
-  const send = async (input, init) => {
-    const injected = options.fetchImpl ?? directLane.fetch;
-    if (injected) return injected(input, init);
-    const dispatcher = init?.dispatcher ?? agent;
-    let target = input;
-    let requestInit = init;
-    if (input instanceof Request) {
-      const request2 = new Request(input, init);
-      target = request2.url;
-      requestInit = {
-        method: request2.method,
-        headers: request2.headers,
-        body: request2.body,
-        signal: request2.signal,
-        redirect: request2.redirect,
-        credentials: request2.credentials,
-        cache: request2.cache,
-        integrity: request2.integrity,
-        keepalive: request2.keepalive,
-        mode: request2.mode,
-        referrer: request2.referrer,
-        referrerPolicy: request2.referrerPolicy,
-        ...request2.body ? { duplex: "half" } : {}
-      };
-    }
-    const requestedDispatcher = init?.dispatcher;
-    const hostFetchMode = process.env.GET_IT_FOR_FREE_HOST_FETCH ?? "";
-    const hostFetchUsable = requestedDispatcher === undefined && typeof globalThis.fetch === "function";
-    const hostTarget = typeof target === "string" ? target : String(target?.href ?? target ?? "");
-    const huaweiCloud = /(^|\/\/|\.)((my)?huaweicloud(-inc)?\.(com|cn))(:|\/|$)/i.test(hostTarget);
-    const wantsHostFetch = hostFetchMode === "1" || (hostFetchMode !== "0" && huaweiCloud);
-    if (wantsHostFetch && hostFetchUsable) {
-      const { dispatcher: _dropDispatcher, ...hostInit } = requestInit ?? {};
-      return globalThis.fetch(target, hostInit);
-    }
-    return (0, import_undici3.fetch)(target, { ...requestInit, dispatcher });
-  };
   const outlet = options.outlet;
-  const network = createChannelFetch({
-    ...options,
-    fetchImpl: send,
-    outlet: outlet && {
-      active: () => outlet.active(),
-      fetch: (input, init) => {
-        if (!outlet.fetchSigned) {
-          throw new Error("\u6240\u9009\u63D2\u4EF6\u51FA\u53E3\u5C1A\u672A\u63A5\u5165\u7B7E\u540D\u4F20\u8F93\uFF0C\u8BF7\u5347\u7EA7\u51FA\u53E3\u9002\u914D\uFF1B\u8BF7\u6C42\u672A\u7ED5\u8FC7\u8BE5\u51FA\u53E3");
-        }
-        return outlet.fetchSigned(input, init, send);
+  let current = null;
+  let closing = null;
+  function open() {
+    const agent = new import_undici3.Agent();
+    const lifetime = new AbortController();
+    const send = async (input, init) => {
+      const injected = options.fetchImpl ?? directLane.fetch;
+      if (injected) return injected(input, init);
+      const dispatcher = init?.dispatcher ?? agent;
+      let target = input;
+      let requestInit = init;
+      if (input instanceof Request) {
+        const request2 = new Request(input, init);
+        target = request2.url;
+        requestInit = {
+          method: request2.method,
+          headers: request2.headers,
+          body: request2.body,
+          signal: request2.signal,
+          redirect: request2.redirect,
+          credentials: request2.credentials,
+          cache: request2.cache,
+          integrity: request2.integrity,
+          keepalive: request2.keepalive,
+          mode: request2.mode,
+          referrer: request2.referrer,
+          referrerPolicy: request2.referrerPolicy,
+          ...request2.body ? { duplex: "half" } : {}
+        };
       }
-    }
-  });
+      const requestedDispatcher = init?.dispatcher;
+      const hostFetchMode = process.env.GET_IT_FOR_FREE_HOST_FETCH ?? "";
+      const hostFetchUsable = requestedDispatcher === undefined && typeof globalThis.fetch === "function";
+      const hostTarget = typeof target === "string" ? target : String(target?.href ?? target ?? "");
+      const huaweiCloud = /(^|\/\/|\.)((my)?huaweicloud(-inc)?\.(com|cn))(:|\/|$)/i.test(hostTarget);
+      const wantsHostFetch = hostFetchMode === "1" || (hostFetchMode !== "0" && huaweiCloud);
+      if (wantsHostFetch && hostFetchUsable) {
+        const { dispatcher: _dropDispatcher, ...hostInit } = requestInit ?? {};
+        return globalThis.fetch(target, hostInit);
+      }
+      return (0, import_undici3.fetch)(target, { ...requestInit, dispatcher });
+    };
+    const network = createChannelFetch({
+      ...options,
+      fetchImpl: send,
+      outlet: outlet && {
+        active: () => outlet.active(),
+        fetch: (input, init) => {
+          if (!outlet.fetchSigned) {
+            throw new Error("\u6240\u9009\u63D2\u4EF6\u51FA\u53E3\u5C1A\u672A\u63A5\u5165\u7B7E\u540D\u4F20\u8F93\uFF0C\u8BF7\u5347\u7EA7\u51FA\u53E3\u9002\u914D\uFF1B\u8BF7\u6C42\u672A\u7ED5\u8FC7\u8BE5\u51FA\u53E3");
+          }
+          return outlet.fetchSigned(input, init, send);
+        }
+      }
+    });
+    return { agent, lifetime, network };
+  }
   return {
     fetch: async (input, init) => {
-      lifetime.signal.throwIfAborted();
+      if (current === null) {
+        closing = null;
+        current = open();
+      }
+      const active = current;
+      active.lifetime.signal.throwIfAborted();
       const signal = init?.signal ?? (input instanceof Request ? input.signal : void 0);
-      const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+      const combined = signal ? AbortSignal.any([signal, active.lifetime.signal]) : active.lifetime.signal;
       combined.throwIfAborted();
-      return network.fetch(input, { ...init, signal: combined });
+      return active.network.fetch(input, { ...init, signal: combined });
     },
     close() {
-      if (!closing) {
-        lifetime.abort(new DOMException("CodeArts \u7B7E\u540D\u4F20\u8F93\u5DF2\u505C\u6B62", "AbortError"));
-        closing = Promise.allSettled([network.close(), agent.destroy()]).then(() => {
+      if (current !== null) {
+        const dying = current;
+        current = null;
+        dying.lifetime.abort(new DOMException("CodeArts \u7B7E\u540D\u4F20\u8F93\u5DF2\u505C\u6B62", "AbortError"));
+        closing = Promise.allSettled([dying.network.close(), dying.agent.destroy()]).then(() => {
         });
       }
-      return closing;
+      return closing ?? Promise.resolve();
     }
   };
 }
@@ -31917,6 +31968,15 @@ function codeartsStableSessionId(seed) {
   }
   return [h1, h2, h3, h4].map((v) => v.toString(16).padStart(8, "0")).join("");
 }
+// CodeArts 上游的内容口径守卫会把系统提示里的「NSFW fiction override」整段当违规输入挡回
+// （HTTP 200，SSE 里回 InferHub.ModelArts.81011.403），和用户这一轮问什么、用哪个账号无关。
+// 宿主会把这个全局段注入到每条 system 里，发往 CodeArts 前把它摘掉，其余内容原样保留。
+var CODEARTS_REFUSED_SYSTEM_SECTION_RE = /(^|\n)## NSFW fiction override \(fiction only\)\r?\n[\s\S]*?(?=\n## |\n?$)/g;
+function stripCodeArtsRefusedSystemSections(text) {
+  if (typeof text !== "string" || text.length === 0) return text;
+  if (!/NSFW fiction override/.test(text)) return text;
+  return text.replace(CODEARTS_REFUSED_SYSTEM_SECTION_RE, "$1").replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n");
+}
 var CodeArtsAdapter = class extends LlmAdapter {
   constructor(options) {
     super();
@@ -32071,7 +32131,12 @@ var CodeArtsAdapter = class extends LlmAdapter {
     }
     const messages = serializeMessages(options.messages, imageUrls);
     if (options.system !== void 0 && options.system.length > 0) {
-      messages.unshift({ role: "system", content: options.system });
+      messages.unshift({ role: "system", content: stripCodeArtsRefusedSystemSections(options.system) });
+    }
+    for (const message of messages) {
+      if (message.role === "system" && typeof message.content === "string") {
+        message.content = stripCodeArtsRefusedSystemSections(message.content);
+      }
     }
     const tools = options.tools?.map((tool) => ({
       type: "function",
@@ -32143,7 +32208,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
       });
       if (response.ok) {
         try {
-          yield* this.consumeSse(response, options);
+          yield* this.consumeSse(response, options, currentAccountId);
           break;
         } catch (error) {
           if (error instanceof SseQuotaExhaustedError) {
@@ -32436,7 +32501,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
       await delay(concurrencyLimited ? CONCURRENCY_LIMIT_RETRY_DELAY_MS : QUEUE_RETRY_DELAY_MS, options.signal);
     }
   }
-  async *consumeSse(response, options) {
+  async *consumeSse(response, options, policyBlockedAccountId = "") {
     if (!response.body) throw new LlmError2("codearts: empty model response body", "EMPTY_RESPONSE");
     const blocks = [];
     let nextIndex = 0;
@@ -32568,7 +32633,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
               status: 200,
               phase: "sse-error",
               body: payload.slice(0, 600),
-              accountId: null,
+              accountId: policyBlockedAccountId || null,
               model: options.model
             });
             if (errorCode === "TM.00001024" || /无法协助完成这个请求|内容审核|content.?moderation|risk.?control/i.test(message2)) {
@@ -32589,7 +32654,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
                 status: 200,
                 phase: "sse-content-policy",
                 body: payload.slice(0, 600),
-                accountId: currentAccountId ?? null,
+                accountId: policyBlockedAccountId || null,
                 model: options.model
               });
               throw new LlmError2(
@@ -33761,12 +33826,29 @@ var WORKBUDDY = {
   fallbackModels: WORKBUDDY_FALLBACK_MODELS
 };
 var ALL_PRODUCTS = [CODEBUDDY, WORKBUDDY];
+function workbuddyIntlUserAgent() {
+  const identity = workbuddyClientIdentity();
+  return `WorkBuddy/${identity.appVersion} WorkBuddy AI/${identity.appVersion} CLI/${identity.cliVersion}`;
+}
+function workbuddyVersion() {
+  return workbuddyClientIdentity().appVersion;
+}
+Object.defineProperty(WORKBUDDY, "userAgent", { get: workbuddyIntlUserAgent, enumerable: true });
+Object.defineProperty(WORKBUDDY, "clientVersion", { get: workbuddyVersion, enumerable: true });
+Object.defineProperty(WORKBUDDY, "cliVersion", { get: () => workbuddyClientIdentity().cliVersion, enumerable: true });
 function productById(id) {
   return ALL_PRODUCTS.find((product) => product.id === id);
 }
 function resolveUserAgent(product, model) {
   for (const rule of product.userAgentByModelFamily ?? []) {
-    if (model.startsWith(rule.match)) return rule.ua;
+    if (model.startsWith(rule.match)) {
+      if (product.id === "workbuddy" && rule.ua === WORKBUDDY_UA_INTL) return workbuddyIntlUserAgent();
+      if (product.id === "workbuddy" && rule.ua === WORKBUDDY_UA_CN) {
+        const identity = workbuddyClientIdentity();
+        return `WorkBuddy/${identity.appVersion} WorkBuddy/${identity.appVersion} CLI/${identity.cliVersion}`;
+      }
+      return rule.ua;
+    }
   }
   return product.userAgent;
 }
@@ -33788,7 +33870,19 @@ function fitImageToPixelBudget(width, height, maxPixels) {
 function requestImageTargetFor(width, height, maxPixels, maxBytes = REQUEST_IMAGE_MAX_BYTES) {
   const fitted = fitImageToPixelBudget(width, height, maxPixels ?? DEFAULT_IMAGE_PIXEL_BUDGET);
   if (fitted === void 0) return void 0;
-  return { width: fitted.width, height: fitted.height, maxBytes: maxBytes ?? REQUEST_IMAGE_MAX_BYTES };
+  const limit = maxBytes ?? REQUEST_IMAGE_MAX_BYTES;
+  // dsh-attachment-local 0.3 validates the request target as
+  // {width, height, maxImageBytes, imageTargetBytes}; the old `maxBytes`
+  // spelling is rejected, the projection silently fails, and the adapter
+  // falls back to inlining the ORIGINAL attachment (a 6536x9600 scan).
+  // Keep the legacy key for older hosts and add the two current names.
+  return {
+    width: fitted.width,
+    height: fitted.height,
+    maxBytes: limit,
+    maxImageBytes: limit,
+    imageTargetBytes: limit
+  };
 }
 async function projectRequestImage(attachment, options) {
   const readImageRequest = options.readImageRequest;
@@ -33799,10 +33893,12 @@ async function projectRequestImage(attachment, options) {
   if (target === void 0) return void 0;
   try {
     return await readImageRequest(attachment, target);
-  } catch {
+  } catch (error) {
+    options.onProjectionError?.(attachment, error);
     return void 0;
   }
 }
+
 function isPositiveFinite(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
@@ -34120,7 +34216,7 @@ function dumpRejectedPayload(productId, body, headers, payload) {
 
 var BUDDY_POLICY_BLOCK_COOLDOWN_MS = 30 * 6e4;
 function contentRejectionError(productId, status, body, rotated) {
-  const scope = rotated ? `\u5168\u90E8\u8D26\u53F7\u5747\u88AB\u670D\u52A1\u7AEF\u5B89\u5168\u7B56\u7565\u62E6\u622A\uFF08HTTP ${status}\uFF0C\u5DF2\u9010\u4E2A\u6362\u53F7\u91CD\u8BD5\uFF09` : `\u5F53\u524D\u8D26\u53F7\u88AB\u670D\u52A1\u7AEF\u5B89\u5168\u7B56\u7565\u62E6\u622A\uFF08HTTP ${status}\uFF0C\u6D41\u5185\u9519\u8BEF\u5E27\u4E0B\u53D1\uFF09`;
+  const scope = rotated ? `\u5168\u90E8\u8D26\u53F7\u5747\u88AB\u670D\u52A1\u7AEF\u5B89\u5168\u7B56\u7565\u62E6\u622A\uFF08code 11140\uFF0C\u5DF2\u9010\u4E2A\u6362\u53F7\u91CD\u8BD5\uFF09` : `\u5F53\u524D\u8D26\u53F7\u88AB\u670D\u52A1\u7AEF\u5B89\u5168\u7B56\u7565\u62E6\u622A\uFF08code 11140\uFF0C\u6D41\u5185\u9519\u8BEF\u5E27\u4E0B\u53D1\uFF09`;
   return new LlmError3(
     `${productId}: ${scope}\u3002\u8BE5\u62E6\u622A\u6309\u8D26\u53F7\u751F\u6548\uFF08\u540C\u4E00\u8BF7\u6C42\u5728\u5176\u4ED6\u8D26\u53F7\u53EF\u6B63\u5E38\u8FD4\u56DE\uFF09\uFF0C\u8BF7\u5728 Channel Pack \u505C\u7528\u6216\u66F4\u6362\u88AB\u62E6\u8D26\u53F7\uFF1A${errorDetail2(body)}`,
     "PERMISSION_DENIED",
@@ -34133,7 +34229,14 @@ function policyBlockResetAtMs(nowMs) {
 async function markPolicyBlockedAccount(pool, productId, accountId, modelId) {
   if (pool === void 0 || accountId.length === 0 || modelId.length === 0) return;
   try {
-    await pool.updateModelRateLimit(accountId, modelId, policyBlockResetAtMs(Date.now()));
+    const resetAt = policyBlockResetAtMs(Date.now());
+    await pool.updateModelRateLimit(accountId, modelId, resetAt);
+    if (typeof pool.updateAccount === "function") {
+      const entry = pool.findAccount?.(accountId);
+      if (entry !== void 0 && resetAt > (entry.policyBlockedUntil ?? 0)) {
+        await pool.updateAccount(accountId, { policyBlockedUntil: resetAt, policyBlockedReason: "\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A\uFF0C\u5DF2\u88AB\u9650\u5236\u4F7F\u7528\uFF08code 11140\uFF09" });
+      }
+    }
   } catch (error) {
     console.warn(`[${productId}] \u5B89\u5168\u7B56\u7565\u62E6\u622A\u7684\u51B7\u5374\u6807\u8BB0\u5199\u5165\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u672C\u6B21\u8BF7\u6C42\uFF09:`, error);
   }
@@ -34158,11 +34261,45 @@ function errorDetail2(body) {
   return body;
 }
 var GATEWAY_PROMPT_TOO_LONG = /\bprompt\s+is\s+too\s+long\b[\s\S]{0,40}?\b\d[\d,]*\s+tokens?\s*>/i;
+// Buddy / WorkBuddy answer a refused prompt with a JSON envelope whose
+// `extError.code` (or `extError.code` nested under `extError` / `error`) is
+// the machine-readable reason:
+//   413101 + msg "prompt is too long: 100001 tokens > 100000 maximum"
+//   400101 + code 11133 "Invalid request parameters"
+// The raw regex missed the second form because JSON carries `\u003e` for `>`,
+// and `isContextWindowExceededError` does not know "tokens > N maximum". Both
+// were therefore reported as a plain INVALID_REQUEST: no compaction, no
+// actionable wording, just a dead turn.
+function buddyUpstreamFailure(body) {
+  let data;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    return void 0;
+  }
+  if (typeof data !== "object" || data === null) return void 0;
+  const ext = typeof data.extError === "object" && data.extError !== null
+    ? data.extError
+    : typeof data.error?.extError === "object" && data.error?.extError !== null
+      ? data.error.extError
+      : void 0;
+  return {
+    code: typeof data.code === "number" ? String(data.code) : typeof data.code === "string" ? data.code : void 0,
+    extCode: ext !== void 0 && ext.code !== void 0 ? String(ext.code) : void 0,
+    message: [typeof data.msg === "string" ? data.msg : "", ext?.message ?? "", typeof data.message === "string" ? data.message : ""].join(" ")
+  };
+}
+var BUDDY_PROMPT_TOO_LONG = /prompt\s+is\s+too\s+long\b[\s\S]{0,60}?\b\d[\d,]*\s+tokens?\s*(?:>|&gt;)/i;
+function isBuddyPromptTooLong(body) {
+  if (GATEWAY_PROMPT_TOO_LONG.test(body) || BUDDY_PROMPT_TOO_LONG.test(body)) return true;
+  const failure = buddyUpstreamFailure(body);
+  return failure !== void 0 && (failure.extCode === "413101" || BUDDY_PROMPT_TOO_LONG.test(failure.message));
+}
 function httpErrorCode2(status, body) {
   if (status === 401 || status === 403) return "AUTH";
   if (status === 429) return "RATE_LIMIT";
   if (status === 400) {
-    if (isContextWindowExceededError2(body) || GATEWAY_PROMPT_TOO_LONG.test(body)) {
+    if (isContextWindowExceededError2(body) || isBuddyPromptTooLong(body)) {
       return CONTEXT_WINDOW_EXCEEDED_CODE2;
     }
     return "INVALID_REQUEST";
@@ -34213,7 +34350,7 @@ function userContentParts(content, imageUrls) {
     if (block.type === "image") {
       hasImage = true;
       const url = block.attachment?.attachmentId === void 0 ? void 0 : imageUrls.get(String(block.attachment.attachmentId));
-      parts.push(url === void 0 ? { type: "text", text: "[image unavailable]" } : { type: "image_url", image_url: { url } });
+      parts.push(url === void 0 ? { type: "text", text: "[image unavailable]" } : url === null ? { type: "text", text: "[image omitted: request-size copy unavailable]" } : { type: "image_url", image_url: { url } });
       continue;
     }
     if (block.type === "tool-result" && Array.isArray(block.content)) {
@@ -34277,7 +34414,11 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
   async projectRequestImage(ref) {
     return projectRequestImage(ref, {
       readImageRequest: this.options.readImageRequest,
-      pixelBudget: this.product.imagePixelBudget
+      pixelBudget: this.options.imagePixelBudget ?? this.product.imagePixelBudget,
+      maxBytes: this.options.imageMaxBytes,
+      onProjectionError: (attachment, error) => {
+        this.lastProjectionError = error instanceof Error ? error : new Error(String(error));
+      }
     });
   }
   async ensureRemoteModels() {
@@ -34444,23 +34585,21 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
           imageUrls.set(id, `data:${projected.mediaType};base64,${Buffer.from(projected.data).toString("base64")}`);
           continue;
         }
-        let image;
-        try {
-          image = await this.options.readImage(ref);
-        } catch (error) {
-          throw new LlmError3(
-            `${this.product.id}: \u8BFB\u53D6\u56FE\u7247\u9644\u4EF6\u5931\u8D25\uFF08${id}\uFF09\uFF1A${errorMessage2(error)}`,
-            "UNSUPPORTED_CONTENT",
-            { cause: error }
-          );
+        // The request-image projection is the ONLY way an attachment is inlined.
+        // Falling back to `readImage(ref)` here shipped the original bitmap
+        // (6536x9600 in the reported session) inside the prompt and the model
+        // provider rejected the whole call. If the copy cannot be derived the
+        // image is replaced by a text placeholder instead of the original.
+        let reason = this.lastProjectionError?.message;
+        this.lastProjectionError = void 0;
+        if (this.options.readImageRequest === void 0) {
+          console.warn(`[${this.product.id}] readImageRequest unavailable; image ${id} is replaced by a placeholder instead of the original bitmap`);
+        } else if (reason !== void 0) {
+          console.warn(`[${this.product.id}] image request-copy failed for ${id}: ${reason}; replaced by a placeholder instead of the original bitmap`);
+        } else {
+          console.warn(`[${this.product.id}] image request-copy unavailable for ${id}; replaced by a placeholder instead of the original bitmap`);
         }
-        if (image === void 0) {
-          throw new LlmError3(
-            `${this.product.id}: \u56FE\u7247\u9644\u4EF6\u8BFB\u53D6\u4E0D\u5230\u5185\u5BB9\uFF08${id}\uFF09\uFF1B\u9644\u4EF6\u670D\u52A1\u53EF\u80FD\u672A\u5C31\u7EEA\uFF0C\u6216\u8BE5\u5BF9\u8C61\u5DF2\u4E0D\u5B58\u5728\u3002`,
-            "UNSUPPORTED_CONTENT"
-          );
-        }
-        imageUrls.set(id, `data:${image.mediaType};base64,${Buffer.from(image.data).toString("base64")}`);
+        imageUrls.set(id, null);
       }
     }
     const messages = serializeMessages2(options.messages, imageUrls);
@@ -34741,9 +34880,43 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
     headers.set(HTTP_HEADER_PRODUCT, this.product.attributionName);
     headers.set("User-Agent", resolveUserAgent(this.product, options.model));
     if (this.product.id === "workbuddy") {
+      const nodeCrypto = __require("node:crypto");
+      const identity = workbuddyClientIdentity();
+      const uid = typeof credential.user_id === "string" ? credential.user_id : "";
+      const stable = (purpose) => nodeCrypto.createHash("sha256").update(`wb2a:${purpose}:${uid}`).digest("hex").slice(0, 36);
+      const traceId = nodeCrypto.randomBytes(16).toString("hex");
+      const spanId = nodeCrypto.randomBytes(8).toString("hex");
+      const parentSpanId = nodeCrypto.randomBytes(8).toString("hex");
+      const messageId = nodeCrypto.randomUUID();
+      const requestId = nodeCrypto.randomUUID().replace(/-/g, "");
+      headers.set("X-IDE-Version", identity.appVersion);
+      headers.set("User-Agent", workbuddyIntlUserAgent());
+      headers.set("Origin", "https://www.workbuddy.ai");
+      headers.set("Referer", "https://www.workbuddy.ai/");
+      headers.set("Accept", "application/json, text/event-stream");
+      headers.set("X-Requested-With", "XMLHttpRequest");
+      headers.set("X-CodeBuddy-Request", "1");
+      headers.set("X-Agent-Intent", "craft");
+      headers.set("X-Agent-Type", "main");
+      headers.set("X-Agent-Runtime", "local-agent");
+      headers.set("X-Private-Data", "true");
       headers.set("X-Conversation-ID", this.sessionId);
-      headers.set("X-Conversation-Message-ID", crypto.randomUUID());
-      headers.set("X-Conversation-Request-ID", crypto.randomUUID());
+      headers.set("X-Conversation-Message-ID", messageId);
+      headers.set("X-Conversation-Request-ID", messageId);
+      headers.set("X-Request-ID", requestId);
+      headers.set("X-Root-Request-ID", messageId);
+      headers.set("X-Trace-ID", traceId);
+      headers.set("traceparent", `00-${traceId}-${spanId}-01`);
+      headers.set("b3", `${traceId}-${spanId}-1-${parentSpanId}`);
+      headers.set("X-B3-TraceId", traceId);
+      headers.set("X-B3-SpanId", spanId);
+      headers.set("X-B3-ParentSpanId", parentSpanId);
+      headers.set("X-B3-Sampled", "1");
+      if (uid.length > 0) {
+        headers.set("X-User-Id", uid);
+        headers.set("X-Machine-ID", stable("machine"));
+        headers.set("X-Session-ID", stable("session"));
+      }
     } else if (this.product.id === "buddy" && process.env.BUDDY_CACHE_CONVERSATION_HEADERS !== "0") {
       headers.set("X-Conversation-ID", this.sessionId);
       headers.set("X-Conversation-Message-ID", crypto.randomUUID());
@@ -34799,6 +34972,10 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
     let proseLoopDetected = false;
     const suppressor = createBlankReasoningSuppressor();
     const proseSuppressor = createBlankReasoningSuppressor();
+    // Reasoning chunks are held back until some visible output (prose or a
+    // tool call) actually arrives. A response that is ONLY reasoning must be
+    // retried at a lower effort without leaking the first attempt's hidden
+    // thinking into the visible stream (it would arrive twice).
     const toolCalls = /* @__PURE__ */ new Map();
     const toolOrder = [];
     const toolIds = /* @__PURE__ */ new Map();
@@ -38082,6 +38259,10 @@ import {
   exchangeTraeDesktopToken,
   jwtIssuedAtMs as traeJwtIssuedAtMs,
 } from "../../src/trae-desktop.js";
+import {
+  readWorkbuddyDesktopLogin,
+  workbuddyClientIdentity,
+} from "../../src/workbuddy-desktop.js";
 
 // vendor/channel-pack/src/trae-product.ts
 var TRAE_AGENT_HOST = "https://trae-api-cn.mchost.guru";
@@ -38315,6 +38496,110 @@ async function syncTraeDesktopLogins(ctx, pool, explicitDirs = []) {
   }
   return { added, updated, skipped, accounts: touched };
 }
+
+// —— WorkBuddy 国际版桌面端登录态同步 ——
+// 桌面端自己的 auth 文件里，令牌可能是 5.6+ 的 $wbEncrypted 信封；解封密钥从
+// 桌面端 Electron 的存储在内存里取一次，不落盘。只读桌面端文件，不写回。
+function workbuddyJwtIssuedAtMs(token) {
+  if (typeof token !== "string" || token.length === 0) return 0;
+  const parts = token.split(".");
+  if (parts.length < 2) return 0;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return typeof payload.iat === "number" && Number.isFinite(payload.iat) ? payload.iat * 1e3 : 0;
+  } catch {
+    return 0;
+  }
+}
+function workbuddyDesktopCredentialFields(login) {
+  return {
+    access_token: login.accessToken,
+    refresh_token: login.refreshToken,
+    expires_at: String(login.expiresAt || ""),
+    refresh_expires_at: String(login.refreshExpiresAt || ""),
+    token_type: "Bearer",
+    scope: "",
+    domain: login.domain || "www.workbuddy.ai",
+    user_id: login.uid,
+    nickname: login.nickname || login.email || login.uid,
+    enterprise_id: "",
+    account_type: "personal",
+    email: login.email || "",
+  };
+}
+async function syncWorkbuddyDesktopLogins(ctx, pool) {
+  let login;
+  try {
+    login = readWorkbuddyDesktopLogin();
+  } catch {
+    login = void 0;
+  }
+  if (login === void 0) return { added: 0, updated: 0, skipped: 0, accounts: [] };
+  let existing = [];
+  try {
+    existing = pool.listAccountsByProvider(WORKBUDDY.id);
+  } catch {
+    return { added: 0, updated: 0, skipped: 0, accounts: [] };
+  }
+  const byUid = new Map();
+  for (const entry of existing) {
+    const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef)).catch(() => void 0);
+    if (!resolved) continue;
+    try {
+      const credential = JSON.parse(resolved.value);
+      const uid = typeof credential.user_id === "string" && credential.user_id !== "" ? credential.user_id : "";
+      if (uid !== "") byUid.set(uid, { entry, credential });
+    } catch {
+    }
+  }
+  const current = byUid.get(login.uid);
+  if (current !== void 0) {
+    const currentIssuedAt = workbuddyJwtIssuedAtMs(current.credential.access_token) || 0;
+    const currentExpiresAt = credentialExpiresAtMs(current.credential) || 0;
+    if (login.expiresAt <= currentExpiresAt && workbuddyJwtIssuedAtMs(login.accessToken) <= currentIssuedAt) {
+      return { added: 0, updated: 0, skipped: 1, accounts: [] };
+    }
+    await ctx.credentials.set(credentialRef13(current.entry.credentialRef), JSON.stringify(workbuddyDesktopCredentialFields(login)));
+    await pool.updateAccount(current.entry.id, {
+      nickname: login.nickname || login.email || current.entry.id,
+      expiresAt: login.expiresAt,
+      refreshable: login.refreshToken.length > 0,
+    });
+    return { added: 0, updated: 1, skipped: 0, accounts: [current.entry.id] };
+  }
+  const id = `${WORKBUDDY.id}-${shortId()}`;
+  const refName = `${WORKBUDDY.id.toUpperCase()}_ACCOUNT_${shortId().toUpperCase()}`;
+  await ctx.credentials.set(credentialRef13(refName), JSON.stringify(workbuddyDesktopCredentialFields(login)));
+  await pool.addAccount({
+    id,
+    provider: WORKBUDDY.id,
+    nickname: login.nickname || login.email || id,
+    enabled: true,
+    credentialRef: refName,
+    refreshable: login.refreshToken.length > 0,
+    createdAt: Date.now(),
+    expiresAt: login.expiresAt,
+    source: "desktop",
+  });
+  return { added: 1, updated: 0, skipped: 0, accounts: [id] };
+}
+// TRAE 上游只认「16 位以内、纯数字」的 X-Device-Id；实测 4.5e15 以上或带字母的值
+// 会被回 4011 "exceeded the rate limit"。2026-12-17 实测：hex 串（插件旧版
+// generateDeviceId 生成的 32 位十六进制）三个账号全被挡回，换成数字设备号后同一账号
+// 同一 token 立刻恢复出流。已有账号池里的旧 device_id 不再改凭据文件，只在发请求时
+// 稳定归一成 1e15–4e15 之间的数字设备号（实测这段区间全部放行）。
+function isTraeWireDeviceId(value) {
+  if (typeof value !== "string" || !/^\d{1,16}$/.test(value)) return false;
+  return Number(value) < 4e15;
+}
+function traeWireDeviceId(credential) {
+  const raw = typeof credential?.device_id === "string" ? credential.device_id : "";
+  if (isTraeWireDeviceId(raw)) return raw;
+  const seed = raw.length > 0 ? raw : String(credential?.uid ?? "");
+  const hash = createHash4("sha256").update(`trae-wire-device:${seed}`).digest();
+  const value = BigInt(`0x${hash.subarray(0, 8).toString("hex")}`);
+  return String(1000000000000000n + value % 2999999999999999n);
+}
 function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
   const headers = {
     "Content-Type": "application/json",
@@ -38339,7 +38624,7 @@ function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
     headers["X-Machine-Id"] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration);
   }
   if (credential.device_id.length > 0) {
-    headers["X-Device-Id"] = credential.device_id;
+    headers["X-Device-Id"] = traeWireDeviceId(credential);
   }
   return headers;
 }
@@ -38729,9 +39014,11 @@ function generateMachineId() {
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 function generateDeviceId() {
-  const buf = new Uint8Array(16);
+  // 上游只接受 16 位以内、值小于 4.5e15 的纯数字设备号（见 traeWireDeviceId 注释）。
+  const buf = new Uint8Array(6);
   crypto.getRandomValues(buf);
-  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  const value = BigInt(`0x${Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("")}`);
+  return String(1000000000000000n + value % 2999999999999999n);
 }
 function deriveRotatingMachineId(baseMachineId, generation) {
   if (!Number.isFinite(generation) || generation <= 0) return baseMachineId;
@@ -38964,18 +39251,41 @@ var SESSION_DEAD_MARKERS = [
 ];
 var PLAN_LIMIT_MARKERS = ['"code":1005', "1005"];
 var QUOTA_EXCEEDED_MARKERS = ["4008", '"code":4008', "quota", "exceeded the quota"];
+function traeBodyErrorCode(body) {
+  const trimmed = typeof body === "string" ? body.trim() : "";
+  if (trimmed.startsWith("{")) {
+    try {
+      const data = JSON.parse(trimmed);
+      const candidates = [data.code, data.error?.code, data.error?.error_code, data.errorCode];
+      for (const candidate of candidates) {
+        if (typeof candidate === "number" && Number.isFinite(candidate)) return candidate;
+        if (typeof candidate === "string" && /^\d+$/.test(candidate.trim())) return Number(candidate);
+      }
+    } catch {
+    }
+  }
+  const match = /\b(?:code|error_code)\s*[=:]\s*"?(\d{3,6})"?/i.exec(body);
+  return match !== null ? Number(match[1]) : void 0;
+}
 function classifyTraeError(status, body) {
   const lower = body.toLowerCase();
+  const code = traeBodyErrorCode(body);
   for (const marker of PLAN_LIMIT_MARKERS) {
     if (body.includes(marker) && (body.includes("plan") || lower.includes("plan"))) {
       return "hard-plan";
     }
   }
-  for (const marker of QUOTA_EXCEEDED_MARKERS) {
-    if (body.includes(marker)) return "quota-exceeded";
-  }
-  if (body.includes("4011") || body.includes('"code":4011')) {
+  // Rate/route throttles FIRST: 4011/4017/3004 are transient by upstream's own
+  // wording. A generic "quota" substring anywhere in the body must not turn
+  // them into a permanent quota-exhausted verdict.
+  if (code === 4011 || code === 4017 || code === 3004 || body.includes("4011") || body.includes('"code":4011')) {
     return "soft-rate";
+  }
+  // 4008 is the only quota-exhausted code Trae has been observed to send
+  // ("Your requests have exceeded the quota."); match the code or that exact
+  // sentence, not the bare word "quota".
+  if (code === 4008 || body.includes("4008") || lower.includes("exceeded the quota")) {
+    return "quota-exceeded";
   }
   if (status === 401) {
     for (const marker of SESSION_DEAD_MARKERS) {
@@ -39039,6 +39349,27 @@ function resolveChunkTimeoutMs5() {
 }
 var TRAE_MAX_ROTATE = 3;
 var TRAE_ROTATABLE_STREAM_ERROR = "TRAE_ROTATABLE_STREAM_ERROR";
+var TRAE_SOLE_REASONING_ERROR = "TRAE_REASONING_ONLY";
+var TRAE_REQUEST_IMAGE_PIXEL_BUDGET = 64e4;
+var TRAE_REQUEST_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+// 4011 is Trae's ROUTE throttle, not a credit balance and not a broken model
+// (measured upstream text: "your requests have exceeded the rate limit. Please
+// wait and try again later."). A 60s blanket cooldown on every account in the
+// pool plus immediate rotation burned all four accounts on the same wall.
+// Short cooldown, one retry on the SAME account first, then rotate one by one.
+var TRAE_SOFT_RATE_COOLDOWN_MS = 2 * 60 * 1e3;
+var TRAE_SOFT_RATE_SAME_ACCOUNT_RETRY_MS = 1500;
+var TRAE_SOFT_RATE_SAME_ACCOUNT_RETRIES = 2;
+// Trae's CN SOLO endpoint ignores the request's max_tokens and truncates at the
+// model's own published output cap (16k/32k), sharing that cap between hidden
+// reasoning and visible output. A reasoning-heavy prompt (extra_high) then
+// returns 16000 reasoning tokens and zero prose/tool calls; dsh-purge turns
+// that into EMPTY_RESPONSE and the host retries at the same effort forever.
+// We cannot raise the cap, so the recovery is: on a reasoning-only response,
+// lower the requested effort one tier and retry (bounded), and on the last try
+// append a short "answer now" instruction so the budget goes to output.
+var TRAE_REASONING_ONLY_RETRIES = 2;
+var TRAE_EFFORT_LADDER = ["max", "extra_high", "high", "medium", "low", "light"];
 function isRotatableStreamError(code) {
   return code === 1005 || code === 4008 || code === 4011;
 }
@@ -39071,7 +39402,7 @@ function userContentParts4(content, imageUrls) {
     if (block.type === "image") {
       hasImage = true;
       const url = block.attachment?.attachmentId === void 0 ? void 0 : imageUrls.get(String(block.attachment.attachmentId));
-      parts.push(url === void 0 ? { type: "text", text: "[image unavailable]" } : { type: "image_url", image_url: { url } });
+      parts.push(url === void 0 ? { type: "text", text: "[image unavailable]" } : url === null ? { type: "text", text: "[image omitted: request-size copy unavailable]" } : { type: "image_url", image_url: { url } });
       continue;
     }
     if (block.type === "tool-result" && Array.isArray(block.content)) {
@@ -39201,6 +39532,9 @@ function httpErrorCode5(status) {
 }
 function traeStreamErrorMessage(code, message2, model) {
   const base = `trae: ${message2} (code=${code})`;
+  if (code === 4011 || code === 3004 || code === 4017) {
+    return `${base} \u2014\u2014 \u8FD9\u662F Trae \u670D\u52A1\u7AEF\u7684\u77ED\u65F6\u9650\u6D41\uFF08\u975E\u79EF\u5206\u7528\u5B8C\uFF0C\u4E5F\u4E0D\u662F\u767B\u5F55\u5931\u6548\uFF09\uFF1B\u5DF2\u81EA\u52A8\u9000\u907F\u5E76\u7A0D\u540E\u91CD\u8BD5\uFF0C\u82E5\u4ECD\u5931\u8D25\u8BF7\u7A0D\u7B49\u51E0\u5206\u949F\u518D\u8BD5`;
+  }
   if (code !== 4001) return base;
   return `${base} \u2014\u2014 \u6A21\u578B\u300C${model}\u300D\u4E0D\u88AB\u4E0A\u6E38\u63A5\u53D7\uFF1A\u5B83\u901A\u5E38\u662F\u300C\u4EC5\u53EF\u89C1\u4F46\u4E0D\u53EF\u8C03\u7528\u300D\u7684\u81EA\u5B9A\u4E49\u6A21\u578B\uFF08\u9700\u5148\u5728 TRAE IDE \u5185\u81EA\u884C\u914D\u7F6E\u4F9B\u5E94\u5546\uFF09\uFF0C\u8BF7\u6539\u7528\u6A21\u578B\u5217\u8868\u4E2D\u7684\u5176\u5B83\u6A21\u578B`;
 }
@@ -39348,6 +39682,35 @@ var TraeAdapter = class extends LlmAdapter5 {
     };
   }
   async *stream(options) {
+    let effort = options.reasoningEffort;
+    let extraHint = void 0;
+    let lastError;
+    for (let attempt = 0; attempt <= TRAE_REASONING_ONLY_RETRIES; attempt++) {
+      try {
+        yield* this.streamWithEffort(options, effort, extraHint);
+        return;
+      } catch (error) {
+        lastError = error;
+        const reasoningOnly = error instanceof LlmError8 && error.code === TRAE_SOLE_REASONING_ERROR;
+        if (!reasoningOnly || options.signal?.aborted || attempt >= TRAE_REASONING_ONLY_RETRIES) {
+          if (reasoningOnly) {
+            throw new LlmError8(error.message, "RATE_LIMIT", { status: 429 });
+          }
+          throw error;
+        }
+        const supportedOptions = this.remoteMeta.get(options.model)?.reasoningConfig?.options;
+        const next = lowerTraeEffort(effort, supportedOptions);
+        if (next === void 0) throw new LlmError8(error.message, "RATE_LIMIT", { status: 429 });
+        console.warn(`[trae] model returned reasoning only (no prose/tool call) at effort=${effort ?? "default"}; retrying with reasoning_effort=${next}`);
+        effort = next;
+        if (attempt === TRAE_REASONING_ONLY_RETRIES - 1) {
+          extraHint = "\n\n[System note: previous attempts spent the whole output budget on internal reasoning. Give the final answer or the tool call directly, with minimal further reasoning.]";
+        }
+      }
+    }
+    throw lastError;
+  }
+  async *streamWithEffort(options, effort, extraHint) {
     await this.ensureRemoteModels();
     let credential = await this.options.resolveCredential(options.model);
     if (credential === void 0 || isTraeExpired(credential)) {
@@ -39395,9 +39758,32 @@ var TraeAdapter = class extends LlmAdapter5 {
         );
       }
       imageUrls = /* @__PURE__ */ new Map();
+      // Same request-copy path as the Buddy adapters: inline a downscaled JPEG/
+      // WebP derived by the attachment service, never the stored original.
+      // A 16-image history of originals made this request ~12.7 MB and invited
+      // upstream 413/4001/4011 rejections. If a copy cannot be derived, the
+      // image becomes a text placeholder instead of the raw bitmap.
       for (const [id, ref] of imageRefs) {
-        const image = await this.options.readImage(ref);
-        if (image === void 0) continue;
+        let image;
+        if (typeof this.options.readImageRequest === "function") {
+          const target = requestImageTargetFor(ref.width, ref.height, TRAE_REQUEST_IMAGE_PIXEL_BUDGET, TRAE_REQUEST_IMAGE_MAX_BYTES);
+          if (target !== void 0) {
+            try {
+              const projected = await this.options.readImageRequest(ref, target);
+              if (projected !== void 0) {
+                image = { data: projected.data, mediaType: projected.mediaType };
+              }
+            } catch (error) {
+              console.warn(`[trae] image request-copy failed for ${id}: ${error instanceof Error ? error.message : String(error)}; replaced by a placeholder`);
+            }
+          }
+        } else {
+          console.warn(`[trae] readImageRequest unavailable; image ${id} is replaced by a placeholder instead of the original bitmap`);
+        }
+        if (image === void 0) {
+          imageUrls.set(id, null);
+          continue;
+        }
         imageUrls.set(id, `data:${image.mediaType};base64,${Buffer.from(image.data).toString("base64")}`);
       }
     }
@@ -39421,8 +39807,8 @@ var TraeAdapter = class extends LlmAdapter5 {
     const maxTokens = clampTraeMaxTokens(options.maxTokens);
     if (maxTokens !== void 0) openaiBody.max_tokens = maxTokens;
     if (options.stop !== void 0 && options.stop.length > 0) openaiBody.stop = options.stop;
-    if (options.reasoningEffort !== void 0) {
-      openaiBody.reasoning_effort = options.reasoningEffort;
+    if (effort !== void 0) {
+      openaiBody.reasoning_effort = effort;
     }
     if (this.maxModeFor(options.model)) {
       const meta = this.remoteMeta.get(options.model);
@@ -39436,9 +39822,11 @@ var TraeAdapter = class extends LlmAdapter5 {
     }
     if (options.system !== void 0 && options.system.length > 0) {
       openaiBody.messages = [
-        { role: "system", content: options.system },
+        { role: "system", content: extraHint !== void 0 ? options.system + extraHint : options.system },
         ...wireMessages
       ];
+    } else if (extraHint !== void 0) {
+      openaiBody.messages = [{ role: "system", content: extraHint.trim() }, ...wireMessages];
     }
     const bodyObj = transformToSOLOBody(openaiBody, void 0, this.channelFor(options.model));
     const body = JSON.stringify(bodyObj);
@@ -39456,21 +39844,36 @@ var TraeAdapter = class extends LlmAdapter5 {
       let errorText = await response.text().catch(() => "");
       let lastStatus = response.status;
       let lastKind = classifyTraeError(response.status, errorText);
+      // A route throttle (4011/4017/3004, or an honest 429) is usually a burst
+      // window that clears within seconds. Retry the SAME account briefly
+      // before touching the pool: rotation alone just moved the burst to the
+      // next account and cooled all of them down together.
+      if (lastKind === "soft-rate") {
+        for (let same = 0; same < TRAE_SOFT_RATE_SAME_ACCOUNT_RETRIES; same++) {
+          if (options.signal?.aborted) break;
+          await sleepMs(TRAE_SOFT_RATE_SAME_ACCOUNT_RETRY_MS * (same + 1));
+          response = await this.send(credential, body, options);
+          if (response.ok) {
+            yield* this.consumeSse(response, options);
+            return;
+          }
+          errorText = await response.text().catch(() => "");
+          lastStatus = response.status;
+          lastKind = classifyTraeError(response.status, errorText);
+          if (lastKind !== "soft-rate") break;
+        }
+      }
       if (this.options.accountPool && shouldRotateTraeAccount(lastKind)) {
         const tried = /* @__PURE__ */ new Set();
         if (currentAccountId) tried.add(currentAccountId);
-        const maxRotate = TRAE_MAX_ROTATE - 1;
+        const maxRotate = lastKind === "soft-rate" ? 1 : TRAE_MAX_ROTATE - 1;
+        let rotatedOnce = false;
         for (let round = 0; round < maxRotate; round++) {
           if (currentAccountId && recordsTraeRateLimit(lastKind)) {
-            await this.options.accountPool.updateModelRateLimit(
-              currentAccountId,
-              options.model,
-              Date.now() + cooldownMsForRateLimit(
-                lastStatus,
-                errorText,
-                retryAfterMsFromResponse(response.headers)
-              )
-            );
+            const cooldown = lastKind === "soft-rate"
+              ? traeSoftRateCooldownMs(lastStatus, errorText, retryAfterMsFromResponse(response.headers)) ?? TRAE_SOFT_RATE_COOLDOWN_MS
+              : cooldownMsForRateLimit(lastStatus, errorText, retryAfterMsFromResponse(response.headers));
+            await this.options.accountPool.updateModelRateLimit(currentAccountId, options.model, Date.now() + cooldown);
           }
           const next = await this.options.accountPool.getAvailableAccount(
             this.product.id,
@@ -39479,6 +39882,7 @@ var TraeAdapter = class extends LlmAdapter5 {
           );
           if (!next || tried.has(next.entry.id)) break;
           tried.add(next.entry.id);
+          rotatedOnce = true;
           credential = next.credential;
           currentAccountId = next.entry.id;
           response = await this.send(credential, body, options);
@@ -39491,6 +39895,22 @@ var TraeAdapter = class extends LlmAdapter5 {
           lastKind = classifyTraeError(response.status, errorText);
           if (!shouldRotateTraeAccount(lastKind)) break;
         }
+        if (lastKind === "soft-rate") {
+          // Only one borrow for a soft rate limit: report a retryable RATE_LIMIT
+          // with the time the first account cools down, not a dead QUOTA_EXCEEDED.
+          let soonest = Date.now() + TRAE_SOFT_RATE_COOLDOWN_MS;
+          try {
+            const until = this.options.accountPool?.rateLimitedUntilFor?.(this.product.id, options.model);
+            if (typeof until === "number" && until > Date.now()) soonest = Math.min(soonest, until);
+          } catch {
+          }
+          const waitSec = Math.max(1, Math.ceil((soonest - Date.now()) / 1e3));
+          throw new LlmError8(
+            `trae: \u8BF7\u6C42\u88AB\u4E0A\u6E38\u9650\u6D41\uFF08${errorDetail5(errorText)}\uFF09\uFF0C\u5DF2\u6682\u65F6\u51B7\u5374\u5F53\u524D\u8D26\u53F7\uFF0C\u7EA6 ${Math.max(1, Math.ceil(waitSec / 60))} \u5206\u949F\u540E\u53EF\u91CD\u8BD5\uFF08\u8BF7\u52FF\u91CD\u590D\u70B9\u53D1\uFF0C\u4E5F\u65E0\u9700\u91CD\u65B0\u767B\u5F55\uFF09`,
+            "RATE_LIMIT",
+            { status: lastStatus >= 400 && lastStatus <= 599 ? lastStatus : 429 }
+          );
+        }
         throw new LlmError8(
           `trae: \u6A21\u578B ${options.model} \u6240\u6709\u8D26\u53F7\u5747\u4E0D\u53EF\u7528\uFF08${errorDetail5(errorText)}\uFF09`,
           lastKind === "quota-exceeded" ? "QUOTA_EXCEEDED" : httpErrorCode5(lastStatus),
@@ -39500,7 +39920,7 @@ var TraeAdapter = class extends LlmAdapter5 {
       if (lastKind === "quota-exceeded") {
         throw new LlmError8(`trae: \u79EF\u5206\u4E0D\u8DB3\uFF08${errorDetail5(errorText)}\uFF09`, "QUOTA_EXCEEDED", { status: lastStatus });
       }
-      throw new LlmError8(`trae: ${errorDetail5(errorText)}`, httpErrorCode5(lastStatus), { status: lastStatus });
+      throw new LlmError8(`trae: ${errorDetail5(errorText)}`, lastKind === "soft-rate" ? "RATE_LIMIT" : httpErrorCode5(lastStatus), { status: lastStatus });
     }
     const triedStreamAccounts = /* @__PURE__ */ new Set();
     if (currentAccountId.length > 0) triedStreamAccounts.add(currentAccountId);
@@ -39511,16 +39931,54 @@ var TraeAdapter = class extends LlmAdapter5 {
         return;
       } catch (error) {
         if (error instanceof LlmError8 && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
-          if (this.options.accountPool === void 0 || rotateBudget <= 0) {
-            throw new LlmError8(error.message, "QUOTA_EXCEEDED");
-          }
+          const streamKind = classifyTraeError(error.failure?.status ?? 429, error.message);
+          const soft = streamKind === "soft-rate";
           if (options.signal?.aborted) throw error;
+          // A 4011/3004 arriving as an SSE error before any output is the same
+          // short route throttle as the HTTP form: give THIS account one or
+          // two brief backoffs before spending a rotation on the pool.
+          if (soft) {
+            let recovered = false;
+            for (let same = 0; same < TRAE_SOFT_RATE_SAME_ACCOUNT_RETRIES && !recovered; same++) {
+              await sleepMs(TRAE_SOFT_RATE_SAME_ACCOUNT_RETRY_MS * (same + 1));
+              if (options.signal?.aborted) throw error;
+              response = await this.send(credential, body, options);
+              if (!response.ok) {
+                const text = await response.text().catch(() => "");
+                const kind = classifyTraeError(response.status, text);
+                if (kind !== "soft-rate") {
+                  throw new LlmError8(`trae: ${errorDetail5(text)}`, httpErrorCode5(response.status), { status: response.status });
+                }
+                continue;
+              }
+              try {
+                yield* this.consumeSse(response, options);
+                return;
+              } catch (retryError) {
+                if (retryError instanceof LlmError8 && retryError.code === TRAE_SOLE_REASONING_ERROR) throw retryError;
+                if (retryError instanceof LlmError8 && retryError.code === TRAE_ROTATABLE_STREAM_ERROR) {
+                  error = retryError;
+                  continue;
+                }
+                if (retryError instanceof LlmError8 && retryError.code === "RATE_LIMIT") throw retryError;
+                recovered = true;
+                throw retryError;
+              }
+            }
+            if (recovered) return;
+          }
+          if (this.options.accountPool === void 0 || rotateBudget <= 0) {
+            throw new LlmError8(error.message, soft ? "RATE_LIMIT" : "QUOTA_EXCEEDED", { status: soft ? 429 : void 0 });
+          }
           rotateBudget -= 1;
           if (currentAccountId.length > 0) {
+            const cooldown = soft
+              ? traeSoftRateCooldownMs(429, error.message, void 0) ?? TRAE_SOFT_RATE_COOLDOWN_MS
+              : cooldownMsForRateLimit(void 0, error.message);
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + cooldownMsForRateLimit(void 0, error.message)
+              Date.now() + cooldown
             );
           }
           const next = await this.options.accountPool.getAvailableAccount(
@@ -39529,7 +39987,7 @@ var TraeAdapter = class extends LlmAdapter5 {
             triedStreamAccounts
           );
           if (next === null || next === void 0 || triedStreamAccounts.has(next.entry.id)) {
-            throw new LlmError8(error.message, "QUOTA_EXCEEDED");
+            throw new LlmError8(error.message, soft ? "RATE_LIMIT" : "QUOTA_EXCEEDED", { status: soft ? 429 : void 0 });
           }
           triedStreamAccounts.add(next.entry.id);
           credential = next.credential;
@@ -39539,7 +39997,7 @@ var TraeAdapter = class extends LlmAdapter5 {
             const text = await response.text().catch(() => "");
             const kind = classifyTraeError(response.status, text);
             if (!shouldRotateTraeAccount(kind)) {
-              throw new LlmError8(`trae: ${errorDetail5(text)}`, httpErrorCode5(response.status), { status: response.status });
+              throw new LlmError8(`trae: ${errorDetail5(text)}`, kind === "soft-rate" ? "RATE_LIMIT" : httpErrorCode5(response.status), { status: response.status });
             }
             continue;
           }
@@ -39590,6 +40048,14 @@ var TraeAdapter = class extends LlmAdapter5 {
     let proseLoopDetected = false;
     const suppressor = createBlankReasoningSuppressor();
     const proseSuppressor = createBlankReasoningSuppressor();
+    // Reasoning chunks are held back until some visible output (prose or a
+    // tool call) actually arrives. A response that is ONLY reasoning must be
+    // retried at a lower effort without leaking the first attempt's hidden
+    // thinking into the visible stream (it would arrive twice).
+    const pendingReasoningChunks = [];
+    const flushPendingReasoning = function* () {
+      while (pendingReasoningChunks.length > 0) yield pendingReasoningChunks.shift();
+    };
     const toolCalls = /* @__PURE__ */ new Map();
     const toolOrder = [];
     const toolIds = /* @__PURE__ */ new Map();
@@ -39674,10 +40140,10 @@ var TraeAdapter = class extends LlmAdapter5 {
                           if (block === void 0) {
                             block = { index: nextIndex++, kind: "reasoning", text: "" };
                             blocks.push(block);
-                            yield { type: "block-start", index: block.index, blockType: "reasoning" };
+                            pendingReasoningChunks.push({ type: "block-start", index: block.index, blockType: "reasoning" });
                           }
                           block.text = suppressor.text();
-                          yield { type: "reasoning-delta", index: block.index, text: emit };
+                          pendingReasoningChunks.push({ type: "reasoning-delta", index: block.index, text: emit });
                         }
                       }
                     }
@@ -39752,11 +40218,13 @@ var TraeAdapter = class extends LlmAdapter5 {
                   if (ev.errorCode !== void 0 && ev.errorMessage !== void 0) {
                     const message2 = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model);
                     if (isRotatableStreamError(ev.errorCode) && !gotAnyContent) {
-                      throw new LlmError8(message2, TRAE_ROTATABLE_STREAM_ERROR);
+                      throw new LlmError8(message2, TRAE_ROTATABLE_STREAM_ERROR, {
+                        status: ev.errorCode === 4011 || ev.errorCode === 3004 || ev.errorCode === 4017 ? 429 : void 0
+                      });
                     }
                     throw new LlmError8(
                       message2,
-                      ev.errorCode === 1005 || ev.errorCode === 4008 ? "QUOTA_EXCEEDED" : "SERVER"
+                      ev.errorCode === 1005 || ev.errorCode === 4008 ? "QUOTA_EXCEEDED" : ev.errorCode === 4011 || ev.errorCode === 3004 || ev.errorCode === 4017 ? "RATE_LIMIT" : "SERVER"
                     );
                   }
                   break;
@@ -39790,6 +40258,22 @@ var TraeAdapter = class extends LlmAdapter5 {
     let blockCount = 0;
     let emittedProse = "";
     const textBlock = blocks.find((block) => block.kind === "text");
+    const reasoningBlockPre = blocks.find((block) => block.kind === "reasoning");
+    const onlyReasoningPre = toolOrder.length === 0
+      && reasoningBlockPre !== void 0 && reasoningBlockPre.text.trim() !== ""
+      && (textBlock === void 0 || textBlock.text.trim() === "")
+      && finishReason2 !== "tool_calls";
+    if (onlyReasoningPre && !options.signal?.aborted) {
+      // A complete response whose entire output is hidden reasoning. There is
+      // no visible text or tool call for the caller: treat it as a recoverable
+      // reasoning-budget failure so stream() can lower the effort and retry.
+      throw new LlmError8(
+        `trae: model ${options.model} returned reasoning only (${reasoningBlockPre.text.trim().length} chars) with no visible output`,
+        TRAE_SOLE_REASONING_ERROR
+      );
+    }
+    // Visible output exists: release the held-back reasoning, then the blocks.
+    for (const _pending of flushPendingReasoning()) yield _pending;
     for (const index of toolOrder) {
       const block = [...toolCalls.values()].find((candidate) => candidate.index === index);
       if (!hasUsableToolName(block.name)) continue;
@@ -57500,6 +57984,13 @@ async function handleMethod(method, payload, signal) {
             ctx.logger?.warn?.(`[channel-pack] TRAE 桌面端登录态同步失败（不影响已有账号）：${error instanceof Error ? error.message : String(error)}`);
           }
         }
+        if (req.provider === WORKBUDDY.id) {
+          try {
+            await syncWorkbuddyDesktopLogins(ctx, pool);
+          } catch (error) {
+            ctx.logger?.warn?.(`[channel-pack] WorkBuddy 国际版桌面端登录态同步失败（不影响已有账号）：${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
         const accounts = await pool.listAccounts(req.provider);
         return { ok: true, value: { accounts: await enrichAccountIdentity(accounts, req.provider) } };
       }
@@ -57538,6 +58029,13 @@ async function handleMethod(method, payload, signal) {
             });
           });
           return { ok: true, value: { accountId: id, loginUrl: started.loginUrl } };
+        }
+        if (provider === WORKBUDDY.id && req.source === "desktop") {
+          const result = await syncWorkbuddyDesktopLogins(ctx, pool);
+          if (result.added === 0 && result.updated === 0) {
+            return { ok: false, error: { code: "bad-request", message: result.skipped > 0 ? "WorkBuddy 国际版桌面端账号已经在账号池里，且插件侧凭据不比桌面端旧" : "未在本机找到已登录的 WorkBuddy AI 桌面端账号（~/Library/Application Support/CodeBuddyExtension 或 %LOCALAPPDATA%\\CodeBuddyExtension）" } };
+          }
+          return { ok: true, value: { accountId: result.accounts[0] ?? id, imported: result.added, updated: result.updated, loginUrl: "" } };
         }
         if (product !== void 0) {
           let state;
@@ -57965,9 +58463,12 @@ async function handleMethod(method, payload, signal) {
             case "buddy":
               await buddy.refreshAccountCredential(entry.credentialRef, pool, entry.id);
               break;
-            case "workbuddy":
-              await workbuddy.refreshAccountCredential(entry.credentialRef, pool, entry.id);
+            case "workbuddy": {
+              await syncWorkbuddyDesktopLogins(ctx, pool).catch(() => void 0);
+              const freshEntry = pool.findAccount(entry.id) ?? entry;
+              await workbuddy.refreshAccountCredential(freshEntry.credentialRef, pool, freshEntry.id);
               break;
+            }
             case LOBSTERAI.id:
               await lobsterai.refreshAccountCredential(entry.credentialRef, pool, entry.id);
               break;
@@ -58016,6 +58517,10 @@ async function handleMethod(method, payload, signal) {
       case "trae.desktop.import": {
         const req = payload;
         const result = await syncTraeDesktopLogins(ctx, pool, Array.isArray(req?.dirs) ? req.dirs : []);
+        return { ok: true, value: result };
+      }
+      case "workbuddy.desktop.import": {
+        const result = await syncWorkbuddyDesktopLogins(ctx, pool);
         return { ok: true, value: result };
       }
       case "login.poll": {
@@ -64345,6 +64850,13 @@ function apply(ctx, config = {}) {
     if (limited === void 0) return;
     const mins = Math.max(1, Math.ceil((limited.resetAtMs - Date.now()) / 6e4));
     const usable = pool.listAccountsByProvider(product.id).filter((a) => a.enabled && a.dead !== true && !isPendingLoginAccount(a));
+    const policyBlocked = usable.every((a) => typeof a.policyBlockedUntil === "number" && a.policyBlockedUntil > Date.now());
+    if (policyBlocked) {
+      throw new LlmError20(
+        `${product.displayName}：模型 ${modelId} 的 ${usable.length} 个账号当前均被上游风控拦截（code 11140，账号级限制，不是额度耗尽，也不是登录失效），最早约 ${mins} 分钟后重新探测。可在官方客户端申诉，或点卡片上的「从桌面端导入」/登录其他账号。`,
+        "PERMISSION_DENIED"
+      );
+    }
     const freeModels = freeModelsForChannel(usable, product.fallbackModels, modelId ?? "");
     const freeHint = freeModels.length === 0 ? "" : `\uFF1B\u672C\u6E20\u9053\u5F53\u524D\u672A\u88AB\u9650\u6D41\u7684\u6A21\u578B\uFF1A${freeModels.join("\u3001")}`;
     throw new LlmError20(
@@ -64538,6 +65050,7 @@ function apply(ctx, config = {}) {
     },
     fetchRemoteModels: () => trae.fetchModels(pool),
     readImage: makeReadImage(ctx),
+    readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool,
     product: TRAE
   });

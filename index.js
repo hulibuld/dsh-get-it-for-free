@@ -20,6 +20,7 @@ import { AnnouncementFeed } from './src/feed.js'
 import { createPickStats } from './src/picks.js'
 import { PluginUpdater } from './src/updater.js'
 import { selfReload, watchPackage, isReloading } from './src/reload.js'
+import { createSessionMaintenance, configureSessionMaintenance } from './src/session-maintenance.js'
 import { createPushHub } from './src/push.js'
 import { rejectionFor, isLoopbackHost, connectionAdmissionView, isReadOnlyRoute, presentedToken } from './src/trust.js'
 import { launchToken, tokenMatches } from './src/launch-token.js'
@@ -1348,6 +1349,10 @@ export function apply(ctx, config) {
   } catch (error) {
     logger.warn?.(`get-it-for-free: 校正 bili 配置失败（${error?.message ?? error}）`)
   }
+  // 宿主 createUserMessage 带规范化的 id/source/content；装配时异步取一次，取不到才用本地最小形状。
+  import('@deepseek-ai/dsh-llm').then(mod => {
+    if (typeof mod.createUserMessage === 'function') configureSessionMaintenance({ createUserMessage: mod.createUserMessage })
+  }).catch(() => {})
   const api = createApiRoutes({
     settings, stats, availability, catalog: () => modelRuntime.catalog, state,
     refreshCatalog, refreshAvailability, syncForward, syncRelay, syncEgress,
@@ -1602,6 +1607,12 @@ export function apply(ctx, config) {
       return typeof exported === 'function' ? exported() : undefined
     },
     onAdmissionRejection: logAdmissionRejection('settings API'),
+    // 会话维护（把已撑爆上下文的历史图片替换成文本占位、给会话注入一条继续消息）。
+    // 只在宿主进程内通过 live Session/Agent 操作；不读写磁盘日志、不做离线改写。
+    sessionMaintenance: createSessionMaintenance({
+      getSession: id => (typeof ctx.get === 'function' ? ctx.get('sessions')?.get?.(id) : undefined),
+      getAgent: id => (typeof ctx.get === 'function' ? ctx.get('agents')?.get?.(id) : undefined),
+    }),
     lanAddresses,
     logger,
   })
@@ -1963,6 +1974,40 @@ export function createApiRoutes(deps) {
         return send(200, buildSummary(deps))
       }
 // 先改清单（同步、可回滚），再回一个 200，然后交给一个 detach 的 shell
+      // ── 会话维护：历史图片过大的会话在 live Session 上做 surface 替换 ──
+      if (method === 'GET' && routePath === '/session/inspect') {
+        try {
+          return send(200, deps.sessionMaintenance.inspect(url.searchParams.get('sessionId') ?? ''))
+        } catch (error) {
+          return send(400, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/session/strip-images') {
+        let body
+        try {
+          body = await readJson(req)
+        } catch (error) {
+          return send(400, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
+        }
+        try {
+          return send(200, deps.sessionMaintenance.stripImages(body))
+        } catch (error) {
+          return send(409, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
+      if (method === 'POST' && routePath === '/session/continue') {
+        let body
+        try {
+          body = await readJson(req)
+        } catch (error) {
+          return send(400, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
+        }
+        try {
+          return send(200, deps.sessionMaintenance.continue(body?.sessionId, body?.text))
+        } catch (error) {
+          return send(409, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
+        }
+      }
       if (method === 'POST' && routePath === '/uninstall') {
         const result = uninstallPlugin({ packageDir: PKG_DIR })
         if (result.ok !== true) return send(500, result)
