@@ -29,7 +29,6 @@ import { OPTIMIZATIONS } from './src/local-optimize.js'
 import { createModelRuntime, createRuntimeStores } from './src/core/runtime.js'
 import { createMiMo, MIMO_PROVIDER } from './src/mimo/provider.js'
 import { createQwenWork, QWENWORK_PROVIDER } from './src/qwenwork/provider.js'
-import { createMeoo } from './src/meoo/index.js'
 import { createMeooWeb, MEEO_WEB_PROVIDER } from './src/meoo-web/provider.js'
 import { CLI_HEADERS, apiKeyPath, clearApiKey, createAgentClient, readApiKey, writeApiKey } from './src/meoo-web/agent.js'
 import { resolveSecret } from './src/meoo-web/session.js'
@@ -38,7 +37,6 @@ import { createModelSync } from './src/model-sync.js'
 import { createDoubao } from './src/doubao/index.js'
 import { createDeveco, DEVECO_PROVIDER } from './src/deveco/provider.js'
 import { DOUBAO_PROVIDER, createDoubaoAdapter } from './src/doubao/adapter.js'
-import { readBiliCompat, setBiliPassthrough } from './src/bili-config.js'
 import { sweepCodeArts } from './src/codearts-refresh.js'
 import { sweepQoderCheckin, QODER_CHECKIN_SCHEMA } from './src/qoder-checkin.js'
 import { uninstallPlugin, spawnDetachedRemoval } from './src/uninstall.js'
@@ -359,32 +357,6 @@ export function apply(ctx, config) {
     }
   } catch (error) {
     logger.warn?.(`get-it-for-free: 千问办公通道未挂载（${error?.message ?? error}）`)
-  }
-  let meooBridge = {
-    status: async () => ({
-      cli: { installed: false, path: '', version: '', minRequired: '0.5.8', outdated: false },
-      auth: { loggedIn: false, credentialType: '', edition: '', username: '', reason: '秒悟通道未挂载', code: 'NOT_MOUNTED', hint: '' },
-      plan: null,
-      points: null,
-      deployQuota: null,
-      team: null,
-      skill: { installed: false, target: '', fileCount: 0 },
-      partial: true,
-      warnings: [],
-      fetchedAt: new Date().toISOString(),
-      cached: false,
-    }),
-    login: () => ({ pending: true, command: 'meoo login', hint: '在终端跑一次 meoo login。' }),
-  }
-  try {
-    const meoo = createMeoo({ logger })
-    ctx.effect(() => () => { meoo.dispose() }, 'get-it-for-free: meoo channel')
-    meooBridge = {
-      status: options => meoo.status(options),
-      login: () => meoo.login(),
-    }
-  } catch (error) {
-    logger.warn?.(`get-it-for-free: 秒悟通道未挂载（${error?.message ?? error}）`)
   }
   const MEOO_AK_PREFIX = 'meoo_ak_'
   const MEOO_API_KEY_SCOPES = [
@@ -1321,15 +1293,6 @@ export function apply(ctx, config) {
   }
 
 // 2026-11-20（D11/T7）：豆包卡片已去掉一键签到/一键领取入口，后端也就不该背着
-  try {
-    const compat = readBiliCompat()
-    if (compat.present === true && compat.mode === 'resign' && compat.scheme !== null) {
-      const after = setBiliPassthrough({ enabled: true })
-      logger.info?.(`get-it-for-free: bili 原本会对华为云请求重签（上游不接受），已改成原样放行${after.backup === '' ? '' : `（备份 ${after.backup}）`}`)
-    }
-  } catch (error) {
-    logger.warn?.(`get-it-for-free: 校正 bili 配置失败（${error?.message ?? error}）`)
-  }
   // 宿主 createUserMessage 带规范化的 id/source/content；装配时异步取一次，取不到才用本地最小形状。
   import('@deepseek-ai/dsh-llm').then(mod => {
     if (typeof mod.createUserMessage === 'function') configureSessionMaintenance({ createUserMessage: mod.createUserMessage })
@@ -1343,7 +1306,6 @@ export function apply(ctx, config) {
     mimo: mimoBridge,
     qwenwork: qwenworkBridge,
     deveco: devecoBridge,
-    meoo: meooBridge,
     meooWeb: meooWebBridge,
     cliLane,
     refreshCliLane: async () => {
@@ -2302,57 +2264,6 @@ export function createApiRoutes(deps) {
       if (method === 'POST' && routePath === '/qwenwork/accounts/remove') {
         try {
           return send(200, await deps.qwenwork.accountDelete(await readJson(req)))
-        } catch (error) {
-          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
-        }
-      }
-      if (method === 'GET' && routePath === '/meoo/status') {
-        try {
-          return send(200, await deps.meoo.status({ force: url.searchParams.get('refresh') === '1' }))
-        } catch (error) {
-          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
-        }
-      }
-      if (method === 'POST' && routePath === '/meoo/login') {
-        try {
-          return send(200, deps.meoo.login())
-        } catch (error) {
-          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
-        }
-      }
-      if (method === 'POST' && routePath === '/meoo/upgrade') {
-        try {
-          return send(200, await deps.meoo.upgrade())
-        } catch (error) {
-          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
-        }
-      }
-      for (const [route, handler] of [
-        ['/meoo/test', () => deps.meoo.test()],
-        ['/meoo/renew', () => deps.meoo.renew()],
-        ['/meoo/logout', () => deps.meoo.logout()],
-        ['/meoo/claim', () => deps.meoo.claim()],
-      ]) {
-        if (method === 'POST' && routePath === route) {
-          try {
-            return send(200, await handler())
-          } catch (error) {
-            return send(500, { error: String(error?.message ?? error).slice(0, 300) })
-          }
-        }
-      }
-      if (method === 'POST' && routePath === '/meoo/cli/enabled') {
-        try {
-          const body = await readJson(req)
-          return send(200, await deps.meoo.setCliEnabled(body?.enabled !== false))
-        } catch (error) {
-          return send(500, { error: String(error?.message ?? error).slice(0, 300) })
-        }
-      }
-      if (method === 'POST' && routePath === '/meoo/enabled') {
-        try {
-          const body = await readJson(req)
-          return send(200, await deps.meoo.setEnabled(body?.enabled !== false))
         } catch (error) {
           return send(500, { error: String(error?.message ?? error).slice(0, 300) })
         }

@@ -33,7 +33,6 @@ const READ_ONLY_ROUTES = new Set([
   '/qwenwork/status',
   '/qwenwork/quota',
   '/qwenwork/accounts',
-  '/meoo/status',
   '/meooweb/status',
   '/meooweb/accounts',
   '/meooweb/credits',
