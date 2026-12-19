@@ -2,79 +2,23 @@
 
 import { decodeBody, looksEncoded } from './cosy.js';
 import { parseUpstreamFailureText } from './upstream-errors.js';
+import {
+  DEFAULT_MAX_SSE_BUFFER_BYTES,
+  SSE_DONE,
+  SseLineParser,
+  extractSseData,
+} from '../sdk/sse.js';
 
-export const MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024;
+export const MAX_SSE_BUFFER_BYTES = DEFAULT_MAX_SSE_BUFFER_BYTES;
 
-export class SseParser {
+export class SseParser extends SseLineParser {
   constructor() {
-    this.buffer = '';
-    this.done = false;
-    this.droppedFrames = 0;
-// ⚠️ 必须是**有状态、跨 push 复用**的实例：一个多字节字符（如中文）
-    this.decoder = new TextDecoder('utf-8');
-  }
-  push(chunk) {
-    if (this.done) return [];
-    if (chunk !== undefined && chunk !== null && chunk !== '') {
-      this.buffer += typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true });
-    }
-    return this.#drain(false);
-  }
-  flush() {
-    const out = this.#drain(true);
-    try {
-      const tail = this.decoder.decode();
-      if (tail !== '') this.buffer += tail;
-    } catch {
-    }
-    if (this.buffer !== '') {
-      const payload = extractData(this.buffer);
-      this.buffer = '';
-      if (payload !== null && payload !== '' && payload !== '[DONE]') out.push(payload);
-    }
-    return out;
-  }
-  #drain(atEnd) {
-    const out = [];
-    if (this.buffer.length > MAX_SSE_BUFFER_BYTES) {
-      this.droppedFrames += 1;
-      this.buffer = '';
-      return out;
-    }
-    while (true) {
-      const nl = this.buffer.indexOf('\n');
-      if (nl === -1) break;
-      let line = this.buffer.slice(0, nl);
-      this.buffer = this.buffer.slice(nl + 1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      const payload = extractData(line);
-      if (payload !== null) {
-        if (payload === '[DONE]') {
-          this.done = true;
-          return out;
-        }
-        if (payload === '') {
-          this.droppedFrames += 1; // 空 data 帧：跳过，不当作错误
-          continue;
-        }
-        out.push(payload);
-      }
-    }
-    if (atEnd && this.buffer !== '') {
-      const payload = extractData(this.buffer);
-      this.buffer = '';
-      if (payload !== null && payload !== '' && payload !== '[DONE]') out.push(payload);
-    }
-    return out;
+    super({ maxBufferBytes: MAX_SSE_BUFFER_BYTES });
   }
 }
 
 export function extractData(line) {
-  if (line === '' || line.startsWith(':')) return null;
-  if (!line.startsWith('data:')) return null;
-  let payload = line.slice(5);
-  if (payload.startsWith(' ')) payload = payload.slice(1);
-  return payload.trim();
+  return extractSseData(line);
 }
 
 function decodeUtf8(bytes) {
@@ -213,4 +157,4 @@ export function encodeOpenAiChunk(params) {
   return `data: ${JSON.stringify(chunk)}\n\n`;
 }
 
-export const SSE_DONE = 'data: [DONE]\n\n';
+export { SSE_DONE };

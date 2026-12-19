@@ -1,5 +1,8 @@
 import { CLIENT_UA, UPSTREAM_BASE, gatewayHeaders, truncateSession } from './upstream.js'
 import { egressFetch } from './egress.js'
+import { isAbortError, retryAfterMs as retryAfter, transportCause } from './sdk/http-client.js'
+
+export { transportCause }
 
 export const CODE = {
   region: 'REGION_BLOCKED',
@@ -24,21 +27,6 @@ export class UpstreamError extends Error {
     this.code = code
     Object.assign(this, details)
   }
-}
-
-export function transportCause(error) {
-  const parts = []
-  let node = error
-  for (let depth = 0; depth < 3 && node?.cause !== undefined; depth += 1) {
-    node = node.cause
-    if (node === null || typeof node !== 'object') break
-    const code = typeof node.code === 'string' && node.code !== '' ? node.code : ''
-    const line = typeof node.message === 'string' ? node.message.split('\n')[0].trim() : ''
-    if (line === '' && code === '') continue
-    const fact = line === '' || line.includes(code) ? (line === '' ? code : line) : `${line} (${code})`
-    if (!parts.includes(fact)) parts.push(fact)
-  }
-  return parts.length > 0 ? ` — ${parts.join('; ')}` : ''
 }
 
 export function classifyFailure(status, payload, retryAfterMs) {
@@ -91,11 +79,6 @@ export function classifyFailure(status, payload, retryAfterMs) {
   return new UpstreamError(message, CODE.server, { status, type })
 }
 
-function retryAfter(header) {
-  const seconds = Number(header)
-  return Number.isFinite(seconds) && seconds > 0 ? Math.trunc(seconds * 1000) : undefined
-}
-
 const SNIFF_BYTES = 4096
 
 export function sniffBody(text) {
@@ -133,7 +116,7 @@ export async function readHead(stream, limit, { signal, timeoutMs }) {
 
 export function classifyStreamFailure(error, signal) {
   if (error instanceof UpstreamError) return error
-  if (signal?.aborted === true || error?.name === 'AbortError') return new UpstreamError('request aborted', CODE.aborted)
+  if (isAbortError(error, signal)) return new UpstreamError('request aborted', CODE.aborted)
   return new UpstreamError(`get-it-for-free: upstream stream read failed: ${error?.message ?? error}${transportCause(error)}`, CODE.transport)
 }
 

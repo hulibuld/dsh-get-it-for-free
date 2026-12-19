@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { writeJsonAtomicSync } from './sdk/store.js'
 import path from 'node:path'
 
 const REPO = ''
@@ -191,11 +192,12 @@ export class AnnouncementFeed {  /**
   }
   persist() {
     try {
-      fs.mkdirSync(path.dirname(this.deps.cacheFile), { recursive: true })
-      const temp = `${this.deps.cacheFile}.${process.pid}.tmp`
-      fs.writeFileSync(temp, JSON.stringify({ fetchedAt: this.cache.at, source: this.cache.source,
-        announcements: this.cache.announcements, knownIds: [...this.knownIds] }))
-      fs.renameSync(temp, this.deps.cacheFile)
+      writeJsonAtomicSync(this.deps.cacheFile, {
+        fetchedAt: this.cache.at,
+        source: this.cache.source,
+        announcements: this.cache.announcements,
+        knownIds: [...this.knownIds],
+      }, { indent: undefined, tempSuffix: `.${process.pid}.tmp` })
     } catch (error) {
       this.deps.log?.(`get-it-for-free: could not persist the feed cache (${error?.message ?? error})`)
     }

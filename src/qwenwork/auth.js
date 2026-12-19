@@ -1,5 +1,6 @@
 // 实测确认的契约（2026-02-21 验证，HTTP 200）：
 
+import { writeFileAtomicSync, writeJsonAtomicSync } from '../sdk/store.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { QwenAuthError, ErrorCode } from './errors.js';
@@ -116,9 +117,7 @@ export function persistRefreshedCredentials(creds, masterKey, refreshed, opts = 
       if (refreshed.refreshToken) raw.refreshToken = refreshed.refreshToken;
       if (refreshed.expiresAt) raw.expiresAt = refreshed.expiresAt.toISOString();
       if (refreshed.refreshTokenExpiresAt) raw.refreshTokenExpiresAt = refreshed.refreshTokenExpiresAt.toISOString();
-      const tmpFile = file + '.tmp';
-      fs.writeFileSync(tmpFile, JSON.stringify(raw, null, 2), { mode: 0o600 });
-      fs.renameSync(tmpFile, file);
+      writeJsonAtomicSync(file, raw, { mode: 0o600, indent: 2, tempSuffix: '.tmp' });
       return { written: true, file };
     } catch (e) {
       return { written: false, reason: 'file-write-failed: ' + e.message };
@@ -140,12 +139,9 @@ export function persistRefreshedCredentials(creds, masterKey, refreshed, opts = 
     original.refreshTokenExpiresAt = refreshed.refreshTokenExpiresAt.toISOString();
   }
   const payload = encryptV10(JSON.stringify(original), masterKey);
-  const tmp = `${file}.dsh-qwen-connect.tmp`;
   try {
-    fs.writeFileSync(tmp, payload, { mode: 0o600 });
-    fs.renameSync(tmp, file); // 同目录原子替换
+    writeFileAtomicSync(file, payload, { mode: 0o600, tempSuffix: '.dsh-qwen-connect.tmp' });
   } catch (e) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
     return { written: false, reason: `write-failed: ${e.message}` };
   }
   return { written: true, file };

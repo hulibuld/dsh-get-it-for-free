@@ -1,9 +1,7 @@
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
+import { readJsonObjectSync, resolveDataDir, resolveDataPath, writeJsonAtomicSync } from './sdk/store.js'
 
-const STORE_DIR = () => path.join(os.homedir(), '.dsh', 'get-it-for-free')
-const STORE_FILE = () => path.join(STORE_DIR(), 'model-sync.json')
+const STORE_DIR = () => resolveDataDir()
+const STORE_FILE = () => resolveDataPath('model-sync.json')
 
 const HISTORY_LIMIT = 40
 
@@ -11,27 +9,22 @@ const HISTORY_LIMIT = 40
 const PROVIDER_TIMEOUT_MS = 25_000
 
 function readStore() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE(), 'utf8'))
-    if (parsed === null || typeof parsed !== 'object') throw new Error('not an object')
-    return {
-      version: 1,
-      lastRunAt: Number(parsed.lastRunAt ?? 0) || 0,
-      lastRunReason: typeof parsed.lastRunReason === 'string' ? parsed.lastRunReason : '',
-      providers: parsed.providers !== null && typeof parsed.providers === 'object' ? parsed.providers : {},
-      history: Array.isArray(parsed.history) ? parsed.history : [],
-    }
-  } catch {
+  const parsed = readJsonObjectSync(STORE_FILE(), null)
+  if (parsed === null) {
     return { version: 1, lastRunAt: 0, lastRunReason: '', providers: {}, history: [] }
+  }
+  return {
+    version: 1,
+    lastRunAt: Number(parsed.lastRunAt ?? 0) || 0,
+    lastRunReason: typeof parsed.lastRunReason === 'string' ? parsed.lastRunReason : '',
+    providers: parsed.providers !== null && typeof parsed.providers === 'object' ? parsed.providers : {},
+    history: Array.isArray(parsed.history) ? parsed.history : [],
   }
 }
 
 function writeStore(store) {
   try {
-    fs.mkdirSync(STORE_DIR(), { recursive: true })
-    const temp = `${STORE_FILE()}.${process.pid}.${Date.now()}.tmp`
-    fs.writeFileSync(temp, JSON.stringify(store, null, 2), 'utf8')
-    fs.renameSync(temp, STORE_FILE())
+    writeJsonAtomicSync(STORE_FILE(), store, { mode: 0o600, indent: 2 })
   } catch {
   }
 }

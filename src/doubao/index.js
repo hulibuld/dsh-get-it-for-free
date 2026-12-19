@@ -1,5 +1,4 @@
-import os from 'node:os'
-import path from 'node:path'
+import { resolveDataDir } from '../sdk/store.js'
 
 import {
   DoubaoError,
@@ -32,8 +31,7 @@ function sessionIdOf(cookieHeader) {
 }
 
 export function defaultDoubaoHome(env = process.env) {
-  const base = env.DSH_HOME && env.DSH_HOME !== '' ? env.DSH_HOME : path.join(os.homedir(), '.dsh')
-  return path.join(base, 'get-it-for-free')
+  return resolveDataDir(env)
 }
 
 function shortError(error) {

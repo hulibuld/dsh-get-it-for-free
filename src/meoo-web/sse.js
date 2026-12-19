@@ -1,5 +1,7 @@
 // 两种正文语义必须分开处理，混起来就会重复输出：
 
+import { readSseFrames } from '../sdk/sse.js'
+
 const TERMINAL_EVENTS = new Set(['ui:agent_task_end'])
 
 const DELTA_EVENTS = new Set([
@@ -210,47 +212,5 @@ export class MeooSseTranslator {
 }
 
 export async function* sseEvents(body, signal) {
-  if (body === null || typeof body.getReader !== 'function') return
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  try {
-    for (;;) {
-      if (signal?.aborted === true) return
-      const { value, done } = await reader.read()
-      if (done === true) break
-      buffer += decoder.decode(value, { stream: true })
-      let cut = buffer.indexOf('\n\n')
-      while (cut !== -1) {
-        const frame = buffer.slice(0, cut)
-        buffer = buffer.slice(cut + 2)
-        const payload = parseFrame(frame)
-        if (payload !== undefined) yield payload
-        cut = buffer.indexOf('\n\n')
-      }
-    }
-    const tail = parseFrame(buffer)
-    if (tail !== undefined) yield tail
-  } finally {
-    try { await reader.cancel() } catch { /* already closed */ }
-  }
-}
-
-function parseFrame(frame) {
-  const data = []
-  for (const rawLine of String(frame ?? '').split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    if (line === '' || line.startsWith(':')) continue
-    if (!line.startsWith('data:')) continue
-    const value = line.slice(5)
-    data.push(value.startsWith(' ') ? value.slice(1) : value)
-  }
-  if (data.length === 0) return undefined
-  const text = data.join('\n').trim()
-  if (text === '' || text === '[DONE]') return undefined
-  try {
-    return JSON.parse(text)
-  } catch {
-    return undefined
-  }
+  yield* readSseFrames(body, { signal })
 }

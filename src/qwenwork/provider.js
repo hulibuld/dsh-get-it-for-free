@@ -12,6 +12,7 @@ import { requestTokenRefresh } from './auth.js'
 import { startChatShim } from './chat-shim.js'
 import { createCatalogStore } from './catalog.js'
 import { getAccountContext, getValidCredential, getValidToken } from './credentials-seam.js'
+import { readSseFrames } from '../sdk/sse.js'
 import { resolveGatewayEndpoint, relaxTlsForVpc } from './endpoint.js'
 import { clearLocalCredential, describeHold, getLocalCredential } from './local-credentials.js'
 import { decodeJwt, startDeviceLogin } from './login-device-flow.js'
@@ -441,36 +442,13 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
         channel.push(new Error(`千问办公：上游返回 ${response.status} ${text.slice(0, 200)}`))
         return
       }
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
       try {
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done === true) break
-          buffer += decoder.decode(value, { stream: true })
-          let cut = buffer.indexOf('\n\n')
-          while (cut !== -1) {
-            const frame = buffer.slice(0, cut)
-            buffer = buffer.slice(cut + 2)
-            for (const line of frame.split('\n')) {
-              if (!line.startsWith('data:')) continue
-              const payload = line.slice(5).trim()
-              if (payload === '') continue
-              if (payload === '[DONE]') {
-                channel.push(undefined)
-                return
-              }
-              channel.push(payload)
-            }
-            cut = buffer.indexOf('\n\n')
-          }
+        for await (const payload of readSseFrames(response.body, { parseJson: false })) {
+          channel.push(payload)
         }
         channel.push(undefined)
       } catch (error) {
         channel.push(error instanceof Error ? error : new Error(String(error)))
-      } finally {
-        void reader.cancel().catch(() => {})
       }
     })().catch(() => {})
 
@@ -679,39 +657,12 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
         const detail = await response.text().catch(() => '')
         return { ok: false, message: `上游返回 ${response.status} ${detail.slice(0, 200)}`.trim() }
       }
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done === true) break
-        buffer += decoder.decode(value, { stream: true })
-        let cut = buffer.indexOf('\n\n')
-        while (cut !== -1) {
-          const frame = buffer.slice(0, cut)
-          buffer = buffer.slice(cut + 2)
-          for (const line of frame.split('\n')) {
-            if (!line.startsWith('data:')) continue
-            const payload = line.slice(5).trim()
-            if (payload === '' || payload === '[DONE]') continue
-            let parsed
-            try {
-              parsed = JSON.parse(payload)
-            } catch {
-              continue
-            }
-            const delta = parsed?.choices?.[0]?.delta?.content
-            if (typeof delta === 'string' && delta !== '') {
-              if (firstMs === 0) firstMs = Date.now() - startedAt
-              text += delta
-            }
-          }
-          cut = buffer.indexOf('\n\n')
+      for await (const parsed of readSseFrames(response.body)) {
+        const delta = parsed?.choices?.[0]?.delta?.content
+        if (typeof delta === 'string' && delta !== '') {
+          if (firstMs === 0) firstMs = Date.now() - startedAt
+          text += delta
         }
-      }
-      try {
-        void reader.cancel().catch(() => {})
-      } catch {
       }
       return { ok: true, text, firstMs, totalMs: Date.now() - startedAt }
     } catch (error) {

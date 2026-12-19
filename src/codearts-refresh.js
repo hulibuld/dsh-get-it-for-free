@@ -5,6 +5,8 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { resolveDshHome } from './sdk/store.js'
+import { composeTimeoutSignal } from './sdk/http-client.js'
 
 const STS_TOKEN_ENDPOINT = 'https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens'
 const CLIENT_ID = 'codearts-agent'
@@ -102,8 +104,7 @@ export function needsRefresh(credential, { now = Date.now(), earlyMs = EARLY_MS 
 // refresh_token 一次性：并发时后到的一方必然拿到 STS5.1806，所以必须互斥、锁内重读、采纳新值。
 
 export function codeArtsHome(env = process.env) {
-  const home = typeof env?.DSH_HOME === 'string' ? env.DSH_HOME.trim() : ''
-  return home !== '' ? home : path.join(os.homedir(), '.dsh')
+  return resolveDshHome(env)
 }
 
 export function codeArtsLockPath(refName, home = codeArtsHome()) {
@@ -246,14 +247,13 @@ export async function refreshCredential(credential, { fetchImpl = fetch, signal,
     grant_type: GRANT_REFRESH_TOKEN,
     refresh_token: credential.refresh_token,
   }).toString()
-  const timeout = AbortSignal.timeout(timeoutMs)
   let response
   try {
     response = await fetchImpl(STS_TOKEN_ENDPOINT, {
       method: 'POST',
       headers: { DPoP: dpop, 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
-      signal: signal === undefined ? timeout : AbortSignal.any([timeout, signal]),
+      signal: composeTimeoutSignal(timeoutMs, signal),
     })
   } catch (error) {
     const wrapped = new Error(`network: ${String(error?.message ?? error)}`)

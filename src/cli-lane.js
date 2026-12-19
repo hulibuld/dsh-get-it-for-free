@@ -1,4 +1,5 @@
 import { sanitizeOutboundBody } from './http.js'
+import { createLineSplitter } from './sdk/sse.js'
 import { answerSchema, SYSTEM_PROMPT_TEXT, vendorOf } from './cli-vendors.js'
 // is still being written. We tail the stdout file every 120 ms and turn
 
@@ -356,26 +357,6 @@ function runProcess(command, args, { vendor, extraEnv, input = '', timeoutMs = D
     })
     child.stdin.end(input)
   })
-}
-
-function createLineSplitter(onLine) {
-  let buffer = ''
-  return {
-    push(text) {
-      buffer += text
-      let at
-      while ((at = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, at)
-        buffer = buffer.slice(at + 1)
-        if (line.trim() !== '') onLine(line)
-      }
-    },
-    flush() {
-      const rest = buffer
-      buffer = ''
-      if (rest.trim() !== '') onLine(rest)
-    },
-  }
 }
 
 function makeLiveParser(emit) {

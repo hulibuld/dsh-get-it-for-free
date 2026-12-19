@@ -1,15 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
+import { DATA_DIR_NAME, LEGACY_DATA_DIR_NAME, resolveDshHome, writeJsonAtomicSync } from './sdk/store.js'
 
-export function resolveDshHome() {
-  const fromEnv = process.env.DSH_HOME
-  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return fromEnv.trim()
-  return path.join(os.homedir(), '.dsh')
-}
-
-export const DATA_DIR_NAME = 'get-it-for-free'
-export const LEGACY_DATA_DIR_NAME = 'free-ride'
+export { DATA_DIR_NAME, LEGACY_DATA_DIR_NAME, resolveDshHome }
 
 export const STATS_VERSION = 3
 
@@ -67,10 +60,7 @@ export class JsonStore {
     if (!this.dirty || this.disposed) return
     this.dirty = false
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true })
-      const temp = `${this.file}.${process.pid}.tmp`
-      fs.writeFileSync(temp, JSON.stringify(this.value, undefined, 2), { mode: 0o600 })
-      fs.renameSync(temp, this.file)
+      writeJsonAtomicSync(this.file, this.value, { mode: 0o600, indent: 2, tempSuffix: `.${process.pid}.tmp` })
       this.writeFailed = false
     } catch (error) {
       this.dirty = true

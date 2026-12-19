@@ -14,6 +14,7 @@ import { join, dirname } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { CookieJar } from './cookie-jar.js'
+import { resolveDshHome } from '../sdk/store.js'
 
 export const REQUIRED_COOKIES = ['passToken', 'cUserId', 'userId']
 
@@ -123,8 +124,7 @@ export function readDesktopCookies(dbPath, options = {}) {
 }
 
 export function ownAuthPath(env = process.env) {
-  const home = env.DSH_HOME && env.DSH_HOME.length > 0 ? env.DSH_HOME : join(homedir(), '.dsh')
-  return join(home, OWN_AUTH_FILENAME)
+  return join(resolveDshHome(env), OWN_AUTH_FILENAME)
 }
 
 export function parseOwnCredential(text) {

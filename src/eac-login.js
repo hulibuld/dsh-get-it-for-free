@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { composeTimeoutSignal } from './sdk/http-client.js'
 
 const LINK = /^[A-Za-z0-9_-]{16,64}$/
 const RECEIPT_TTL = 15 * 60_000
@@ -21,7 +22,7 @@ export function createEacLoginPoller({ credentialOf, fetch, readUser, writeUser,
     try {
       const root = credential.base.replace(/\/v1\/?$/, '')
       response = await fetch(`${root}/auth/poll?link=${encodeURIComponent(link)}&retain=1`, {
-        headers: { accept: 'application/json' }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+        headers: { accept: 'application/json' }, signal: composeTimeoutSignal(15_000, controller.signal),
       })
       if (!response.ok) return { error: `gateway-http-${response.status}` }
       data = await response.json().catch(() => null)

@@ -1,5 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { writeJsonAtomic } from '../sdk/store.js'
 
 const FILE_VERSION = 1
 
@@ -100,11 +101,8 @@ export async function writeStore(home, store) {
     rosterAt: Number(store.rosterAt) || 0,
     updatedAt: Date.now(),
   }
-  await mkdir(home, { recursive: true })
   const target = storePath(home)
-  const tmp = `${target}.${process.pid}.${Date.now().toString(36)}.tmp`
-  await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-  await rename(tmp, target)
+  await writeJsonAtomic(target, next, { mode: 0o600, indent: 2, trailingNewline: true })
   return next
 }
 

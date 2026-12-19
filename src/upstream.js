@@ -3,7 +3,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { DATA_DIR_NAME, resolveDshHome } from './store.js'
+import { DATA_DIR_NAME, readJsonSync, resolveDshHome, writeJsonAtomicSync } from './sdk/store.js'
 
 export const UPSTREAM_BASE = process.env.FREE_RIDE_BASE ?? 'https://opencode.ai'
 
@@ -115,7 +115,7 @@ function loadSessions() {
   try {
     const file = sessionStorePath()
     if (file === undefined) return sessions
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const parsed = readJsonSync(file, null)
     for (const [seed, id] of Object.entries(parsed?.sessions ?? {})) {
       if (typeof id === 'string' && SESSION_RE.test(id)) sessions.set(seed, id)
     }
@@ -128,10 +128,7 @@ function rememberSession(seed, id) {
   try {
     const file = sessionStorePath()
     if (file === undefined) return
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    const temp = `${file}.tmp`
-    fs.writeFileSync(temp, JSON.stringify({ version: 1, at: Date.now(), sessions: Object.fromEntries(sessions) }, undefined, 2))
-    fs.renameSync(temp, file)
+    writeJsonAtomicSync(file, { version: 1, at: Date.now(), sessions: Object.fromEntries(sessions) }, { mode: 0o600, indent: 2, tempSuffix: '.tmp' })
   } catch { /* non-fatal: the id still works, it just will not survive a restart */ }
 }
 

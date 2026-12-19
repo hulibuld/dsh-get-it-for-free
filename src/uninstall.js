@@ -13,10 +13,10 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'))
 }
 
+import { writeFileAtomicSync } from './sdk/store.js'
+
 function writeFileAtomic(file, text) {
-  const tmp = `${file}.tmp-${process.pid}`
-  fs.writeFileSync(tmp, text)
-  fs.renameSync(tmp, file)
+  writeFileAtomicSync(file, text, { mode: 0o666, tempSuffix: `.tmp-${process.pid}` })
 }
 
 function stripManifest(manifestPath) {

@@ -1,18 +1,15 @@
 // 顺手把 version 抬到 2 并落盘。抬过版本之后就不再回头看旧文件——否则用户把
 
 import crypto from 'node:crypto'
-import fs from 'node:fs'
-import path from 'node:path'
-
 import { readLocalCredential } from './local-credentials.js'
-import { resolveDshHome } from '../store.js'
+import { readJsonSync, resolveDataPath, writeJsonAtomicSync } from '../sdk/store.js'
 
 export const STORE_VERSION = 2
 
 export const EXPIRY_SKEW_MS = 120_000
 
 export function storePath() {
-  return path.join(resolveDshHome(), 'get-it-for-free', 'qwenwork.json')
+  return resolveDataPath('qwenwork.json')
 }
 
 // （秒级数字）、device flow 结果（ISO 字符串）。**必须先归一化成 Date 再用
@@ -117,12 +114,7 @@ function legacyAccount() {
 }
 
 export function readStore(file = storePath()) {
-  let parsed = null
-  try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    parsed = null
-  }
+  const parsed = readJsonSync(file, null)
   const disabledModels = normalizeDisabled(parsed?.disabledModels)
   const version = Number(parsed?.version) || 1
   const hasAccountsField = Array.isArray(parsed?.accounts)
@@ -161,10 +153,7 @@ export function writeStore(store, file = storePath()) {
     updatedAt: Date.now(),
   }
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    const tmp = file + '.' + process.pid + '.' + Date.now().toString(36) + '.tmp'
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
-    fs.renameSync(tmp, file)
+    writeJsonAtomicSync(file, next, { mode: 0o600, indent: 2, trailingNewline: true })
     return { ok: true, store: next }
   } catch {
     return { ok: false, store: next }

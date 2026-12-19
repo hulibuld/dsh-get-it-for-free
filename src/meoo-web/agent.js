@@ -1,8 +1,8 @@
 // **云服务**之后才签发（实测 `cloud/environment` 返回 `enabled:false`）。用户
 
 import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
+import { readJsonSync, resolveDataPath, writeJsonAtomicSync } from '../sdk/store.js'
+import { readSseFrames } from '../sdk/sse.js'
 
 export const AGENT_BASE = 'https://meoo.com/open/v1'
 
@@ -26,26 +26,20 @@ export function pickRoute(modelId, hasApiKey) {
 }
 
 export function apiKeyPath() {
-  return path.join(os.homedir(), '.dsh', 'get-it-for-free', 'meoo-gateway.json')
+  return resolveDataPath('meoo-gateway.json')
 }
 
 export function readApiKey() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(apiKeyPath(), 'utf8'))
-    const key = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
-    return key.startsWith('meoo_ak_') ? key : ''
-  } catch {
-    return ''
-  }
+  const raw = readJsonSync(apiKeyPath(), null)
+  const key = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
+  return key.startsWith('meoo_ak_') ? key : ''
 }
 
 export function writeApiKey(apiKey) {
   const key = String(apiKey ?? '').trim()
   if (!key.startsWith('meoo_ak_')) throw new Error('API Key 应该以 meoo_ak_ 开头（这是控制面 key，不是项目服务 AK）')
   const target = apiKeyPath()
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, JSON.stringify({ apiKey: key, savedAt: new Date().toISOString() }, null, 2), { mode: 0o600 })
-  fs.chmodSync(target, 0o600)
+  writeJsonAtomicSync(target, { apiKey: key, savedAt: new Date().toISOString() }, { mode: 0o600, indent: 2, chmodFile: true })
   return { ok: true, length: key.length, prefix: key.slice(0, 14) }
 }
 
@@ -146,51 +140,7 @@ export function translateAgentEvent(event, data) {
 }
 
 export async function* sseFrames(body, signal) {
-  if (body === null || typeof body?.getReader !== 'function') return
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  try {
-    for (;;) {
-      if (signal?.aborted === true) return
-      const { value, done } = await reader.read()
-      if (done === true) break
-      buffer += decoder.decode(value, { stream: true })
-      let cut = buffer.indexOf('\n\n')
-      while (cut !== -1) {
-        const frame = buffer.slice(0, cut)
-        buffer = buffer.slice(cut + 2)
-        const parsed = parseFrame(frame)
-        if (parsed !== undefined) yield parsed
-        cut = buffer.indexOf('\n\n')
-      }
-    }
-    const tail = parseFrame(buffer)
-    if (tail !== undefined) yield tail
-  } finally {
-    try { await reader.cancel() } catch { /* 已关闭 */ }
-  }
-}
-
-function parseFrame(frame) {
-  let event = ''
-  const data = []
-  for (const rawLine of String(frame ?? '').split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    if (line === '' || line.startsWith(':')) continue
-    if (line.startsWith('event:')) { event = line.slice(6).trim(); continue }
-    if (line.startsWith('id:')) continue
-    if (line.startsWith('data:')) {
-      const value = line.slice(5)
-      data.push(value.startsWith(' ') ? value.slice(1) : value)
-    }
-  }
-  if (data.length === 0) return undefined
-  const text = data.join('\n').trim()
-  if (text === '') return undefined
-  let parsed
-  try { parsed = JSON.parse(text) } catch { return undefined }
-  return { event: event === '' ? String(parsed?.event ?? '') : event, data: parsed }
+  yield* readSseFrames(body, { signal, includeEvent: true, skipDone: false })
 }
 
 export function chunkOf(delta) {

@@ -3,17 +3,13 @@
 // 凭据里存的是长期 jwtToken（30 分钟的 access token 每次现换，不落盘）。
 // 文件权限 0600：它不是加密存储，只是不交给别人读。
 
-import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
+import { readJsonObjectSync, resolveDataDir, writeJsonAtomicSync } from '../sdk/store.js'
 
 const FILE_MODE = 0o600
 
 export function devecoHome(env = process.env) {
-  const base = typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim() !== ''
-    ? env.DSH_HOME.trim()
-    : path.join(os.homedir(), '.dsh')
-  return path.join(base, 'get-it-for-free')
+  return resolveDataDir(env)
 }
 
 function paths(env) {
@@ -27,21 +23,11 @@ function paths(env) {
 }
 
 function readJson(file) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
-  } catch {
-    return null
-  }
+  return readJsonObjectSync(file, null)
 }
 
 function writeJson(file, value) {
-  const dir = path.dirname(file)
-  fs.mkdirSync(dir, { recursive: true })
-  const tmp = `${file}.tmp-${process.pid}`
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: FILE_MODE })
-  try { fs.chmodSync(tmp, FILE_MODE) } catch { /* 有些文件系统不认 chmod，权限已经够紧 */ }
-  fs.renameSync(tmp, file)
+  writeJsonAtomicSync(file, value, { mode: FILE_MODE, chmod: true, tempSuffix: `.tmp-${process.pid}` })
 }
 
 export function validJwt(value) {

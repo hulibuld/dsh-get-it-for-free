@@ -1,17 +1,14 @@
 // 向后兼容：读到旧格式（没有 accounts 字段、但顶层有 cookie/token）时，把那份
 
 import crypto from 'node:crypto'
-import fs from 'node:fs'
-import path from 'node:path'
-
-import { resolveDshHome } from '../store.js'
+import { readJsonSync, resolveDataPath, writeJsonAtomicSync } from '../sdk/store.js'
 
 export const STORE_VERSION = 2
 
 export const ACCOUNT_SOURCES = ['browser', 'user', 'cli']
 
 export function storePath() {
-  return path.join(resolveDshHome(), 'get-it-for-free', 'meoo-web.json')
+  return resolveDataPath('meoo-web.json')
 }
 
 export function mintAccountId() {
@@ -80,12 +77,7 @@ export function pickUsableAccount(store) {
 }
 
 export function readStore(file = storePath()) {
-  let parsed = null
-  try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    parsed = null
-  }
+  const parsed = readJsonSync(file, null)
   const version = Number(parsed?.version) || 1
   const hasAccountsField = Array.isArray(parsed?.accounts)
   if (version >= STORE_VERSION || hasAccountsField) {
@@ -125,11 +117,7 @@ export function writeStore(store, file = storePath()) {
     updatedAt: Date.now(),
   }
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    const tmp = file + '.' + process.pid + '.' + Date.now().toString(36) + '.tmp'
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
-    fs.renameSync(tmp, file)
-    try { fs.chmodSync(file, 0o600) } catch { /* 非 POSIX 文件系统不管权限 */ }
+    writeJsonAtomicSync(file, next, { mode: 0o600, indent: 2, trailingNewline: true, chmodFile: true })
     return { ok: true, store: next }
   } catch {
     return { ok: false, store: next }
