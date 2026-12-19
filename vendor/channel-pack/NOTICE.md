@@ -15,38 +15,32 @@ Cline、Loomy、Raccoon、MiniMax Code、ZCode、Gemini 这十三个账号渠道
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/` | 上游 TypeScript 源码，包含下述 OFM 本地适配（便于审计与再构建） |
-| `pack.js` | **插件运行时实际加载的代码**：直接由 `src/` 经 `scripts/build-channel-pack.mjs` 打包成单文件（jose/undici 内联，`@deepseek-ai/*` 保持外部），使发布清单不超文件上限 |
+| `pack.js` | **插件运行时实际加载的代码**：由上游 `src/` 打包而来；自 Phase 2 重构起，`jose` 与 `undici` 已不再内联在 `pack.js` 中，改为通过根目录 `package.json` 的 `dependencies` 声明并以标准 ESM `import` 引入（宿主 `@deepseek-ai/*` 仍保持外部） |
 | `qoder-auth-wasm.wasm` | Qoder 加密推理所需的 WASM，必须与 `pack.js` 同目录（`pack.js` 按 `import.meta.url` 定位它） |
-| `locale/` | 上游文案 |
-| `scripts/`、`tsconfig.json`、`package.json` | 再构建所需的元数据（`lib/` 与 `node_modules/` 不入库，按下面步骤重建） |
+| `LICENSE` | 上游 MIT 许可证 |
+
+> 注：本目录当前仅保留运行时产物 `pack.js`、`qoder-auth-wasm.wasm` 与许可证/说明文件；`src/`、`locale/`、`scripts/`、`tsconfig.json`、`package.json` 等再构建输入未在本分支中保留。
 
 宿主提供的依赖（`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-credentials`、
 `@deepseek-ai/cordis`、`@deepseek-ai/schemastery`）不在此目录，按 Node 解析规则
 从安装它的 profile 的 `node_modules` 取；缺少时渠道包整体降级（`/summary.channels`
 报告 `state: "failed"` 与原因），免费车道不受影响。
 
-## 再构建
+运行时第三方依赖（`jose`、`undici`）已移出 `pack.js` 内联区，统一由仓库根目录
+`package.json` 的 `dependencies` 声明并固定为与原内联代码一致的版本：
 
-直接从受版本管理的 `src/` 打包，不使用未入库的 `lib/`：
+- `jose@6.2.9`：实际调用 `generateKeyPair`、`exportJWK`、`importJWK`、`SignJWT`（用于 `oauth.ts` 的 DPoP ES256 密钥生成与 JWS 签名）
+- `undici@8.11.2`：实际调用 `ProxyAgent`、`Pool`、`Agent`、`Dispatcher1Wrapper`、`fetch`（用于 `opencode-proxy.ts`、`channel-fetch.ts`、`direct-fetch.ts` 的 HTTP/SOCKS5 代理与直连通道）
 
-```bash
-# 在仓库外准备构建依赖，保持插件零运行依赖
-npm install --prefix /tmp/ofm-channel-build --no-package-lock --ignore-scripts esbuild@0.24.2 jose@6.2.9 undici@8.11.2
-mkdir -p vendor/channel-pack/node_modules
-cp -R /tmp/ofm-channel-build/node_modules/jose /tmp/ofm-channel-build/node_modules/undici vendor/channel-pack/node_modules/
-OFM_ESBUILD_DIR=/tmp/ofm-channel-build npm run channel-pack
-# qoder-auth-wasm.wasm 沿用上游已有文件，须与 pack.js 同目录
-# 清理本次创建的构建依赖；这些目录不入库、不随插件发布
-rm -rf vendor/channel-pack/node_modules
-```
+## 再构建（历史记录）
+
+原上游单文件构建曾内联 `jose@6.2.9` 与 `undici@8.11.2`（`esbuild@0.24.2`）；若未来从上游源码重新构建，应将 `jose`、`undici` 与 `@deepseek-ai/*` 一并设为 `--external`，不要再内联进 `pack.js`。
 
 ## OFM 本地适配
 
 - `src/index.ts`：增加可选 `disableOpencode` 挂载配置；OFM 开启它时跳过重复 OpenCode adapter、默认匿名账号和能力表预热，保留历史账号及凭据。省略时维持上游行为。
 - `src/channel-pack-rpc.ts`：追加同一配置，关闭时拒绝 `opencode.*` 与通用 `account.create(provider=opencode)`。
-- 打包入口改为 `src/index.ts`；宿主模块仍保持外部，jose/undici 内联。
-- 构建依赖固定为 esbuild 0.24.2、jose 6.2.9、undici 8.11.2；本次重构建核对了原包的依赖代码，未借此升级运行依赖。
+- `pack.js` 已剥离内联的 `jose@6.2.9` 与 `undici@8.11.2`，改为根目录 `package.json` 依赖声明与标准 ESM `import`；未借此升级依赖版本。
 
 本目录**不含**上游的浏览器半身（`plugin-src/client`）与其设置页——
 界面由 `dsh-free-ride` 自己的三页界面取代，渠道操作经上游的
