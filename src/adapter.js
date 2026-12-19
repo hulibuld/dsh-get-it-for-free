@@ -2,15 +2,13 @@ import { applyFingerprint, baseModelId, endpointFor, mintRequestId, sessionForCo
 import { toChatMessages, toClaudeMessages, toResponseInput, toToolDefs, repairToolPairing } from './messages.js'
 import { CODE, UpstreamError, postStreamed } from './http.js'
 import { postSealedStreamed } from './eac.js'
-import { postAggregateStreamed, isAggregateEntry } from './aggregate.js'
 import { finishReason, readStream, windowTokens } from './stream.js'
 import { DEFAULT_LEVEL, MIN_BUDGET, budgetFor, defaultEffortFor, effortPatchFor, effortsFor, hasDeclaredEffortMenu, resolveLevel } from './effort.js'
 import { createChannel } from './channel.js'
 import { recoveryPolicy, canRecover, canRecoverSilentStop, recoveryMessages, continuationMessages, checkpointFits, addUsage, createBlockTracker } from './recovery.js'
 import { isEacEntry } from './catalog.js'
-import { isComboEntry, comboChain } from './combos.js'
 import { applyTokenSavers, saverConfig } from './token-saver/index.js'
-import { classifyFailure, describeVerdict, shouldAdvance } from './route/classify.js'
+import { classifyFailure, shouldAdvance } from './route/classify.js'
 import { FALLBACK_IMAGE_PRICING } from './image-pricing.js'
 
 export const ROUTE_MAIN = 'get-it-for-free'
@@ -120,71 +118,7 @@ export class FreeModelAdapter {
   async * runStream(options, pinned, snapshot) {
     const modelId = baseModelId(options.model)
     const entry = pinned ?? snapshot.catalog.find(candidate => candidate.id === modelId) ?? null
-    if (entry !== null && isComboEntry(entry)) {
-      yield * this.runCombo(options, entry, snapshot)
-      return
-    }
     yield * this.runSingle(options, entry, snapshot, {})
-  }
-  async * runCombo(options, entry, snapshot) {
-    const settings = snapshot.settings ?? {}
-    const started = Date.now()
-    const rejectedTurn = attempts => {
-      this.deps.recordTurn?.({ at: started, model: entry.id, ok: false, recovered: false, attempts, origin: 'harness' })
-    }
-    if (settings.enabled === false) {
-      rejectedTurn(0)
-      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'free ride is switched off in its settings page', code: 'CONFIG_DISABLED' } } }
-      return
-    }
-    const candidates = comboChain(entry, snapshot.catalog)
-    if (candidates.length === 0) {
-      rejectedTurn(0)
-const message = `the chain "${entry.name}" has no model available on this egress`
-      yield { type: 'finish', reason: { kind: 'error', failure: { message, code: CODE.server } } }
-      return
-    }
-    const tried = []
-    for (let index = 0; index < candidates.length; index += 1) {
-      const candidate = candidates[index]
-      const iterator = this.runSingle(options, candidate, snapshot, {
-        wire: wireOf(candidate),
-        turnModel: entry.id,
-        recordTurn: false,
-        allowAdvance: true,
-      })
-      let committed = false
-      let result
-      const held = []
-      while (true) {
-        const row = await iterator.next()
-        if (row.done === true) { result = row.value; break }
-        if (committed) { yield row.value; continue }
-        held.push(row.value)
-        if (commitsAnswer(row.value)) {
-          committed = true
-          for (const chunk of held) yield chunk
-          held.length = 0
-        }
-      }
-      if (committed) {
-        this.deps.recordTurn?.({ at: started, model: entry.id, ok: result?.ok === true, recovered: result?.recovered === true, attempts: index + 1, origin: 'harness' })
-        return
-      }
-      if (result?.advance !== true) {
-        for (const chunk of held) yield chunk
-        rejectedTurn(index + 1)
-        return
-      }
-      const reason = result.verdict === null || result.verdict === undefined ? 'failed' : describeVerdict(result.verdict)
-      tried.push(`${candidate.id} (${reason})`)
-      this.deps.warn?.(`get-it-for-free: chain "${entry.name}" advanced past ${candidate.id} — ${reason}`)
-    }
-    rejectedTurn(candidates.length)
-    yield { type: 'finish', reason: { kind: 'error', failure: {
-      message: `the chain "${entry.name}" exhausted every candidate: ${tried.join('; ')}`,
-      code: CODE.server,
-    } } }
   }
   async * runSingle(options, entry, snapshot, plan = {}) {
     const settings = snapshot.settings ?? {}
@@ -212,7 +146,6 @@ const message = `the chain "${entry.name}" has no model available on this egress
       return { advance: false, verdict: null, ok: false }
     }
     const sealed = isEacEntry(entry)
-    const aggregate = isAggregateEntry(entry)
     const wire = plan.wire ?? wireOf(entry)
     const style = STYLE_FOR_WIRE[wire]
     const warnings = []
@@ -277,7 +210,7 @@ const message = `the chain "${entry.name}" has no model available on this egress
       const savingsSink = {}
       const payload = payloadFor(attemptMessages, attemptBudget, recovering ? [] : warnings, savingsSink)
       attemptSavings = savingsSink.report ?? null
-      const renameMap = sealed || aggregate ? new Map() : applyFingerprint(payload, wire === 'messages' ? 'claude' : style === 'flat')
+      const renameMap = sealed ? new Map() : applyFingerprint(payload, wire === 'messages' ? 'claude' : style === 'flat')
       const controller = new AbortController()
       const onAbort = () => controller.abort(options.signal?.reason)
       options.signal?.addEventListener('abort', onAbort, { once: true })
@@ -292,16 +225,7 @@ const message = `the chain "${entry.name}" has no model available on this egress
       const channel = createChannel()
       const request = (sealed
         ? postSealedTurn(this.deps, payload, controller.signal, value => channel.push(value))
-        : aggregate
-            ? postAggregateStreamed({
-              config: settings.aggregate ?? {},
-              providerId: entry.providerId,
-              modelId: entry.modelId,
-              body: payload,
-              signal: controller.signal,
-              onData: value => channel.push(value),
-            })
-            : postStreamed({
+        : postStreamed({
           path: endpointFor(entry.id), body: payload, session,
           attributionUserAgent: snapshot.attributionUserAgent,
           signal: controller.signal,
@@ -557,19 +481,8 @@ function toFailure(error) {
 }
 
 function wireOf(entry) {
-  if (isAggregateEntry(entry)) return entry.wire ?? 'chat'
   if (isEacEntry(entry)) return 'chat'
   return wireFor(entry.id)
-}
-
-function commitsAnswer(chunk) {
-  if (chunk === null || typeof chunk !== 'object') return false
-  if (chunk.type === 'text-delta') return typeof chunk.text === 'string' && chunk.text.trim() !== ''
-  if (chunk.type === 'tool-call-delta') return true
-  if (chunk.type !== 'block-end') return false
-  if (chunk.block?.type === 'reasoning') return false
-  if (chunk.block?.type === 'text') return typeof chunk.block.text === 'string' && chunk.block.text.trim() !== ''
-  return true
 }
 
 // What the token savers measured for one dispatched body, as usage-record fields.
@@ -591,11 +504,6 @@ function savingsFields(report) {
 
 function describe(entry, settings) {
   const parts = [entry.vision ? 'vision + text input' : 'text input', `${Math.round(entry.contextWindow / 1024)}K context`]
-  if (isComboEntry(entry)) {
-    parts.push(`${entry.combo.length}-model chain: ${entry.combo.join(' -> ')}`)
-    if (entry.strategy === 'round-robin') parts.push('rotating start')
-    return parts.join(' · ')
-  }
   if (entry.reasoning === true) {
     if (Array.isArray(entry.efforts) && entry.efforts.length > 0) {
       parts.push(`thinking levels: ${entry.efforts.join(' / ')}`)

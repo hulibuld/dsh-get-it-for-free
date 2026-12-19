@@ -17,17 +17,12 @@ import { unlockSealedLane } from './src/vault.js'
 import { budgetLadder } from './src/effort.js'
 import { modelAvailability } from './src/model-test.js'
 import { AnnouncementFeed } from './src/feed.js'
-import { createPickStats } from './src/picks.js'
-import { PluginUpdater } from './src/updater.js'
 import { selfReload, watchPackage, isReloading } from './src/reload.js'
 import { createSessionMaintenance, configureSessionMaintenance } from './src/session-maintenance.js'
 import { createPushHub } from './src/push.js'
 import { rejectionFor, isLoopbackHost, connectionAdmissionView, isReadOnlyRoute, presentedToken } from './src/trust.js'
 import { launchToken, tokenMatches } from './src/launch-token.js'
 import { resolveAttributionUserAgent } from './adapter/kernel.js'
-import { fetchProviderModels, isAggregateEntry, testProvider } from './src/aggregate.js'
-import { buildComboCatalog, isComboEntry, normalizeCombos } from './src/combos.js'
-import { getProvider, listProviders } from './src/providers/index.js'
 import { saverConfig } from './src/token-saver/index.js'
 import { CAVEMAN_LEVELS, PONYTAIL_LEVELS } from './src/token-saver/prompts.js'
 import { OPTIMIZATIONS } from './src/local-optimize.js'
@@ -263,47 +258,15 @@ export function apply(ctx, config) {
     cacheFile: path.join(dataDir, 'feed.json'),
     onArrival: items => {
       push.emit('announcements', { items, unread: feedView().unread })
-      refreshUpdatePush?.()
     },
     log: message => logger.info?.(message),
   })
   feed.load()
-  const picks = createPickStats({
-    cacheFile: path.join(dataDir, 'picks.json'),
-    log: message => logger.info?.(message),
-  })
   const MANAGED_FEED_VIEW = { items: [], unread: 0, fetchedAt: 0, source: 'managed', error: '', lastError: '' }
   function feedView() {
     return managed ? MANAGED_FEED_VIEW : feed.view({ ackedIds: ackedIds() })
   }
-  const updater = new PluginUpdater({
-    pkgDir: PKG_DIR,
-    dataDir,
-    settings: () => settings.get(),
-    log: message => logger.info?.(message),
-    runningVersion: packageVersion,
-  })
-  let updateNotifiedFor = typeof settings.get().updateNotifiedFor === 'string' ? settings.get().updateNotifiedFor : ''
-  function pushUpdate(force = false) {
-    if (disposed || managed) return
-    const status = updater.status()
-    if (status.available !== true || status.latest === '') return
-    if (!force && status.latest === updateNotifiedFor) return
-    updateNotifiedFor = status.latest
-    settings.update({ updateNotifiedFor: status.latest })
-    push.emit('update', { current: status.current, latest: status.latest, notes: status.notes })
-  }
-  let refreshUpdatePush = undefined
   let disposed = false
-  const pendingUpgrade = globalThis[Symbol.for('get-it-for-free.pending-upgrade')]
-  if (pendingUpgrade?.version === packageVersion) {
-    pendingUpgrade.notify = () => {
-      if (disposed) return
-      settings.update({ installedVersion: packageVersion })
-      settings.flush()
-      push.emit('upgraded', { version: packageVersion, clientChanged: true })
-    }
-  }
   const modelRuntime = createModelRuntime({
     ...stores,
     logger,
@@ -313,7 +276,7 @@ export function apply(ctx, config) {
     onSealedUnavailable: () => logger.warn?.('get-it-for-free: the sealed lane is not available in this composition (no recognized host profile); its models stay hidden'),
     onTopology: () => emitTopology(),
   })
-  const { state, adapter, refreshCatalog, refreshAvailability, watchEgress, publicModelRows, syncAggregateCatalog } = modelRuntime
+  const { state, adapter, refreshCatalog, refreshAvailability, watchEgress, publicModelRows } = modelRuntime
   const runForwarded = modelRuntime.complete
   const routes = () => Object.keys(state().membership)
   const registration = ctx.llm.registerAdapter([ROUTE_MAIN, ROUTE_REGION], adapter)
@@ -1045,32 +1008,9 @@ export function apply(ctx, config) {
     outletRestartTimer.unref?.()
   }
   async function reloadFromDisk() {
-    const status = updater.status()
-    if (status.applying) throw new Error('an upgrade is already running')
-    if (status.recoveryRequired) throw new Error('restore the retained upgrade backup before reloading')
     const result = await selfReload(ctx, { logger, packageUrl: PKG_URL.href, entryUrl: ENTRY_URL })
     if (result.ok) return result
     throw new Error(result.error)
-  }
-  async function applyUpgrade(version) {
-    if (managed) throw httpError(409, MANAGED_MESSAGE)
-    if (isReloading()) throw new Error('a reload is already in progress')
-    const pendingKey = Symbol.for('get-it-for-free.pending-upgrade')
-    let pending
-    try {
-      const result = await updater.apply({
-        version,
-        activate: async installed => {
-          pending = { version: installed.version }
-          globalThis[pendingKey] = pending
-          return selfReload(ctx, { logger, packageUrl: PKG_URL.href, entryUrl: ENTRY_URL, expectedVersion: installed.version })
-        },
-      })
-      try { pending?.notify?.() } catch (error) { logger.warn?.(`get-it-for-free: upgrade notification failed (${error?.message ?? error})`) }
-      return { ...result, reloaded: true }
-    } finally {
-      if (globalThis[pendingKey] === pending) globalThis[pendingKey] = undefined
-    }
   }
   let watcher = undefined
   function syncWatcher() {
@@ -1079,8 +1019,7 @@ export function apply(ctx, config) {
       watcher = watchPackage(PKG_DIR, {
         logger,
         onChange: () => {
-          const status = updater.status()
-          if (isReloading() || status.applying || status.recoveryRequired) return
+          if (isReloading()) return
           logger.info?.('get-it-for-free: watched files changed; hot-reloading')
           void reloadFromDisk().catch(error => logger.warn?.(`get-it-for-free: hot reload failed (${error?.message ?? error})`))
         },
@@ -1401,7 +1340,6 @@ export function apply(ctx, config) {
     onVisibilityChanged: emitTopology,
     pool: fetchPoolSnapshot,
     eacAuth,
-    picks,
     mimo: mimoBridge,
     qwenwork: qwenworkBridge,
     deveco: devecoBridge,
@@ -1415,97 +1353,6 @@ export function apply(ctx, config) {
     },
     modelSync,
     doubao,
-    providers: {
-      registry: publicProviderRegistry,
-      configured: () => publicAggregate(settings.get().aggregate),
-      save: async patch => {
-        if (patch === null || typeof patch !== 'object') throw httpError(400, 'the request body must be a JSON object')
-        const id = String(patch.providerId ?? '').trim()
-        const provider = getProvider(id)
-        if (provider === null) throw httpError(400, `unknown provider "${id}"`)
-        const section = settings.get().aggregate ?? {}
-        const providers = { ...(section.providers ?? {}) }
-        const previous = providers[id] ?? {}
-        const next = { ...previous, addedAt: Number.isFinite(previous.addedAt) && previous.addedAt > 0 ? previous.addedAt : Date.now() }
-        if (patch.enabled !== undefined) next.enabled = patch.enabled === true
-        if (typeof patch.apiKey === 'string') next.apiKey = patch.apiKey.trim().slice(0, 512)
-        if (typeof patch.baseUrl === 'string') {
-          const url = patch.baseUrl.trim()
-          if (url !== '' && !/^https?:\/\//i.test(url)) throw httpError(400, 'baseUrl must be an http(s) URL')
-          next.baseUrl = url.slice(0, 512)
-        }
-        if (Array.isArray(patch.models)) next.models = patch.models.map(value => String(value ?? '').trim()).filter(value => value !== '').slice(0, 300)
-        providers[id] = next
-        settings.update({ aggregate: { ...section, providers } })
-        settings.flush()
-        syncAggregateCatalog()
-        return publicAggregate(settings.get().aggregate)
-      },
-      remove: async id => {
-        const section = settings.get().aggregate ?? {}
-        const providers = { ...(section.providers ?? {}) }
-        delete providers[String(id ?? '').trim()]
-        settings.update({ aggregate: { ...section, providers } })
-        settings.flush()
-        syncAggregateCatalog()
-        return publicAggregate(settings.get().aggregate)
-      },
-      test: async id => {
-        const providerId = String(id ?? '').trim()
-        if (getProvider(providerId) === null) throw httpError(400, `unknown provider "${providerId}"`)
-        const result = await testProvider(settings.get().aggregate ?? {}, providerId)
-        const section = settings.get().aggregate ?? {}
-        const providers = { ...(section.providers ?? {}) }
-        if (providers[providerId] !== undefined) {
-          providers[providerId] = { ...providers[providerId], lastTest: { at: Date.now(), ok: result.ok === true, status: result.status ?? 0, message: String(result.message ?? '').slice(0, 300) } }
-          settings.update({ aggregate: { ...section, providers } })
-          settings.flush()
-        }
-        return result
-      },
-      discover: async id => {
-        const providerId = String(id ?? '').trim()
-        if (getProvider(providerId) === null) throw httpError(400, `unknown provider "${providerId}"`)
-        const ids = await fetchProviderModels(settings.get().aggregate ?? {}, providerId)
-        if (ids === null) return { models: null, note: 'this provider declares no model listing' }
-        const section = settings.get().aggregate ?? {}
-        const providers = { ...(section.providers ?? {}) }
-        if (providers[providerId] !== undefined) {
-          providers[providerId] = { ...providers[providerId], discovered: ids.slice(0, 300) }
-          settings.update({ aggregate: { ...section, providers } })
-          settings.flush()
-          syncAggregateCatalog()
-        }
-        return { models: ids }
-      },
-    },
-    combos: {
-      list: () => ({
-        combos: normalizeCombos(settings.get().combos),
-        models: state().catalog.map(entry => ({
-          id: entry.id, name: entry.name, channel: entry.channel ?? 'free', vision: entry.vision === true,
-          contextWindow: entry.contextWindow, maxOutput: entry.maxOutput,
-        })),
-        usable: state().catalog.filter(isComboEntry).map(publicCombo),
-        strategies: ['fallback', 'round-robin'],
-      }),
-      preview: patch => {
-        if (patch === null || typeof patch !== 'object' || !Array.isArray(patch.models)
-          || patch.models.length > 1000 || patch.models.some(id => typeof id !== 'string' || id.length > 300)) {
-          throw httpError(400, 'models must be an array of model ids')
-        }
-        const entries = buildComboCatalog(normalizeCombos([{ name: 'preview', models: patch.models }]), state().catalog)
-        return { capacity: entries.length ? publicCombo(entries[0]) : null }
-      },
-      save: async patch => {
-        if (patch === null || typeof patch !== 'object') throw httpError(400, 'the request body must be a JSON object')
-        const rows = normalizeCombos(patch.combos)
-        settings.update({ combos: rows })
-        settings.flush()
-        const catalog = syncAggregateCatalog()
-        return { combos: rows, usable: catalog.filter(isComboEntry).map(publicCombo) }
-      },
-    },
     tokenSaver: {
       get: () => ({ ...publicTokenSaver(settings.get().tokenSaver), savings: buildStats(stats.get(), state().catalog).savings }),
       set: async patch => {
@@ -1620,18 +1467,6 @@ export function apply(ctx, config) {
       },
       refresh: () => feed.poll(),
     },
-    update: {
-      status: () => managed
-        ? { ...updater.status(), managed: true, available: false, latest: '' }
-        : { ...updater.status(), notifiedFor: updateNotifiedFor },
-      check: async () => {
-        if (managed) throw httpError(409, MANAGED_MESSAGE)
-        const result = await updater.check()
-        pushUpdate(true)
-        return result
-      },
-      apply: applyUpgrade,
-    },
     hotReload: () => {
       if (managed) throw httpError(409, MANAGED_MESSAGE)
       return reloadFromDisk()
@@ -1688,7 +1523,6 @@ export function apply(ctx, config) {
     return {
       version: packageVersion,
       announcements: { unread: feedView().unread, fetchedAt: feedView().fetchedAt },
-      update: { available: updater.status().available, latest: updater.status().latest },
       reloadedAt: settings.get().reloadedAt ?? 0,
     }
   }
@@ -1750,8 +1584,6 @@ export function apply(ctx, config) {
   if (!managed) {
     every(() => {
       void feed.poll()
-      const hours = settings.get().updateCheckHours ?? 6
-      if (hours > 0) void updater.check().then(() => pushUpdate(false)).catch(() => {})
     }, () => positiveOr(settings.get().feedPollMinutes, 30, 5) * 60_000)
   }
   every(() => {
@@ -1872,17 +1704,6 @@ export function apply(ctx, config) {
         egressWarned = true
       })
   }, 120_000)
-  ctx.effect(() => {
-    if (managed) return
-    const first = setTimeout(() => {
-      const hours = settings.get().updateCheckHours ?? 6
-      if (hours <= 0) return
-      void updater.check().then(() => pushUpdate(false)).catch(() => {})
-    }, 40_000)
-    first.unref?.()
-    return () => clearTimeout(first)
-  }, 'get-it-for-free: first update check')
-  refreshUpdatePush = () => pushUpdate(false)
   function emitTopology() {
     try { ctx.emit?.('llm/adapters-updated') } catch { /* no listener surface */ }
     registration.replace(routes())
@@ -1911,10 +1732,6 @@ function sanitizeSettings(patch, current) {
   positive('probeIntervalMinutes', 15)
   positive('feedPollMinutes', 30)
   positive('defaultMaxTokens', 32768)
-  if (next.updateCheckHours !== undefined) {
-    const hours = Number(next.updateCheckHours)
-    next.updateCheckHours = Number.isFinite(hours) && hours >= 0 ? Math.trunc(hours) : (Number(current.updateCheckHours) || 6)
-  }
   return next
 }
 
@@ -2721,41 +2538,6 @@ export function createApiRoutes(deps) {
       if (method === 'GET' && routePath === '/outlet') {
         return send(200, await deps.outletStatus())
       }
-      if (method === 'GET' && routePath === '/providers') {
-        const id = url.searchParams.get('id')
-        if (id !== null && id !== '') {
-          const provider = getProvider(id)
-          if (provider === null) return send(404, { error: `unknown provider "${id}"` })
-          return send(200, { provider, configured: publicAggregate(deps.settings.get().aggregate).providers[id] ?? null })
-        }
-        return send(200, { registry: deps.providers.registry(), configured: deps.providers.configured() })
-      }
-      if (method === 'POST' && routePath === '/providers') {
-        const body = await readJson(req)
-        return send(200, { ok: true, aggregate: await deps.providers.save(body) })
-      }
-      if (method === 'POST' && routePath === '/providers/remove') {
-        const body = await readJson(req)
-        return send(200, { ok: true, aggregate: await deps.providers.remove(body?.providerId) })
-      }
-      if (method === 'POST' && routePath === '/providers/test') {
-        const body = await readJson(req)
-        return send(200, await deps.providers.test(body?.providerId))
-      }
-      if (method === 'POST' && routePath === '/providers/discover') {
-        const body = await readJson(req)
-        return send(200, await deps.providers.discover(body?.providerId))
-      }
-      if (method === 'GET' && routePath === '/combos') {
-        return send(200, deps.combos.list())
-      }
-      if (method === 'POST' && routePath === '/combos') {
-        const body = await readJson(req)
-        return send(200, { ok: true, ...await deps.combos.save(body) })
-      }
-      if (method === 'POST' && routePath === '/combos/preview') {
-        return send(200, deps.combos.preview(await readJson(req)))
-      }
       if (method === 'GET' && routePath === '/token-saver') {
         return send(200, deps.tokenSaver.get())
       }
@@ -2774,7 +2556,7 @@ export function createApiRoutes(deps) {
         return send(200, deps.clients())
       }
       if (method === 'GET' && routePath === '/meta') {
-        return send(200, { ...deps.meta(), feed: { fetchedAt: deps.announcements.view().fetchedAt, source: deps.announcements.view().source, error: deps.announcements.view().error }, update: deps.update.status() })
+        return send(200, { ...deps.meta(), feed: { fetchedAt: deps.announcements.view().fetchedAt, source: deps.announcements.view().source, error: deps.announcements.view().error } })
       }
       if (method === 'POST' && routePath === '/eac/login/start') {
         const started = await deps.eacAuth.start()
@@ -2822,9 +2604,6 @@ export function createApiRoutes(deps) {
         const view = deps.announcements.view()
         return send(200, { ...view, acked: [...ackedSet(deps)], notifyOs: deps.settings.get().notifyOs === true })
       }
-      if (method === 'GET' && routePath === '/picks') {
-        return send(200, await deps.picks.view())
-      }
       if (method === 'POST' && routePath === '/announcements/ack') {
         const body = await readJson(req)
         const acked = ackedSet(deps)
@@ -2839,24 +2618,8 @@ export function createApiRoutes(deps) {
         if (deps.managedDistribution !== true) await deps.announcements.refresh()
         return send(200, { ok: true, view: deps.announcements.view() })
       }
-      if (method === 'GET' && routePath === '/update/status') {
-        return send(200, deps.update.status())
-      }
-      if (method === 'POST' && routePath === '/update/check') {
-        const result = await deps.update.check()
-        return send(200, { ...result, status: deps.update.status() })
-      }
-      if (method === 'POST' && routePath === '/update/apply') {
-        const body = await readJson(req)
-        const result = await deps.update.apply(body?.version === undefined ? undefined : String(body.version))
-        return send(200, { ok: true, ...result })
-      }
       if (method === 'POST' && routePath === '/reload') {
         if (deps.managedDistribution === true) return send(409, { error: 'this installation is managed; updates are handled by the pack that installed it' })
-        const status = deps.update.status()
-        if (status.applying || status.recoveryRequired) return send(409, {
-          error: status.applying ? 'an upgrade is already running' : 'restore the retained upgrade backup before reloading',
-        })
         send(202, { ok: true, note: 'hot reload started' })
         setTimeout(() => {
           Promise.resolve()
@@ -2869,7 +2632,7 @@ export function createApiRoutes(deps) {
         const patch = await readJson(req)
         const visibility = validateModelVisibility(patch)
         const current = deps.settings.get()
-        const next = sanitizeSettings({ ...current, ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'announcementAck', 'feedUrl', 'feedPollMinutes', 'notifyOs', 'updateCheckHours', 'autoReloadWatch', 'riskAccepted', 'cliLaneEnabled', 'antigravityEnabled']), ...visibility }, current)
+        const next = sanitizeSettings({ ...current, ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'announcementAck', 'feedUrl', 'feedPollMinutes', 'notifyOs', 'autoReloadWatch', 'riskAccepted', 'cliLaneEnabled', 'antigravityEnabled']), ...visibility }, current)
         if (patch.hiddenChannels !== undefined) {
           if (!Array.isArray(patch.hiddenChannels)) return send(400, { error: 'hiddenChannels must be an array of channel ids' })
           const ids = patch.hiddenChannels.filter(id => typeof id === 'string' && /^[a-z][a-z0-9_-]{1,39}$/.test(id))
@@ -3013,50 +2776,6 @@ function publicTokenSaver(section) {
   }
 }
 
-function publicAggregate(section) {
-  const providers = section?.providers ?? {}
-  const out = {}
-  for (const [id, value] of Object.entries(providers)) {
-    if (value === null || typeof value !== 'object') continue
-    const key = typeof value.apiKey === 'string' ? value.apiKey : ''
-    out[id] = {
-      enabled: value.enabled !== false,
-      hasKey: key !== '',
-      keyHint: key === '' ? '' : `…${key.slice(-4)}`,
-      baseUrl: typeof value.baseUrl === 'string' ? value.baseUrl : '',
-      models: Array.isArray(value.models) ? value.models : [],
-      discovered: Array.isArray(value.discovered) ? value.discovered : [],
-      addedAt: Number.isFinite(value.addedAt) ? value.addedAt : 0,
-      lastTest: value.lastTest ?? null,
-    }
-  }
-  return { enabled: section?.enabled !== false, providers: out }
-}
-
-function publicProviderRegistry() {
-  return listProviders().map(provider => ({
-    id: provider.id,
-    name: provider.name,
-    category: provider.category,
-    authKind: provider.auth?.kind ?? 'apiKey',
-    credentialUrl: provider.auth?.url ?? '',
-    baseUrl: provider.baseUrl ?? '',
-    baseUrlOverrideEnv: provider.baseUrlOverrideEnv ?? '',
-    format: provider.format,
-    website: provider.website ?? '',
-    notes: provider.notes ?? '',
-    local: provider.local === true,
-    modelCount: Array.isArray(provider.models) ? provider.models.length : 0,
-    models: (Array.isArray(provider.models) ? provider.models : []).map(model => ({
-      id: model.id,
-      name: model.name ?? model.id,
-      contextWindow: model.contextWindow ?? null,
-      vision: model.vision === true,
-      reasoning: model.reasoning === true,
-    })),
-  }))
-}
-
 const OPTIMIZATION_KINDS = OPTIMIZATIONS
 
 function publicLocalOptimize(section) {
@@ -3169,13 +2888,6 @@ function clientSnippets({ forward, key, lanKey, models }) {
   }
 }
 
-function publicCombo(entry) {
-  return {
-    id: entry.id, name: entry.name, models: entry.combo,
-    contextWindow: entry.contextWindow, maxOutput: entry.maxOutput, vision: entry.vision === true,
-  }
-}
-
 function publicSettings(settings, forwardInfo, egressInfo) {
   return {
     ...publicModelVisibility(settings),
@@ -3191,20 +2903,10 @@ function publicSettings(settings, forwardInfo, egressInfo) {
     feedUrl: typeof settings.feedUrl === 'string' ? settings.feedUrl : '',
     feedPollMinutes: settings.feedPollMinutes ?? 30,
     notifyOs: settings.notifyOs === true,
-    updateCheckHours: settings.updateCheckHours ?? 6,
     autoReloadWatch: settings.autoReloadWatch === true,
     reloadedAt: settings.reloadedAt ?? 0,
     reloadCount: settings.reloadCount ?? 0,
     tokenSaver: publicTokenSaver(settings.tokenSaver),
-    aggregate: publicAggregate(settings.aggregate),
-    combos: normalizeCombos(settings.combos).map(combo => ({
-      id: combo.id,
-      name: combo.name,
-      models: combo.models,
-      strategy: combo.strategy,
-      stickyLimit: combo.stickyLimit,
-      enabled: combo.enabled,
-    })),
     forward: {
       ...(settings.forward ?? {}),
       running: forwardInfo.running,
@@ -3284,10 +2986,9 @@ function buildSummary(deps) {
   const state = deps.state()
   const snapshot = deps.availability.get()
   const forwardInfo = deps.forwardInfo()
-  const update = deps.update.status()
   const feedView = deps.announcements.view()
   const defaultMaxTokens = deps.settings.get().defaultMaxTokens
-  const unprobed = entry => isEacEntry(entry) || isAggregateEntry(entry) || isComboEntry(entry)
+  const unprobed = entry => isEacEntry(entry)
   return {
     catalog: state.catalog.map(entry => ({
       ...entry,
@@ -3309,6 +3010,5 @@ function buildSummary(deps) {
     laneAvailable: deps.laneAvailable?.() === true,
     eacAuth: deps.eacAuth?.cached?.() ?? null,
     channels: deps.channels?.() ?? { state: 'unknown', error: '' },
-    update: { available: update.available, latest: update.latest, current: update.current, checkedAt: update.checkedAt, applying: update.applying, managed: update.managed === true },
   }
 }

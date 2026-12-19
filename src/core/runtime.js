@@ -2,8 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { FreeModelAdapter, ROUTE_MAIN, ROUTE_REGION } from '../adapter.js'
 import { isEacEntry } from '../catalog.js'
-import { buildAggregateCatalog, isAggregateEntry } from '../aggregate.js'
-import { buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from '../combos.js'
 import { JsonStore, RETIRED_SETTINGS, SETTINGS_INITIAL, STATS_INITIAL, STATS_VERSION, migrateSettings, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden } from '../store.js'
 import { STATE, detectEgress, probeCatalog } from '../probe.js'
 import { CODE, UpstreamError } from '../http.js'
@@ -22,7 +20,6 @@ export function createRuntimeStores({ dataDir, logger = console }) {
   })
   const settingsInitial = structuredClone(SETTINGS_INITIAL)
   const settingsPath = path.join(dataDir, 'settings.json')
-  if (fs.existsSync(settingsPath)) settingsInitial.combos = []
   const settings = new JsonStore(settingsPath, settingsInitial, {
     log: message => logger.warn?.(message),
   })
@@ -51,8 +48,6 @@ export function createModelRuntime({
 }) {
   let catalog = []
   let sealedCatalog = []
-  let aggregateCatalog = []
-  let comboCatalog = []
   let egress = availability.get().egress ?? null
   let gatewayLatency = { ms: 0, at: 0 }
   let disposed = false
@@ -61,23 +56,14 @@ export function createModelRuntime({
   const rebuildCatalog = () => {
     const seen = new Set()
     const merged = []
-    for (const entry of [...sealedCatalog, ...aggregateCatalog]) {
+    for (const entry of sealedCatalog) {
       if (entry === null || entry === undefined || seen.has(entry.id)) continue
-      seen.add(entry.id)
-      merged.push(entry)
-    }
-    const combos = normalizeCombos(settings.get().combos)
-    comboCatalog = buildComboCatalog(combos, merged)
-    pruneRotation(combos)
-    for (const entry of comboCatalog) {
-      if (seen.has(entry.id)) continue
       seen.add(entry.id)
       merged.push(entry)
     }
     catalog = merged
   }
   const mergeCatalogs = () => {
-    aggregateCatalog = buildAggregateCatalog(settings.get().aggregate ?? {})
     rebuildCatalog()
   }
   mergeCatalogs()
@@ -160,7 +146,7 @@ export function createModelRuntime({
   let probeThrottleStreak = 0
   let probeBackoffUntil = 0
   async function runProbeRound() {
-    const probeable = catalog.filter(entry => !isEacEntry(entry) && !isAggregateEntry(entry) && !isComboEntry(entry))
+    const probeable = catalog.filter(entry => !isEacEntry(entry))
     const results = await probeCatalog(probeable, { attributionUserAgent, signal: lifetime.signal }, (id, result) => {
       if (disposed) return
       availability.edit(value => ({
@@ -263,12 +249,6 @@ export function createModelRuntime({
       },
     }),
     publicModelRows: () => publicModelRows(state()),
-    syncAggregateCatalog() {
-      if (disposed) return catalog
-      mergeCatalogs()
-      emitTopology()
-      return catalog
-    },
     get catalog() { return catalog },
     get egress() { return egress },
     get gatewayLatency() { return gatewayLatency },

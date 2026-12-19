@@ -96,7 +96,20 @@ export function dayKey(at = Date.now()) {
   return `${y}-${m}-${d}`
 }
 
-export const RETIRED_SETTINGS = ['freePool', 'freeChannelsEnabled', 'hideAllModels', 'hideFreeModels', 'chanGateway']
+export const RETIRED_SETTINGS = [
+  'freePool',
+  'freeChannelsEnabled',
+  'hideAllModels',
+  'hideFreeModels',
+  'chanGateway',
+  'aggregate',
+  'combos',
+  'providers',
+  'picks',
+  'updater',
+  'updateCheckHours',
+  'updateNotifiedFor',
+]
 
 export function migrateSettings(settings) {
   if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) return settings
@@ -132,11 +145,6 @@ export const SETTINGS_INITIAL = {
     rtk: true,
     prompts: { caveman: 'off', ponytail: 'off' },
   },
-  aggregate: {
-    enabled: true,
-    providers: {},
-  },
-  combos: [],
   localOptimize: { enabled: true, quota: true, prefix: true, title: true, suggestion: true, filepath: true },
   announcementAck: '',
   riskAccepted: false,
@@ -145,8 +153,6 @@ export const SETTINGS_INITIAL = {
   feedPollMinutes: 30,
   notifyOs: false,
   announcementsAcked: [],
-  updateCheckHours: 6,
-  updateNotifiedFor: '',
   autoReloadWatch: false,
   distribution: 'managed',
   reloadedAt: 0,
