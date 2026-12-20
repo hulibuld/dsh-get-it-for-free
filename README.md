@@ -148,13 +148,13 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 | --- | --- |
 | `index.js` | 纯装配入口（453 行）：挂载插件服务、可选通道、定时任务与 API 路由 |
 | `src/sdk/` | 公共底座（3 个模块）：`store.js`（原子落盘与路径解析）、`sse.js`（SSE 帧解析）、`http-client.js`（超时与 JSON/HTTP 请求） |
-| `src/routes/` | 按领域拆分的 10 个路由模块：`index.js`、`settings.js`、`channels.js`、`models.js`、`doubao.js`、`deveco.js`、`qwenwork.js`、`meoo-web.js`、`gateway.js`、`token-saver.js` |
+| `src/routes/` | 按领域拆分的 11 个路由模块：`index.js`、`helpers.js`、`settings.js`、`channels.js`、`models.js`、`doubao.js`、`deveco.js`、`qwenwork.js`、`meoo-web.js`、`gateway.js`、`token-saver.js` |
 | `src/app/` | 装配辅助（7 个模块）：通道挂载（`channels.js`）、控制器（`controllers.js`）、模型刷新（`model-refresh.js`）、轮询清理（`sweeps.js`）、辅助函数（`helpers.js`、`meoo-helpers.js`、`constants.js`） |
 | `src/token-saver/` | 短上下文压缩与省 Token 模块（完整保留） |
 | `src/local-optimize.js` | 本机转发前置省配额优化（保留） |
 | `src/forward.js` | 本机 OpenAI / Anthropic 兼容转发端口（默认 `127.0.0.1:18899`）与局域网中继 |
 | `src/egress.js` | 出口代理路由（订阅/客户端代理） |
-| `ui/` | 20 个前端组件源码（按 `channels/`、`panels/` 及公共模块拆分） |
+| `ui/` | 21 个前端组件源码（约 3,500 行，按 `channels/`、`panels/` 及公共模块拆分；4 个通道 RPC 的公共逻辑收在 `ui/channels/http-rpc-helpers.js`） |
 | `scripts/build-client.mjs` | 通过 `esbuild` 将 `ui/index.js` 打包为根目录 `client.js`（保持零前端运行依赖） |
 | `vendor/channel-pack/pack.js` | 内置渠道包运行时产物；已剥离内联 `undici` 与 `jose`，改为从 `package.json` 正式依赖导入 |
 
@@ -164,9 +164,11 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 
 - **拉取或覆盖源码后**：先执行 `npm install` 安装依赖。若覆盖到 DSH 宿主 profile 中运行，需确保对应依赖（尤其是 `jose`、`undici`）已在目标环境中安装。
 - **修改 `ui/` 前端源码后**：执行 `npm run build:client` 重新生成根目录 `client.js`。
-- **自检验证**：执行 `npm run selftest` 检查入口语法、宿主半身导入、`apply()` 试跑及版本/网关状态。
+- **自检验证**：执行 `npm run selftest` 检查入口语法、宿主半身导入、`apply()` 试跑、全仓 AST 未声明标识符检查（`index.js`、`ui/**/*.js`、`src/**/*.js`），以及在隔离 `vm` 里加载 `client.js`、执行 `apply()`、递归渲染设置页到全部渠道卡并执行 `useEffect`/清理函数的挂载冒烟测试。
 
 ## 修过的坑
+
+设置里点「Get It For Free」只有一片空白、什么都不显示：2026-12-20 精简重构把单文件 `client.js` 拆成 `ui/` 模块时漏了若干导入和顶层声明，包括 `diagMounts`、`diagApplies`、`channelTransport`、`sameChannelTransport`、`qwenworkModelsOf`、`formatQwenFetchedAt`、`lastRaw`、`lastTransportKind`，以及后端 `src/deveco/store.js` 的 `fs` 和 `src/cli-lane.js` 的 `EFFORT_NAMES`。设置页一挂载就在 `useEffect` 里执行 `diagMounts++` 抛 `ReferenceError`，DSH 的槽位错误边界把它静默渲染成空占位，所以界面是空白而不是报错。现在这些声明和导入已补齐，`scripts/selftest.mjs` 也新增了全仓 AST no-undef 检查与 `client.js` 真渲染/挂载冒烟测试，同类问题会直接让自检失败。其余热重载、凭据和渠道错误归类的修复见下方各条。
 
 DevEco Code 报 `New session request rate exceeded. Please retry later or set up a custom model.`：上游按 `(Session-Id, Chat-Id)` 认一个新会话，以前每轮都重新生成随机 Chat-Id，几轮工具调用就被记成连开新会话，撞上 `UserSessionLimitExceeded`。现在每个 DSH 会话固定一组 `Session-Id` / `Chat-Id` 并落盘，热重载、重启后沿用；这类失败归为 `RATE_LIMIT`，给出中文说明与原文，不再以 `code UNKNOWN` 的英文原文抛到界面上。详见上面「DevEco Code」一节。
 
