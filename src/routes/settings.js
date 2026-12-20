@@ -1,7 +1,6 @@
-import { ANNOUNCEMENT_VERSION, MANAGED_MESSAGE, PKG_DIR } from '../app/constants.js'
+import { MANAGED_MESSAGE, PKG_DIR } from '../app/constants.js'
 import {
   POOL_REASONS,
-  ackedSet,
   buildSummary,
   pick,
   publicSettings,
@@ -61,8 +60,7 @@ export async function handleSettingsRoutes(ctx) {
     return true
   }
   if (method === 'GET' && routePath === '/meta') {
-    const view = deps.announcements.view()
-    send(200, { ...deps.meta(), feed: { fetchedAt: view.fetchedAt, source: view.source, error: view.error } })
+    send(200, deps.meta())
     return true
   }
   if (method === 'POST' && routePath === '/open-external') {
@@ -86,38 +84,6 @@ export async function handleSettingsRoutes(ctx) {
     }
     return true
   }
-  if (method === 'GET' && routePath === '/announcement') {
-    const acknowledged = deps.managedDistribution === true || deps.settings.get().announcementAck === ANNOUNCEMENT_VERSION
-    send(200, { version: ANNOUNCEMENT_VERSION, acknowledged })
-    return true
-  }
-  if (method === 'POST' && routePath === '/announcement/ack') {
-    deps.settings.update({ announcementAck: String(url.searchParams.get('version') ?? ANNOUNCEMENT_VERSION).slice(0, 64) })
-    deps.settings.flush()
-    send(200, { ok: true })
-    return true
-  }
-  if (method === 'GET' && routePath === '/announcements') {
-    const view = deps.announcements.view()
-    send(200, { ...view, acked: [...ackedSet(deps)], notifyOs: deps.settings.get().notifyOs === true })
-    return true
-  }
-  if (method === 'POST' && routePath === '/announcements/ack') {
-    const body = await readJson(req)
-    const acked = ackedSet(deps)
-    if (body.all === true) {
-      for (const item of deps.announcements.view().items) acked.add(item.id)
-    }
-    if (typeof body.id === 'string' && body.id !== '') acked.add(body.id)
-    deps.announcements.ack(acked)
-    send(200, { ok: true, view: deps.announcements.view() })
-    return true
-  }
-  if (method === 'POST' && routePath === '/announcements/refresh') {
-    if (deps.managedDistribution !== true) await deps.announcements.refresh()
-    send(200, { ok: true, view: deps.announcements.view() })
-    return true
-  }
   if (method === 'POST' && routePath === '/reload') {
     if (deps.managedDistribution === true) {
       send(409, { error: MANAGED_MESSAGE })
@@ -137,7 +103,7 @@ export async function handleSettingsRoutes(ctx) {
     const current = deps.settings.get()
     const next = sanitizeSettings({
       ...current,
-      ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'announcementAck', 'feedUrl', 'feedPollMinutes', 'notifyOs', 'autoReloadWatch', 'riskAccepted', 'cliLaneEnabled', 'antigravityEnabled']),
+      ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'notifyOs', 'autoReloadWatch', 'riskAccepted', 'cliLaneEnabled', 'antigravityEnabled']),
       ...visibility,
     }, current)
     if (patch.hiddenChannels !== undefined) {

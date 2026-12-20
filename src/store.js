@@ -99,6 +99,10 @@ export const RETIRED_SETTINGS = [
   'updater',
   'updateCheckHours',
   'updateNotifiedFor',
+  'announcementAck',
+  'feedUrl',
+  'feedPollMinutes',
+  'announcementsAcked',
 ]
 
 export function migrateSettings(settings) {
@@ -136,13 +140,9 @@ export const SETTINGS_INITIAL = {
     prompts: { caveman: 'off', ponytail: 'off' },
   },
   localOptimize: { enabled: true, quota: true, prefix: true, title: true, suggestion: true, filepath: true },
-  announcementAck: '',
   riskAccepted: false,
   catalogSyncedAt: 0,
-  feedUrl: '',
-  feedPollMinutes: 30,
   notifyOs: false,
-  announcementsAcked: [],
   autoReloadWatch: false,
   distribution: 'managed',
   reloadedAt: 0,

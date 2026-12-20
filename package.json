@@ -7,6 +7,9 @@
   "main": "./index.js",
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
+    "lint": "eslint .",
+    "test": "node --test test/*.test.mjs",
+    "prepack": "npm run build:client && npm run lint",
     "selftest": "node scripts/selftest.mjs"
   },
   "exports": {
@@ -79,6 +82,7 @@
     "url": "https://github.com/hulibuld/dsh-get-it-for-free/issues"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0"
   }
 }

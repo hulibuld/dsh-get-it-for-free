@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url'
 export const PKG_URL = new URL('../../', import.meta.url)
 export const PKG_DIR = fileURLToPath(PKG_URL)
 export const ENTRY_URL = new URL('../../index.js', import.meta.url).href
-export const ANNOUNCEMENT_VERSION = '2026-10-17.3'
 export const MANAGED_MESSAGE = 'this installation is managed; updates are handled by the pack that installed it'
 
 export function readPackageVersion() {

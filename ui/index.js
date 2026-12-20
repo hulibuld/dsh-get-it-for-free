@@ -1,9 +1,9 @@
 import { h } from './react.js'
 import { API, NS, inject, ensureToken, resetApiToken } from './state.js'
-import { api, post } from './rpc.js'
+import { api } from './rpc.js'
 import { DICT } from './i18n.js'
 import { injectStyles } from './styles.js'
-import { showToast, showUrgentModal, osNotify } from './dom.js'
+import { showToast } from './dom.js'
 import { DailyLoginRow } from './channels/meoo-web-rpc.js'
 import { SettingsPage, localeTag } from './panels/settings-page.js'
 import { installProviderLayout } from './panels/picker-layout.js'
@@ -42,26 +42,8 @@ export function apply(ctx) {
         }, Math.min(30_000 * 2 ** retries, 300_000))
         retries += 1
       }
-      source.addEventListener('announcements', event => {
-        errCount = 0
-        let data
-        try { data = JSON.parse(event.data) } catch { return }
-        for (const item of data.items ?? []) {
-          osNotify(t('toast.annTitle'), item.title)
-          if (item.level === 'urgent') {
-            showUrgentModal({
-              title: `${t('news.urgentTitle')} · ${item.title}`,
-              html: item.html ?? '',
-              confirmLabel: t('news.gotIt'),
-              onClose: () => { void post('/announcements/ack', { id: item.id }).catch(() => {}) },
-            })
-          } else {
-            showToast({ title: t('toast.annTitle'), body: item.title, tone: item.level === 'warn' ? 'warn' : undefined })
-          }
-        }
-        window.dispatchEvent(new CustomEvent('ofm:announcements', { detail: data }))
-      })
       source.addEventListener('hello', event => {
+        errCount = 0
         let data
         try { data = JSON.parse(event.data) } catch { data = {} }
         window.dispatchEvent(new CustomEvent('ofm:hello', { detail: data }))

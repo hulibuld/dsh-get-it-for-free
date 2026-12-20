@@ -406,11 +406,8 @@ var DICT = {
     loading: "正在加载…",
     loadFailed: "无法连接插件后端",
     retry: "重试",
-    "news.urgentTitle": "重要公告",
-    "news.gotIt": "知道了",
     "reload.done": "插件已热重载（第 {n} 次）。",
     "reload.refresh": "刷新页面",
-    "toast.annTitle": "新公告",
     "chan.title": "渠道接入",
     "chan.sub": "把各家的免费额度接进来：登录一次，模型就出现在对话框的模型选择器里。凭据只写入本机凭据库，页面永远拿不到明文。",
     "chan.pack.failed": "渠道包未挂载：{reason}（免费车道与 EAC 不受影响）",
@@ -576,11 +573,8 @@ var DICT = {
     loading: "Loading…",
     loadFailed: "Cannot reach the plugin backend",
     retry: "Retry",
-    "news.urgentTitle": "Important announcement",
-    "news.gotIt": "Got it",
     "reload.done": "Plugin hot-reloaded (#{n}).",
     "reload.refresh": "Reload page",
-    "toast.annTitle": "New announcement",
     "chan.title": "Free channel access",
     "chan.sub": "Bring each vendor's free quota in: sign in once and its models appear in the composer's model picker. Credentials are written to the local credential store only — this page never sees them.",
     "chan.pack.failed": "Channel pack not mounted: {reason} (the free and EAC lanes are unaffected)",
@@ -1357,50 +1351,6 @@ function showToast({ title, body, html, tone, actions = [], holdMs = 1e4 }) {
   return void 0;
 }
 __name(showToast, "showToast");
-function showUrgentModal({ title, html, confirmLabel, onClose }) {
-  try {
-    document.querySelector(".ofm_scrim[data-ofm-urgent]")?.remove();
-    const scrim = document.createElement("div");
-    scrim.className = "ofm_scrim";
-    scrim.setAttribute("data-ofm-urgent", "true");
-    const modal = document.createElement("div");
-    modal.className = "ofm_modal";
-    modal.setAttribute("role", "alertdialog");
-    modal.setAttribute("aria-modal", "true");
-    const head = document.createElement("div");
-    head.className = "ofm_modalhead";
-    head.textContent = title ?? "";
-    const body = document.createElement("div");
-    body.className = "ofm_modalbody";
-    for (const node of htmlToDom(parseSafeHtml(html ?? ""))) body.appendChild(node);
-    const foot = document.createElement("div");
-    foot.className = "ofm_modalfoot";
-    const ok = document.createElement("button");
-    ok.type = "button";
-    ok.className = "ofm_btn primary";
-    ok.textContent = confirmLabel ?? "OK";
-    ok.addEventListener("click", () => {
-      scrim.remove();
-      onClose?.();
-    });
-    foot.appendChild(ok);
-    modal.appendChild(head);
-    modal.appendChild(body);
-    modal.appendChild(foot);
-    scrim.appendChild(modal);
-    document.body.appendChild(scrim);
-  } catch {
-  }
-}
-__name(showUrgentModal, "showUrgentModal");
-function osNotify(title, body) {
-  try {
-    if (typeof Notification !== "function" || Notification.permission !== "granted") return;
-    new Notification(title, { body: String(body ?? "").slice(0, 200) });
-  } catch {
-  }
-}
-__name(osNotify, "osNotify");
 var Switch = /* @__PURE__ */ __name((props) => h("button", {
   type: "button",
   className: "ofm_switch",
@@ -3956,33 +3906,8 @@ function apply(ctx) {
         }, Math.min(3e4 * 2 ** retries, 3e5));
         retries += 1;
       };
-      source.addEventListener("announcements", (event) => {
-        errCount = 0;
-        let data;
-        try {
-          data = JSON.parse(event.data);
-        } catch {
-          return;
-        }
-        for (const item of data.items ?? []) {
-          osNotify(t("toast.annTitle"), item.title);
-          if (item.level === "urgent") {
-            showUrgentModal({
-              title: `${t("news.urgentTitle")} · ${item.title}`,
-              html: item.html ?? "",
-              confirmLabel: t("news.gotIt"),
-              onClose: /* @__PURE__ */ __name(() => {
-                void post("/announcements/ack", { id: item.id }).catch(() => {
-                });
-              }, "onClose")
-            });
-          } else {
-            showToast({ title: t("toast.annTitle"), body: item.title, tone: item.level === "warn" ? "warn" : void 0 });
-          }
-        }
-        window.dispatchEvent(new CustomEvent("ofm:announcements", { detail: data }));
-      });
       source.addEventListener("hello", (event) => {
+        errCount = 0;
         let data;
         try {
           data = JSON.parse(event.data);

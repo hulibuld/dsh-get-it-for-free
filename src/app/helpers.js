@@ -10,7 +10,6 @@ import { resolveDshHome, resolveDataDir } from '../sdk/store.js'
 import { isModelHidden, publicModelVisibility } from '../store.js'
 import { saverConfig } from '../token-saver/index.js'
 import { CAVEMAN_LEVELS, PONYTAIL_LEVELS } from '../token-saver/prompts.js'
-import { ANNOUNCEMENT_VERSION } from './constants.js'
 
 export const OPTIMIZATION_KINDS = OPTIMIZATIONS
 export const POOL_REASONS = new Set(['no-lane', 'gateway-status', 'malformed', 'unreachable'])
@@ -36,14 +35,8 @@ export function sanitizeSettings(patch, current) {
     next[key] = Number.isFinite(value) && value > 0 ? Math.trunc(value) : (Number(current[key]) || fallback)
   }
   positive('probeIntervalMinutes', 15)
-  positive('feedPollMinutes', 30)
   positive('defaultMaxTokens', 32768)
   return next
-}
-
-export function ackedSet(deps) {
-  const value = deps.settings.get().announcementsAcked
-  return new Set(Array.isArray(value) ? value : [])
 }
 
 export function pick(source, keys) {
@@ -256,13 +249,10 @@ export function publicSettings(settings, forwardInfo, egressInfo) {
     exposeRegionModels: settings.exposeRegionModels !== false,
     probeIntervalMinutes: settings.probeIntervalMinutes ?? 15,
     defaultMaxTokens: settings.defaultMaxTokens ?? 32768,
-    announcementAck: settings.announcementAck ?? '',
     riskAccepted: settings.riskAccepted === true,
     hiddenChannels: Array.isArray(settings.hiddenChannels)
       ? settings.hiddenChannels.filter(id => typeof id === 'string').slice(0, 64)
       : [],
-    feedUrl: typeof settings.feedUrl === 'string' ? settings.feedUrl : '',
-    feedPollMinutes: settings.feedPollMinutes ?? 30,
     notifyOs: settings.notifyOs === true,
     autoReloadWatch: settings.autoReloadWatch === true,
     reloadedAt: settings.reloadedAt ?? 0,
@@ -346,7 +336,6 @@ export function buildSummary(deps) {
   const state = deps.state()
   const snapshot = deps.availability.get()
   const forwardInfo = deps.forwardInfo()
-  const feedView = deps.announcements.view()
   const defaultMaxTokens = deps.settings.get().defaultMaxTokens
   const unprobed = entry => isEacEntry(entry)
   return {
@@ -363,10 +352,8 @@ export function buildSummary(deps) {
     egress: forwardInfo.egress ?? snapshot.egress ?? null,
     outlet: deps.egressInfo(),
     probedAt: snapshot.at ?? 0,
-    announcementVersion: ANNOUNCEMENT_VERSION,
     version: deps.meta().version,
     distribution: deps.meta().distribution,
-    announcements: { unread: feedView.unread, fetchedAt: feedView.fetchedAt },
     laneAvailable: deps.laneAvailable?.() === true,
     eacAuth: deps.eacAuth?.cached?.() ?? null,
     channels: deps.channels?.() ?? { state: 'unknown', error: '' },

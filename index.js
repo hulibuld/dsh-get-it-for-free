@@ -4,7 +4,6 @@ import { resolveAttributionUserAgent } from './adapter/kernel.js'
 import { ROUTE_LABELS, ROUTE_MAIN, ROUTE_REGION } from './src/adapter.js'
 import { mountOptionalChannels } from './src/app/channels.js'
 import {
-  ANNOUNCEMENT_VERSION,
   ENTRY_URL,
   MANAGED_MESSAGE,
   PKG_DIR,
@@ -29,7 +28,6 @@ import { createCodeArtsSweep, createQoderCheckinSweep, loadCliAccounts } from '.
 import { createModelRuntime, createRuntimeStores } from './src/core/runtime.js'
 import { buildStats } from './src/core/stats.js'
 import { egressActive, egressFetch } from './src/egress.js'
-import { AnnouncementFeed } from './src/feed.js'
 import { tokenMatches } from './src/launch-token.js'
 import { createPushHub } from './src/push.js'
 import { isReloading, selfReload, watchPackage } from './src/reload.js'
@@ -42,7 +40,7 @@ import { unlockSealedLane } from './src/vault.js'
 
 export { fromOpenAiMessages } from './src/core/completion.js'
 export { buildStats }
-export { version, ANNOUNCEMENT_VERSION, createApiRoutes }
+export { version, createApiRoutes }
 
 export const name = 'get-it-for-free'
 export const inject = ['llm']
@@ -82,16 +80,6 @@ export function apply(ctx, config) {
   const sealedCredentialOf = () => unlockSealedLane({ profileName: profileNameOf() })
   const eac = createEacController({ sealedCredentialOf })
   const push = createPushHub({ logger })
-  const ackedIds = () => new Set(Array.isArray(settings.get().announcementsAcked) ? settings.get().announcementsAcked : [])
-  const feed = new AnnouncementFeed({
-    settings: () => settings.get(),
-    cacheFile: path.join(dataDir, 'feed.json'),
-    onArrival: items => push.emit('announcements', { items, unread: feedView().unread }),
-    log: message => logger.info?.(message),
-  })
-  feed.load()
-  const MANAGED_FEED_VIEW = { items: [], unread: 0, fetchedAt: 0, source: 'managed', error: '', lastError: '' }
-  const feedView = () => managed ? MANAGED_FEED_VIEW : feed.view({ ackedIds: ackedIds() })
 
   let disposed = false
   const modelRuntime = createModelRuntime({
@@ -345,11 +333,6 @@ export function apply(ctx, config) {
       lastReload: globalThis[Symbol.for('get-it-for-free.last-reload')] ?? undefined,
       purgeSample: globalThis[Symbol.for('get-it-for-free.purge-sample')] ?? undefined,
     }),
-    announcements: {
-      view: feedView,
-      ack: ids => { settings.update({ announcementsAcked: [...ids] }); settings.flush(); return feedView() },
-      refresh: () => feed.poll(),
-    },
     hotReload: () => { if (managed) throw httpError(409, MANAGED_MESSAGE); return reloadFromDisk() },
     managedDistribution: managed,
     push,
@@ -368,7 +351,6 @@ export function apply(ctx, config) {
 
   const helloPayload = () => ({
     version: packageVersion,
-    announcements: { unread: feedView().unread, fetchedAt: feedView().fetchedAt },
     reloadedAt: settings.get().reloadedAt ?? 0,
   })
   function eventsRoute(req, res) {
@@ -414,12 +396,6 @@ export function apply(ctx, config) {
       push.emit('hello', helloPayload())
     })().catch(error => logger.warn?.(`get-it-for-free: startup refresh failed (${error?.message ?? error})`))
   }, 'get-it-for-free: boot refresh')
-  ctx.effect(() => {
-    if (managed) return
-    const first = setTimeout(() => { void feed.poll() }, 12_000)
-    first.unref?.()
-    return () => clearTimeout(first)
-  }, 'get-it-for-free: first feed poll')
 
   function every(task, ms) {
     const period = () => typeof ms === 'function' ? ms() : ms
@@ -432,7 +408,6 @@ export function apply(ctx, config) {
     handle.unref?.()
     ctx.effect(() => () => clearTimeout(handle), 'get-it-for-free: interval')
   }
-  if (!managed) every(() => { void feed.poll() }, () => positiveOr(settings.get().feedPollMinutes, 30, 5) * 60_000)
   every(() => {
     void (async () => { await watchEgress(); await refreshCatalog({ probe: true }) })()
       .catch(error => logger.warn?.(`get-it-for-free: periodic refresh failed (${error?.message ?? error})`))

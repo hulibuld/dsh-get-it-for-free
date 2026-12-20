@@ -252,7 +252,7 @@ const CASES = [
     build: () => ({
       messages: toolHistory(
         '{"file_path": "LifeCard/交接-给下一个AI.md"}'
-        + '{"command": "ls ~/.dsh | head -50; echo ---; ls /Users/joyfon620 | head -40",'
+        + '{"command": "ls ~/.dsh | head -50; echo ---; ls ~ | head -40",'
         + ' "description": "List home"}',
       ),
       tools: [bareSchemaTool()],

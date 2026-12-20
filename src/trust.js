@@ -16,8 +16,6 @@ const READ_ONLY_ROUTES = new Set([
   '/model-sync',
   '/local-optimize',
   '/token-saver',
-  '/announcements',
-  '/announcement',
   '/forward/key',
   '/forward/lan/key',
   '/forward/lan/addresses',
