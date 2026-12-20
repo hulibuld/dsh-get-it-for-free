@@ -82,6 +82,18 @@ console.log('\n2b) apply() 试跑')
   else bad(line.split('\n').slice(0, 8).join('\n      '))
 }
 
+// ── 2c. 渠道包与外部依赖（jose / undici）能不能被 import ──────────────────────
+console.log('\n2c) 渠道包与依赖（jose / undici）import')
+{
+  const script = `import(${JSON.stringify(resolve(here, 'vendor/channel-pack/pack.js'))})
+  .then(m => { console.log('PACK OK ' + Object.keys(m).length + ' exports'); })
+  .catch(e => { console.error('PACK FAIL ' + (e && e.message)); process.exit(1); })`
+  const result = spawnSync(process.execPath, ['--preserve-symlinks', '-e', script], { encoding: 'utf8' })
+  const line = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim()
+  if (result.status === 0 && line.includes('PACK OK')) ok(line)
+  else bad(`${line.split('\n').slice(0, 6).join('\n      ')}（如缺 jose/undici，请在本目录运行 npm install）`)
+}
+
 // ── 3. 软链有没有断 ─────────────────────────────────────────────────────────
 console.log('\n3) 软链')
 {

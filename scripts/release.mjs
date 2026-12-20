@@ -81,9 +81,15 @@ function preflight() {
     if (!declared) throw new Error(`pack.js 导出表里有未声明的名字：${name}（会让整包加载失败）`)
   }
   console.log('   pack.js 导出表 ok')
-  // src/ 里被 import 但没落盘的文件，是「笔记本里改过、这台机器没同步」的典型症状。
+  // src/ 与 ui/ 里被 import 但没落盘的文件，是「笔记本里改过、这台机器没同步」的典型症状。
   const missing = []
-  const scanned = [...walk(path.join(ROOT, 'src')), path.join(ROOT, 'index.js'), path.join(ROOT, 'client.js')]
+  const uiDir = path.join(ROOT, 'ui')
+  const scanned = [
+    ...walk(path.join(ROOT, 'src')),
+    ...(fs.existsSync(uiDir) ? walk(uiDir) : []),
+    path.join(ROOT, 'index.js'),
+    path.join(ROOT, 'client.js'),
+  ]
   for (const file of scanned) {
     if (!file.endsWith('.js')) continue
     const source = fs.readFileSync(file, 'utf8')
@@ -171,7 +177,7 @@ function publishNpm() {
     try {
       const files = JSON.parse(listed)[0].files.map(entry => entry.path)
       console.log(`   --dry-run：会发 ${files.length} 个文件`)
-      if (files.some(file => file.startsWith('docs-merge') || file.startsWith('交接文档'))) {
+      if (files.some(file => file.startsWith('docs-merge') || file.startsWith('交接文档') || file.includes('.bak'))) {
         throw new Error('打包清单里混进了只该留在本机的文件')
       }
       if (!files.includes('src/model-sync.js')) throw new Error('打包清单里没有 src/model-sync.js')
