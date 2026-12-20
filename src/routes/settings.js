@@ -14,54 +14,31 @@ import { externalUrl, openExternal } from '../open-external.js'
 import { validateModelVisibility } from '../store.js'
 import { isLoopbackHost } from '../trust.js'
 import { spawnDetachedRemoval, uninstallPlugin } from '../uninstall.js'
+import { errorText } from './helpers.js'
+
+async function runSessionPost(req, send, fn) {
+  let body
+  try { body = await readJson(req) }
+  catch (error) { send(400, { ok: false, error: errorText(error) }); return true }
+  try { send(200, fn(body)) }
+  catch (error) { send(409, { ok: false, error: errorText(error) }) }
+  return true
+}
 
 export async function handleSettingsRoutes(ctx) {
   const { req, url, routePath, method, send, deps } = ctx
-  if (method === 'GET' && routePath === '/handshake') {
-    send(200, { token: launchToken() })
-    return true
-  }
-  if (method === 'GET' && routePath === '/summary') {
-    send(200, buildSummary(deps))
-    return true
-  }
+  if (method === 'GET' && routePath === '/handshake') { send(200, { token: launchToken() }); return true }
+  if (method === 'GET' && routePath === '/summary') { send(200, buildSummary(deps)); return true }
   if (method === 'GET' && routePath === '/session/inspect') {
-    try {
-      send(200, deps.sessionMaintenance.inspect(url.searchParams.get('sessionId') ?? ''))
-    } catch (error) {
-      send(400, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
-    }
+    try { send(200, deps.sessionMaintenance.inspect(url.searchParams.get('sessionId') ?? '')) }
+    catch (error) { send(400, { ok: false, error: errorText(error) }) }
     return true
   }
   if (method === 'POST' && routePath === '/session/strip-images') {
-    let body
-    try {
-      body = await readJson(req)
-    } catch (error) {
-      send(400, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
-      return true
-    }
-    try {
-      send(200, deps.sessionMaintenance.stripImages(body))
-    } catch (error) {
-      send(409, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
+    return runSessionPost(req, send, body => deps.sessionMaintenance.stripImages(body))
   }
   if (method === 'POST' && routePath === '/session/continue') {
-    let body
-    try {
-      body = await readJson(req)
-    } catch (error) {
-      send(400, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
-      return true
-    }
-    try {
-      send(200, deps.sessionMaintenance.continue(body?.sessionId, body?.text))
-    } catch (error) {
-      send(409, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
+    return runSessionPost(req, send, body => deps.sessionMaintenance.continue(body?.sessionId, body?.text))
   }
   if (method === 'POST' && routePath === '/uninstall') {
     const result = uninstallPlugin({ packageDir: PKG_DIR })

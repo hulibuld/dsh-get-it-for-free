@@ -3,6 +3,7 @@
 // 凭据里存的是长期 jwtToken（30 分钟的 access token 每次现换，不落盘）。
 // 文件权限 0600：它不是加密存储，只是不交给别人读。
 
+import { existsSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
 import { readJsonObjectSync, resolveDataDir, writeJsonAtomicSync } from '../sdk/store.js'
 
@@ -107,7 +108,7 @@ export function writeCredential(patch, env = process.env) {
 export function clearCredential(env = process.env) {
   const file = paths(env).credential
   try {
-    if (fs.existsSync(file)) fs.unlinkSync(file)
+    if (existsSync(file)) unlinkSync(file)
     return true
   } catch {
     return false

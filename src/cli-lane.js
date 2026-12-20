@@ -946,6 +946,18 @@ export function createCliLane({ route = CLI_ROUTE, logger = console, loadAccount
     accountCursor = (accountCursor + 1) % 1_000_003
     return picked
   }
+const EFFORT_NAMES = {
+  light: 'Light',
+  low: 'Low',
+  balanced: 'Balanced',
+  medium: 'Medium',
+  deep: 'Deep',
+  high: 'High',
+  xhigh: 'Extra High',
+  extra_high: 'Extra High',
+  max: 'Max',
+}
+
   const adapter = {
     providerInfo(provider) {
       return { id: provider, name: label }

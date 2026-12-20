@@ -249,9 +249,6 @@ const Button = props => h('button', {
 }, props.children)
 
 export {
-  parseSafeHtml,
-  htmlToDom,
-  toastHost,
   showToast,
   showUrgentModal,
   osNotify,

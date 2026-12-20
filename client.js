@@ -184,16 +184,18 @@ var MEOOWEB_CHANNEL = {
 };
 var AUTO_MODEL_REFRESH_MS = 30 * 60 * 1e3;
 var AUTO_MODEL_REFRESH = /* @__PURE__ */ new Map();
-function sameChannelTransport2(left, right) {
+function sameChannelTransport(left, right) {
   return left === right || left !== null && right !== null && typeof left === "object" && typeof right === "object" && left.connection === right.connection && left.call === right.call;
 }
-__name(sameChannelTransport2, "sameChannelTransport");
-function channelTransport2(rpc) {
+__name(sameChannelTransport, "sameChannelTransport");
+function channelTransport(rpc) {
   return typeof rpc?.transport === "function" ? rpc.transport() : rpc;
 }
-__name(channelTransport2, "channelTransport");
+__name(channelTransport, "channelTransport");
 
 // ui/rpc.js
+var lastRaw = "";
+var lastTransportKind = "?";
 async function api(path, options) {
   const { timeout = 8e3, ...fetchOptions } = options ?? {};
   const ctrl = new AbortController();
@@ -280,7 +282,7 @@ function useChannelRpc(ctx) {
     const check = /* @__PURE__ */ __name(() => {
       if (!alive) return;
       const next = readTransport();
-      setTransport((previous) => sameChannelTransport2(previous, next) ? previous : next);
+      setTransport((previous) => sameChannelTransport(previous, next) ? previous : next);
     }, "check");
     check();
     const timer = setInterval(check, 500);
@@ -1331,15 +1333,15 @@ function showToast({ title, body, html, tone, actions = [], holdMs = 1e4 }) {
       const row = document.createElement("div");
       row.className = "ofm_toastactions";
       for (const action of actions) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "ofm_btn";
-        btn.textContent = action.label;
-        btn.addEventListener("click", () => {
+        const btn2 = document.createElement("button");
+        btn2.type = "button";
+        btn2.className = "ofm_btn";
+        btn2.textContent = action.label;
+        btn2.addEventListener("click", () => {
           card.remove();
           action.onClick?.();
         });
-        row.appendChild(btn);
+        row.appendChild(btn2);
       }
       card.appendChild(row);
     }
@@ -1421,6 +1423,191 @@ var Button = /* @__PURE__ */ __name((props) => h("button", {
   title: props.title
 }, props.children), "Button");
 
+// ui/channels/http-rpc-helpers.js
+var parsePayload = /* @__PURE__ */ __name((payload) => {
+  const body = payload !== null && typeof payload === "object" ? payload : {};
+  return {
+    body,
+    accountId: typeof body.accountId === "string" ? body.accountId : "",
+    modelId: typeof body.modelId === "string" ? body.modelId : "",
+    disabled: body.disabled !== false
+  };
+}, "parsePayload");
+var statusTimeout = /* @__PURE__ */ __name((timeoutMs, longMs = 6e4) => timeoutMs && timeoutMs > 3e4 ? longMs : 3e4, "statusTimeout");
+var validateLoginUrl = /* @__PURE__ */ __name((raw) => {
+  const value = typeof raw === "string" ? raw : "";
+  if (value === "") return "";
+  try {
+    const target = new URL(value);
+    return ["http:", "https:"].includes(target.protocol) && value.length <= 2048 ? value : "";
+  } catch {
+    return "";
+  }
+}, "validateLoginUrl");
+var callOrMissing = /* @__PURE__ */ __name(async (fn, fallback) => {
+  try {
+    return await fn();
+  } catch (error) {
+    if (isMissingRoute(error)) return typeof fallback === "function" ? await fallback() : fallback;
+    throw error;
+  }
+}, "callOrMissing");
+var wrapRpc = /* @__PURE__ */ __name((transport, handler) => {
+  handler.transport = () => transport;
+  return handler;
+}, "wrapRpc");
+var countStatus = /* @__PURE__ */ __name((accounts, models, extra = {}) => ({
+  ...extra,
+  accounts: { total: accounts.length, enabled: accounts.filter((row) => row?.enabled !== false).length },
+  models: { total: models.length, disabled: models.filter((row) => row?.disabled === true).length }
+}), "countStatus");
+var emptyStatus = /* @__PURE__ */ __name((extra = {}) => ({
+  ...extra,
+  accounts: { total: 0, enabled: 0 },
+  models: { total: 0, disabled: 0 }
+}), "emptyStatus");
+var singleAccountRow = /* @__PURE__ */ __name((id, nickname) => ({
+  id,
+  nickname,
+  enabled: true,
+  active: true,
+  expiresAt: 0,
+  refreshable: true
+}), "singleAccountRow");
+var emptyCreditRow = /* @__PURE__ */ __name((accountId) => ({
+  accountId,
+  status: { todayCheckedIn: false, todayCredit: 0, lastCheckinAt: 0, lastStatus: "" }
+}), "emptyCreditRow");
+var normalizeModels = /* @__PURE__ */ __name((data) => {
+  if (Array.isArray(data?.modelList)) {
+    return data.modelList.filter((row) => row !== null && typeof row === "object" && typeof row.id === "string" && row.id !== "").map((row) => ({
+      id: row.id,
+      name: typeof row.name === "string" && row.name !== "" ? row.name : row.id,
+      disabled: row.disabled === true,
+      dead: row.dead === true
+    }));
+  }
+  const names = Array.isArray(data?.modelNames) ? data.modelNames : [];
+  return names.filter((name2) => typeof name2 === "string" && name2 !== "").map((name2) => ({ id: name2, name: name2, disabled: false, dead: false }));
+}, "normalizeModels");
+
+// ui/channels/qwenwork-rpc.js
+var QWENWORK_TRANSPORT = { name: "qwenwork-rest" };
+var qwenworkModelsOf = normalizeModels;
+function formatQwenFetchedAt(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "--:--";
+  const d = new Date(n);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+__name(formatQwenFetchedAt, "formatQwenFetchedAt");
+function createQwenWorkRpc() {
+  let loginBaseline = 0;
+  return wrapRpc(QWENWORK_TRANSPORT, async (method, payload, timeoutMs) => {
+    const { body, modelId, accountId, disabled } = parsePayload(payload);
+    const readStatus = statusTimeout(timeoutMs);
+    const load = /* @__PURE__ */ __name((timeout = readStatus) => api("/qwenwork/status", { timeout }), "load");
+    switch (method) {
+      case "account.list": {
+        const data = await load();
+        const rows = Array.isArray(data?.accounts) ? data.accounts : [];
+        if (rows.length > 0) return { accounts: rows, activeAccountId: data?.activeAccountId ?? "" };
+        if (data?.signedIn !== true) return { accounts: [] };
+        const nickname = String(data?.account?.name ?? data?.account?.email ?? "").trim() || "千问办公";
+        return { accounts: [singleAccountRow("qwenwork", nickname)] };
+      }
+      case "model.list": {
+        const data = await load();
+        return { models: qwenworkModelsOf(data), catalogFallback: data?.catalogFallback === true, lastFetchedAt: Number(data?.lastFetchedAt ?? 0) };
+      }
+      case "model.refresh": {
+        const value = await callOrMissing(() => post("/qwenwork/reload", {}, 18e4), null);
+        if (value === null) return { refreshed: [] };
+        const reason = value !== null && typeof value === "object" && "refreshError" in value ? typeof value.refreshError === "string" ? value.refreshError : "" : typeof value?.error === "string" ? value.error : "";
+        if (reason !== "") throw new Error(reason);
+        return { refreshed: ["qwenwork"], value };
+      }
+      case "model.setDisabled":
+        return post("/qwenwork/models/toggle", { ids: [modelId], disabled }, 3e4);
+      case "model.setAllDisabled":
+        return post("/qwenwork/models/toggle", { all: true, disabled }, 6e4);
+      case "model.clearDead":
+        return { ok: true };
+      case "credits.status": {
+        const data = await load();
+        const rows = Array.isArray(data?.accounts) ? data.accounts : [];
+        return { accounts: rows.map((row) => emptyCreditRow(row.id)) };
+      }
+      case "credits.balances": {
+        const data = await load();
+        const rows = Array.isArray(data?.accounts) ? data.accounts.filter((row) => row.enabled !== false) : [];
+        if (rows.length === 0) return { accounts: [] };
+        const accounts = await Promise.all(rows.map(async (row) => {
+          const nickname = row.nickname ?? "千问办公";
+          try {
+            const value = await api(`/qwenwork/quota?accountId=${encodeURIComponent(row.id)}`, { timeout: 9e4 });
+            if (value?.signedIn !== true) return { accountId: row.id, nickname, balance: null, error: String(value?.error ?? "") };
+            const quota = value?.quota ?? null;
+            const total = Number.isFinite(quota?.remaining) ? quota.remaining : Number.isFinite(quota?.left) ? quota.left : 0;
+            return { accountId: row.id, nickname, balance: { total, unit: typeof quota?.unit === "string" && quota.unit !== "" ? quota.unit : "" } };
+          } catch (error) {
+            return { accountId: row.id, nickname, balance: null, error: String(error?.message ?? error) };
+          }
+        }));
+        return { accounts };
+      }
+      case "account.test": {
+        const result = await post("/qwenwork/test", accountId === "" ? {} : { accountId }, 18e4);
+        const ok = result?.ok === true;
+        return {
+          ok,
+          ms: Number(result?.ms ?? result?.totalMs ?? 0),
+          latencyMs: Number(result?.firstMs ?? 0),
+          message: ok ? String(result?.message ?? result?.text ?? "").slice(0, 80) : String(result?.message ?? result?.error ?? "失败")
+        };
+      }
+      case "account.refresh": {
+        try {
+          const result = await post("/qwenwork/renew", accountId === "" ? {} : { accountId }, 9e4);
+          return { ok: result?.ok === true };
+        } catch {
+          return { ok: false };
+        }
+      }
+      case "account.update":
+        return accountId === "" ? { ok: false } : post("/qwenwork/accounts/update", { accountId, patch: body.patch ?? {} }, 3e4);
+      case "account.delete":
+        return accountId !== "" ? post("/qwenwork/accounts/remove", { accountId }, 25e3) : post("/qwenwork/logout", {}, 25e3);
+      case "account.use":
+        return accountId === "" ? { ok: false } : post("/qwenwork/accounts/use", { accountId }, 6e4);
+      case "account.create": {
+        const before = await load(15e3).catch(() => null);
+        loginBaseline = Array.isArray(before?.accounts) ? before.accounts.length : 0;
+        const reply = await callOrMissing(() => post("/qwenwork/accounts/create", {}, 3e4), () => post("/qwenwork/login", {}, 3e4));
+        return { accountId: "qwenwork-login", loginUrl: validateLoginUrl(reply?.url) };
+      }
+      case "login.poll": {
+        const data = await load(15e3);
+        const error = typeof data?.error === "string" ? data.error : "";
+        if (error !== "") return { done: true, success: false, error };
+        if (data?.signedIn !== true) return { done: false };
+        const rows = Array.isArray(data?.accounts) ? data.accounts : [];
+        if (rows.length > loginBaseline) {
+          const fresh = rows[rows.length - 1];
+          return { done: true, success: true, login: String(fresh?.nickname ?? fresh?.email ?? "").trim() || "千问办公" };
+        }
+        if (loginBaseline > 0) return { done: false };
+        return { done: true, success: true, login: String(data?.account?.email ?? data?.account?.name ?? "").trim() || "千问办公" };
+      }
+      case "degrade.test":
+        return post("/qwenwork/degrade", { modelId }, 24e4);
+      default:
+        return { ok: true, unsupported: String(method) };
+    }
+  });
+}
+__name(createQwenWorkRpc, "createQwenWorkRpc");
+
 // ui/channels/meoo-web-rpc.js
 var MEOOWEB_TRANSPORT = { name: "meoo-web-rest" };
 var MEOO_COOKIE_ROUTE_RE = /(^|[/\-])(kimi|moonshot|glm|bigmodel|minimax)([/\-]|$)/i;
@@ -1479,26 +1666,20 @@ function DailyLoginRow(props) {
 }
 __name(DailyLoginRow, "DailyLoginRow");
 function createMeooWebRpc() {
-  const call = /* @__PURE__ */ __name(async (method, payload, timeoutMs) => {
-    const body = payload !== null && typeof payload === "object" ? payload : {};
-    const modelId = typeof body.modelId === "string" ? body.modelId : "";
-    const disabled = body.disabled !== false;
-    const readStatus = timeoutMs && timeoutMs > 3e4 ? 9e4 : 3e4;
+  return wrapRpc(MEOOWEB_TRANSPORT, async (method, payload, timeoutMs) => {
+    const { body, accountId, modelId, disabled } = parsePayload(payload);
+    const readStatus = statusTimeout(timeoutMs, 9e4);
+    const load = /* @__PURE__ */ __name((timeout = readStatus) => api("/meooweb/status", { timeout }), "load");
     switch (method) {
       case "account.list": {
-        const data = await api("/meooweb/status", { timeout: readStatus });
+        const data = await load();
         const rows = Array.isArray(data?.accounts) ? data.accounts : [];
         if (rows.length > 0) return { accounts: rows, activeAccountId: data?.activeAccountId ?? "" };
         if (data?.signedIn !== true) return { accounts: [], error: data?.error ?? "" };
-        const account = data?.account ?? null;
-        const nickname = String(account?.name ?? "").trim() || "秒悟";
-        return {
-          accounts: [{ id: "meoo-web", nickname, enabled: true, active: true, expiresAt: 0, refreshable: true }],
-          activeAccountId: "meoo-web"
-        };
+        return { accounts: [singleAccountRow("meoo-web", String(data?.account?.name ?? "").trim() || "秒悟")], activeAccountId: "meoo-web" };
       }
       case "model.list": {
-        const data = await api("/meooweb/status", { timeout: readStatus });
+        const data = await load();
         return {
           models: qwenworkModelsOf(data).map((row) => ({
             ...row,
@@ -1507,16 +1688,9 @@ function createMeooWebRpc() {
         };
       }
       case "model.refresh": {
-        let value;
-        try {
-          value = await post("/meooweb/models/refresh", {}, 9e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { refreshed: [] };
-          throw error;
-        }
-        if (Array.isArray(value?.models) && value.models.length === 0) {
-          throw new Error("秒悟没有返回任何模型，请重新登录后再试");
-        }
+        const value = await callOrMissing(() => post("/meooweb/models/refresh", {}, 9e4), null);
+        if (value === null) return { refreshed: [] };
+        if (Array.isArray(value?.models) && value.models.length === 0) throw new Error("秒悟没有返回任何模型，请重新登录后再试");
         return { refreshed: ["meoo-web"], value };
       }
       case "model.setDisabled":
@@ -1526,38 +1700,19 @@ function createMeooWebRpc() {
       case "model.clearDead":
         return { ok: true };
       case "credits.status": {
-        const data = await api("/meooweb/status", { timeout: readStatus });
+        const data = await load();
         const rows = Array.isArray(data?.accounts) ? data.accounts : [];
-        if (rows.length > 0) {
-          return {
-            accounts: rows.map((row) => ({
-              accountId: row.id,
-              status: { todayCheckedIn: false, todayCredit: 0, lastCheckinAt: 0, lastStatus: "" }
-            }))
-          };
-        }
-        if (data?.signedIn !== true) return { accounts: [] };
-        return {
-          accounts: [{
-            accountId: "meoo-web",
-            status: { todayCheckedIn: false, todayCredit: 0, lastCheckinAt: 0, lastStatus: "" }
-          }]
-        };
+        if (rows.length > 0) return { accounts: rows.map((row) => emptyCreditRow(row.id)) };
+        return { accounts: data?.signedIn === true ? [emptyCreditRow("meoo-web")] : [] };
       }
       case "credits.balances": {
-        let data;
-        try {
-          data = await api("/meooweb/credits", { timeout: readStatus });
-        } catch (error) {
-          if (isMissingRoute(error)) return { accounts: [] };
-          throw error;
-        }
-        const rows = Array.isArray(data?.accounts) ? data.accounts : [];
+        const data = await callOrMissing(() => api("/meooweb/credits", { timeout: readStatus }), null);
+        if (data === null) return { accounts: [] };
         return {
-          accounts: rows.map((row) => ({
+          accounts: (Array.isArray(data?.accounts) ? data.accounts : []).map((row) => ({
             accountId: row.accountId,
             nickname: row.nickname,
-            balance: row.balance === null || row.balance === void 0 ? null : row.balance,
+            balance: row.balance ?? null,
             plan: row.plan ?? null,
             used: row.used,
             total: row.total,
@@ -1568,173 +1723,78 @@ function createMeooWebRpc() {
       }
       case "account.test": {
         const result = await post("/meooweb/test", {}, 12e4);
-        return {
-          ok: result?.ok === true,
-          ms: Number(result?.ms ?? 0),
-          latencyMs: 0,
-          message: String(result?.message ?? result?.error ?? "失败").slice(0, 120)
-        };
+        return { ok: result?.ok === true, ms: Number(result?.ms ?? 0), latencyMs: 0, message: String(result?.message ?? result?.error ?? "失败").slice(0, 120) };
       }
-      case "account.refresh": {
+      case "account.refresh":
         try {
           await post("/meooweb/models/refresh", {}, 9e4);
           return { ok: true };
         } catch {
           return { ok: false };
         }
-      }
-      case "account.use": {
-        const accountId = typeof body.accountId === "string" ? body.accountId : "";
-        if (accountId === "") return { ok: false };
-        try {
-          return await post("/meooweb/accounts/use", { accountId }, 9e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { ok: false, unsupported: "account.use" };
-          throw error;
-        }
-      }
+      case "account.use":
+        return accountId === "" ? { ok: false } : callOrMissing(() => post("/meooweb/accounts/use", { accountId }, 9e4), { ok: false, unsupported: "account.use" });
       case "account.update": {
-        const accountId = typeof body.accountId === "string" ? body.accountId : "";
         const patch = body.patch !== null && typeof body.patch === "object" ? body.patch : {};
-        if (accountId === "") return { ok: true };
-        try {
-          return await post("/meooweb/accounts/update", { accountId, patch }, 45e3);
-        } catch (error) {
-          if (isMissingRoute(error)) return { ok: true };
-          throw error;
-        }
+        return accountId === "" ? { ok: true } : callOrMissing(() => post("/meooweb/accounts/update", { accountId, patch }, 45e3), { ok: true });
       }
-      case "account.delete": {
-        const accountId = typeof body.accountId === "string" ? body.accountId : "";
-        if (accountId === "") return post("/meooweb/logout", {}, 25e3);
-        try {
-          return await post("/meooweb/accounts/remove", { accountId }, 45e3);
-        } catch (error) {
-          if (isMissingRoute(error)) return post("/meooweb/logout", {}, 25e3);
-          throw error;
-        }
-      }
+      case "account.delete":
+        return accountId === "" ? post("/meooweb/logout", {}, 25e3) : callOrMissing(() => post("/meooweb/accounts/remove", { accountId }, 45e3), () => post("/meooweb/logout", {}, 25e3));
       case "account.create": {
         const text = typeof body.text === "string" ? body.text : "";
         if (text.trim() === "") return { ok: false, needsText: true };
-        let reply;
-        try {
-          reply = await post("/meooweb/accounts/create", { text }, 12e4);
-        } catch (error) {
-          if (!isMissingRoute(error)) throw error;
-          reply = await post("/meooweb/login", { text }, 12e4);
-        }
-        return {
-          ok: reply?.ok === true,
-          accountId: typeof reply?.account?.id === "string" ? reply.account.id : "",
-          error: typeof reply?.error === "string" ? reply.error : ""
-        };
+        const reply = await callOrMissing(() => post("/meooweb/accounts/create", { text }, 12e4), () => post("/meooweb/login", { text }, 12e4));
+        return { ok: reply?.ok === true, accountId: typeof reply?.account?.id === "string" ? reply.account.id : "", error: typeof reply?.error === "string" ? reply.error : "" };
       }
       case "login.poll": {
-        const data = await api("/meooweb/status", { timeout: 15e3 });
-        if (data?.signedIn === true) return { done: true, success: true, login: "秒悟" };
-        return { done: false };
+        const data = await load(15e3);
+        return data?.signedIn === true ? { done: true, success: true, login: "秒悟" } : { done: false };
       }
-      // 宿主那条路由要等用户登完（最长 5 分钟），这里超时给到 6 分钟。
       case "login.window": {
-        const accountId = typeof body.accountId === "string" ? body.accountId : "";
         const clear = body.clear !== false;
-        let reply;
-        try {
-          reply = await post("/meooweb/login-window", { accountId, clear }, 36e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { ok: false, error: "这个宿主版本还没有登录窗，请更新插件后重启 DSH", unavailable: true };
-          throw error;
-        }
+        const reply = await callOrMissing(() => post("/meooweb/login-window", { accountId, clear }, 36e4), { ok: false, error: "这个宿主版本还没有登录窗，请更新插件后重启 DSH", unavailable: true });
         return reply ?? { ok: false, error: "登录窗没有回话" };
       }
-      // 老宿主没这条路由时当作「不能开」，界面就只剩手贴这一条路。
-      case "login.available": {
-        try {
+      case "login.available":
+        return callOrMissing(async () => {
           const data = await api("/meooweb/login-available", { timeout: 15e3 });
           return { available: data?.available === true, staging: typeof data?.staging === "string" ? data.staging : "" };
-        } catch (error) {
-          if (isMissingRoute(error)) return { available: false, staging: "" };
-          throw error;
-        }
-      }
-      case "apikey.status": {
-        try {
-          return await api("/meooweb/apikey", { timeout: 2e4 });
-        } catch (error) {
-          if (isMissingRoute(error)) return { has: false, prefix: "", length: 0, path: "", unsupported: "apikey.status" };
-          throw error;
-        }
-      }
+        }, { available: false, staging: "" });
+      case "apikey.status":
+        return callOrMissing(() => api("/meooweb/apikey", { timeout: 2e4 }), { has: false, prefix: "", length: 0, path: "", unsupported: "apikey.status" });
       case "apikey.set": {
         const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-        if (apiKey === "") return { ok: false, needsText: true };
-        return post("/meooweb/apikey", { apiKey }, 9e4);
+        return apiKey === "" ? { ok: false, needsText: true } : post("/meooweb/apikey", { apiKey }, 9e4);
       }
-      case "apikey.clear": {
-        try {
-          return await post("/meooweb/apikey/clear", {}, 3e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { ok: false, unsupported: "apikey.clear" };
-          throw error;
-        }
-      }
-      case "apikey.auto": {
-        try {
-          return await post("/meooweb/apikey/auto", {}, 12e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { ok: false, error: "这个宿主版本还没有这条路由，请更新插件后重启 DSH" };
-          throw error;
-        }
-      }
-      // 每日登录积分（秒悟每天那 2000 分）。老宿主没有这三条路由：state 回
-      case "dailyLogin.state": {
-        try {
-          return await api("/meooweb/daily-login", { timeout: 2e4 });
-        } catch (error) {
-          if (isMissingRoute(error)) return { supported: false, auto: false, last: null };
-          throw error;
-        }
-      }
-      case "dailyLogin.run": {
-        try {
-          return await post("/meooweb/daily-login", {}, 12e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { ok: false, unsupported: true };
-          throw error;
-        }
-      }
-      case "dailyLogin.auto": {
-        const enabled = body.enabled !== false;
-        try {
-          return await post("/meooweb/daily-login/auto", { enabled }, 3e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { ok: false, unsupported: true };
-          throw error;
-        }
-      }
+      case "apikey.clear":
+        return callOrMissing(() => post("/meooweb/apikey/clear", {}, 3e4), { ok: false, unsupported: "apikey.clear" });
+      case "apikey.auto":
+        return callOrMissing(() => post("/meooweb/apikey/auto", {}, 12e4), { ok: false, error: "这个宿主版本还没有这条路由，请更新插件后重启 DSH" });
+      case "dailyLogin.state":
+        return callOrMissing(() => api("/meooweb/daily-login", { timeout: 2e4 }), { supported: false, auto: false, last: null });
+      case "dailyLogin.run":
+        return callOrMissing(() => post("/meooweb/daily-login", {}, 12e4), { ok: false, unsupported: true });
+      case "dailyLogin.auto":
+        return callOrMissing(() => post("/meooweb/daily-login/auto", { enabled: body.enabled !== false }, 3e4), { ok: false, unsupported: true });
       case "degrade.test":
         return { ok: true, unsupported: "degrade.test" };
       default:
         return { ok: true, unsupported: String(method) };
     }
-  }, "call");
-  call.transport = () => MEOOWEB_TRANSPORT;
-  return call;
+  });
 }
 __name(createMeooWebRpc, "createMeooWebRpc");
 
 // ui/channels/doubao-rpc.js
 var DOUBAO_TRANSPORT = { name: "doubao-rest" };
 function createDoubaoRpc() {
-  const call = /* @__PURE__ */ __name(async (method, payload, timeoutMs) => {
-    const body = payload !== null && typeof payload === "object" ? payload : {};
-    const accountId = typeof body.accountId === "string" ? body.accountId : "";
-    const modelId = typeof body.modelId === "string" ? body.modelId : "";
-    const readStatus = timeoutMs && timeoutMs > 3e4 ? 6e4 : 3e4;
+  return wrapRpc(DOUBAO_TRANSPORT, async (method, payload, timeoutMs) => {
+    const { body, accountId, modelId, disabled } = parsePayload(payload);
+    const readStatus = statusTimeout(timeoutMs);
+    const load = /* @__PURE__ */ __name((timeout = readStatus) => api("/doubao/status", { timeout }), "load");
     switch (method) {
       case "account.list": {
-        const data = await api("/doubao/status", { timeout: readStatus });
+        const data = await load();
         return {
           accounts: (data?.accounts ?? []).map((row) => ({
             id: row.id,
@@ -1747,46 +1807,42 @@ function createDoubaoRpc() {
         };
       }
       case "model.list": {
-        const data = await api("/doubao/status", { timeout: readStatus });
+        const data = await load();
         const merged = /* @__PURE__ */ new Map();
         for (const account of data?.accounts ?? []) {
           for (const model of account.modelList ?? []) {
             const previous = merged.get(model.id);
-            const disabled = model.disabled === true;
-            if (previous === void 0) merged.set(model.id, { id: model.id, name: model.name || model.id, disabled, dead: false, isFree: String(model.ratio ?? "") === "0" });
-            else if (!disabled) previous.disabled = false;
+            const off = model.disabled === true;
+            if (previous === void 0) merged.set(model.id, { id: model.id, name: model.name || model.id, disabled: off, dead: false, isFree: String(model.ratio ?? "") === "0" });
+            else if (!off) previous.disabled = false;
           }
         }
         return { models: [...merged.values()] };
       }
       case "model.refresh": {
-        let value;
-        try {
-          value = await post("/doubao/refresh", { part: "models", force: true }, 18e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { refreshed: [] };
-          throw error;
-        }
+        const value = await callOrMissing(() => post("/doubao/refresh", { part: "models", force: true }, 18e4), null);
+        if (value === null) return { refreshed: [] };
         const accounts = Array.isArray(value?.accounts) ? value.accounts : [];
         if (accounts.length > 0 && accounts.every((row) => !(Array.isArray(row?.modelList) && row.modelList.length > 0))) {
-          const broken = accounts.find((row) => row?.error !== null && row?.error !== void 0) ?? accounts.find((row) => row?.modelsError !== null && row?.modelsError !== void 0);
+          const broken = accounts.find((row) => row?.error != null) ?? accounts.find((row) => row?.modelsError != null);
           const reason = String(broken?.error?.message ?? broken?.modelsError?.message ?? "");
           throw new Error(reason === "" ? "豆包没有返回任何模型，账号可能都已失效" : reason);
         }
         return { refreshed: ["doubao"], value };
       }
       case "model.setDisabled":
-        return post("/doubao/models/toggle", { ids: [modelId], disabled: body.disabled !== false }, 3e4);
+        return post("/doubao/models/toggle", { ids: [modelId], disabled }, 3e4);
       case "model.setAllDisabled":
-        return post("/doubao/models/toggle", { all: true, disabled: body.disabled !== false }, 6e4);
+        return post("/doubao/models/toggle", { all: true, disabled }, 6e4);
       case "model.clearDead":
         return { ok: true };
       case "credits.status": {
-        const data = await api("/doubao/status", { timeout: readStatus });
+        const data = await load();
+        const todayStr = (/* @__PURE__ */ new Date()).toDateString();
         return {
           accounts: (data?.accounts ?? []).map((row) => {
             const last = row.lastCheckin ?? null;
-            const today = last !== null && typeof last.at === "number" && new Date(last.at).toDateString() === (/* @__PURE__ */ new Date()).toDateString();
+            const today = last !== null && typeof last.at === "number" && new Date(last.at).toDateString() === todayStr;
             return {
               accountId: row.id,
               status: {
@@ -1800,16 +1856,15 @@ function createDoubaoRpc() {
         };
       }
       case "credits.balances": {
-        let data = await api("/doubao/status", { timeout: readStatus });
-        const missing = (data?.accounts ?? []).filter((row) => row?.quota === null || row?.quota === void 0);
-        if (missing.length === (data?.accounts ?? []).length) {
+        let data = await load();
+        const accounts = data?.accounts ?? [];
+        const missing = accounts.filter((row) => row?.quota == null);
+        if (missing.length === accounts.length) {
           data = await api("/doubao/status?refresh=1", { timeout: 9e4 }).catch(() => data);
         } else if (missing.length > 0) {
-          for (const row of missing) {
-            await post("/doubao/refresh", { id: row.id, part: "quota" }, 6e4).catch(() => {
-            });
-          }
-          data = await api("/doubao/status", { timeout: readStatus }).catch(() => data);
+          for (const row of missing) await post("/doubao/refresh", { id: row.id, part: "quota" }, 6e4).catch(() => {
+          });
+          data = await load().catch(() => data);
         }
         return {
           accounts: (data?.accounts ?? []).map((row) => ({
@@ -1817,18 +1872,17 @@ function createDoubaoRpc() {
             nickname: row.accountName || row.name || row.id,
             balance: row.quota ? {
               total: Number(row.quota.left ?? 0),
-              packages: (row.quota?.windows ?? []).map((window2) => ({ name: window2.label ?? window2.kind, remaining: window2.left }))
+              packages: (row.quota?.windows ?? []).map((win) => ({ name: win.label ?? win.kind, remaining: win.left }))
             } : null,
             error: row.quota ? void 0 : String(row.quotaError ?? "余额接口没有返回数据")
           }))
         };
       }
-      case "account.create": {
+      case "account.create":
         await post("/doubao/login", {}, 3e4);
         return { accountId: "doubao-login", loginUrl: "" };
-      }
       case "login.poll": {
-        const state = await api("/doubao/login", { timeout: 15e3 });
+        const state = await load(15e3);
         const status = String(state?.status ?? "");
         if (status === "done") return { done: true, success: true, login: String(state?.account?.accountName ?? state?.account?.name ?? "") };
         if (status === "error") return { done: true, success: false, error: String(state?.error ?? "登录失败") };
@@ -1837,22 +1891,20 @@ function createDoubaoRpc() {
       }
       case "account.test": {
         const result = await post("/doubao/degrade", { id: accountId, modelId: "0" }, 18e4);
+        const ok = result?.ok === true;
         return {
-          ok: result?.ok === true,
+          ok,
           ms: Number(result?.totalMs ?? 0),
           latencyMs: Number(result?.firstMs ?? 0),
-          message: result?.ok === true ? String(result?.text ?? "").slice(0, 80) : String(result?.message ?? "失败"),
-          error: result?.ok === true ? void 0 : String(result?.message ?? "失败")
+          message: ok ? String(result?.text ?? "").slice(0, 80) : String(result?.message ?? "失败"),
+          error: ok ? void 0 : String(result?.message ?? "失败")
         };
       }
       case "account.refresh":
         await post("/doubao/refresh", { id: accountId, part: "all" }, 12e4);
         return { ok: true };
       case "account.update":
-        return post("/doubao/accounts/update", {
-          id: accountId,
-          enabled: body.patch?.enabled !== false
-        }, 2e4);
+        return post("/doubao/accounts/update", { id: accountId, enabled: body.patch?.enabled !== false }, 2e4);
       case "account.delete":
         return post("/doubao/accounts/remove", { id: accountId }, 2e4);
       case "degrade.test":
@@ -1860,199 +1912,21 @@ function createDoubaoRpc() {
       default:
         return { ok: true, unsupported: String(method) };
     }
-  }, "call");
-  call.transport = () => DOUBAO_TRANSPORT;
-  return call;
+  });
 }
 __name(createDoubaoRpc, "createDoubaoRpc");
-
-// ui/channels/qwenwork-rpc.js
-var QWENWORK_TRANSPORT = { name: "qwenwork-rest" };
-function qwenworkModelsOf2(data) {
-  if (Array.isArray(data?.modelList)) {
-    return data.modelList.filter((row) => row !== null && typeof row === "object" && typeof row.id === "string" && row.id !== "").map((row) => ({
-      id: row.id,
-      name: typeof row.name === "string" && row.name !== "" ? row.name : row.id,
-      disabled: row.disabled === true,
-      dead: row.dead === true
-    }));
-  }
-  const names = Array.isArray(data?.modelNames) ? data.modelNames : [];
-  return names.filter((name2) => typeof name2 === "string" && name2 !== "").map((name2) => ({ id: name2, name: name2, disabled: false, dead: false }));
-}
-__name(qwenworkModelsOf2, "qwenworkModelsOf");
-function createQwenWorkRpc() {
-  let qwenLoginBaseline = 0;
-  const call = /* @__PURE__ */ __name(async (method, payload, timeoutMs) => {
-    const body = payload !== null && typeof payload === "object" ? payload : {};
-    const modelId = typeof body.modelId === "string" ? body.modelId : "";
-    const accountId = typeof body.accountId === "string" ? body.accountId : "";
-    const disabled = body.disabled !== false;
-    const readStatus = timeoutMs && timeoutMs > 3e4 ? 6e4 : 3e4;
-    switch (method) {
-      case "account.list": {
-        const data = await api("/qwenwork/status", { timeout: readStatus });
-        const rows = Array.isArray(data?.accounts) ? data.accounts : [];
-        if (rows.length > 0) {
-          return { accounts: rows, activeAccountId: data?.activeAccountId ?? "" };
-        }
-        if (data?.signedIn !== true) return { accounts: [] };
-        const account = data?.account ?? null;
-        const nickname = String(account?.name ?? account?.email ?? "").trim() || "千问办公";
-        return {
-          accounts: [{ id: "qwenwork", nickname, enabled: true, active: true, expiresAt: 0, refreshable: true }]
-        };
-      }
-      case "model.list": {
-        const data = await api("/qwenwork/status", { timeout: readStatus });
-        return {
-          models: qwenworkModelsOf2(data),
-          catalogFallback: data?.catalogFallback === true,
-          lastFetchedAt: Number(data?.lastFetchedAt ?? 0)
-        };
-      }
-      case "model.refresh": {
-        let value;
-        try {
-          value = await post("/qwenwork/reload", {}, 18e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { refreshed: [] };
-          throw error;
-        }
-        const hasRefreshField = value !== null && typeof value === "object" && "refreshError" in value;
-        const reason = hasRefreshField ? typeof value.refreshError === "string" ? value.refreshError : "" : typeof value?.error === "string" ? value.error : "";
-        if (reason !== "") throw new Error(reason);
-        return { refreshed: ["qwenwork"], value };
-      }
-      case "model.setDisabled":
-        return post("/qwenwork/models/toggle", { ids: [modelId], disabled }, 3e4);
-      case "model.setAllDisabled":
-        return post("/qwenwork/models/toggle", { all: true, disabled }, 6e4);
-      case "model.clearDead":
-        return { ok: true };
-      case "credits.status": {
-        const data = await api("/qwenwork/status", { timeout: readStatus });
-        const rows = Array.isArray(data?.accounts) ? data.accounts : [];
-        return {
-          accounts: rows.map((row) => ({
-            accountId: row.id,
-            status: { todayCheckedIn: false, todayCredit: 0, lastCheckinAt: 0, lastStatus: "" }
-          }))
-        };
-      }
-      case "credits.balances": {
-        const data = await api("/qwenwork/status", { timeout: readStatus });
-        const rows = Array.isArray(data?.accounts) ? data.accounts.filter((row) => row.enabled !== false) : [];
-        if (rows.length === 0) return { accounts: [] };
-        const settled = await Promise.all(rows.map(async (row) => {
-          const nickname = row.nickname ?? "千问办公";
-          try {
-            const value = await api(`/qwenwork/quota?accountId=${encodeURIComponent(row.id)}`, { timeout: 9e4 });
-            if (value?.signedIn !== true) {
-              return { accountId: row.id, nickname, balance: null, error: String(value?.error ?? "") };
-            }
-            const quota = value?.quota ?? null;
-            const total = Number.isFinite(quota?.remaining) ? quota.remaining : Number.isFinite(quota?.left) ? quota.left : 0;
-            return {
-              accountId: row.id,
-              nickname,
-              balance: { total, unit: typeof quota?.unit === "string" && quota.unit !== "" ? quota.unit : "" }
-            };
-          } catch (error) {
-            return { accountId: row.id, nickname, balance: null, error: String(error?.message ?? error) };
-          }
-        }));
-        return { accounts: settled };
-      }
-      case "account.test": {
-        const result = await post("/qwenwork/test", accountId === "" ? {} : { accountId }, 18e4);
-        return {
-          ok: result?.ok === true,
-          ms: Number(result?.ms ?? result?.totalMs ?? 0),
-          latencyMs: Number(result?.firstMs ?? 0),
-          message: result?.ok === true ? String(result?.message ?? result?.text ?? "").slice(0, 80) : String(result?.message ?? result?.error ?? "失败")
-        };
-      }
-      case "account.refresh": {
-        try {
-          const result = await post("/qwenwork/renew", accountId === "" ? {} : { accountId }, 9e4);
-          return { ok: result?.ok === true };
-        } catch {
-          return { ok: false };
-        }
-      }
-      case "account.update": {
-        if (accountId === "") return { ok: false };
-        return post("/qwenwork/accounts/update", { accountId, patch: body.patch ?? {} }, 3e4);
-      }
-      case "account.delete":
-        if (accountId !== "") return post("/qwenwork/accounts/remove", { accountId }, 25e3);
-        return post("/qwenwork/logout", {}, 25e3);
-      case "account.use":
-        if (accountId === "") return { ok: false };
-        return post("/qwenwork/accounts/use", { accountId }, 6e4);
-      case "account.create": {
-        const before = await api("/qwenwork/status", { timeout: 15e3 }).catch(() => null);
-        qwenLoginBaseline = Array.isArray(before?.accounts) ? before.accounts.length : 0;
-        let reply;
-        try {
-          reply = await post("/qwenwork/accounts/create", {}, 3e4);
-        } catch (error) {
-          if (!isMissingRoute(error)) throw error;
-          reply = await post("/qwenwork/login", {}, 3e4);
-        }
-        const raw = typeof reply?.url === "string" ? reply.url : "";
-        let loginUrl = "";
-        if (raw !== "") {
-          try {
-            const target = new URL(raw);
-            if (["http:", "https:"].includes(target.protocol) && raw.length <= 2048) loginUrl = raw;
-          } catch {
-          }
-        }
-        return { accountId: "qwenwork-login", loginUrl };
-      }
-      case "login.poll": {
-        const data = await api("/qwenwork/status", { timeout: 15e3 });
-        const error = typeof data?.error === "string" ? data.error : "";
-        if (error !== "") return { done: true, success: false, error };
-        if (data?.signedIn === true) {
-          const rows = Array.isArray(data?.accounts) ? data.accounts : [];
-          if (rows.length > qwenLoginBaseline) {
-            const fresh = rows[rows.length - 1];
-            const login2 = String(fresh?.nickname ?? fresh?.email ?? "").trim() || "千问办公";
-            return { done: true, success: true, login: login2 };
-          }
-          if (qwenLoginBaseline > 0) return { done: false };
-          const account = data?.account ?? null;
-          const login = String(account?.email ?? account?.name ?? "").trim() || "千问办公";
-          return { done: true, success: true, login };
-        }
-        return { done: false };
-      }
-      case "degrade.test":
-        return post("/qwenwork/degrade", { modelId }, 24e4);
-      default:
-        return { ok: true, unsupported: String(method) };
-    }
-  }, "call");
-  call.transport = () => QWENWORK_TRANSPORT;
-  return call;
-}
-__name(createQwenWorkRpc, "createQwenWorkRpc");
 
 // ui/channels/deveco-rpc.js
 var DEVECO_TRANSPORT = { name: "deveco-rest" };
 function createDevecoRpc() {
   let loginBaseline = 0;
-  const call = /* @__PURE__ */ __name(async (method, payload, timeoutMs) => {
-    const body = payload !== null && typeof payload === "object" ? payload : {};
-    const modelId = typeof body.modelId === "string" ? body.modelId : "";
-    const disabled = body.disabled !== false;
-    const readStatus = timeoutMs && timeoutMs > 3e4 ? 6e4 : 3e4;
+  return wrapRpc(DEVECO_TRANSPORT, async (method, payload, timeoutMs) => {
+    const { modelId, disabled } = parsePayload(payload);
+    const readStatus = statusTimeout(timeoutMs);
+    const load = /* @__PURE__ */ __name((timeout = readStatus) => api("/deveco/status", { timeout }), "load");
     switch (method) {
       case "account.list": {
-        const data = await api("/deveco/status", { timeout: readStatus });
+        const data = await load();
         const rows = Array.isArray(data?.accounts) ? data.accounts : [];
         return {
           accounts: rows.map((row) => ({
@@ -2069,80 +1943,58 @@ function createDevecoRpc() {
         };
       }
       case "model.list": {
-        const data = await api("/deveco/status", { timeout: readStatus });
+        const data = await load();
         if (data?.signedIn !== true) return { models: [], catalogFallback: false, lastFetchedAt: 0 };
         const rows = Array.isArray(data?.models) ? data.models : [];
         return {
-          models: rows.map((row) => ({
-            id: row.id,
-            name: row.name || row.id,
-            disabled: row.disabled === true,
-            dead: false,
-            isFree: true
-          })),
+          models: rows.map((row) => ({ id: row.id, name: row.name || row.id, disabled: row.disabled === true, dead: false, isFree: true })),
           catalogFallback: data?.catalogSource !== "remote",
           lastFetchedAt: Number(data?.catalogFetchedAt ?? 0)
         };
       }
       case "model.refresh": {
-        let value;
-        try {
-          value = await post("/deveco/refresh", {}, 6e4);
-        } catch (error) {
-          if (isMissingRoute(error)) return { refreshed: [] };
-          throw error;
-        }
+        const value = await callOrMissing(() => post("/deveco/refresh", {}, 6e4), null);
+        if (value === null) return { refreshed: [] };
         if (value?.ok === false) throw new Error(String(value?.error ?? "刷新失败"));
         return { refreshed: ["deveco"], value };
       }
       case "model.setDisabled":
         return post("/deveco/models/toggle", { ids: [modelId], disabled }, 3e4);
       case "model.setAllDisabled": {
-        const data = await api("/deveco/status", { timeout: readStatus });
+        const data = await load();
         const ids = (Array.isArray(data?.models) ? data.models : []).map((row) => row.id).filter(Boolean);
         return post("/deveco/models/toggle", { ids, disabled }, 6e4);
       }
       case "model.clearDead":
+      case "account.update":
+      case "account.use":
         return { ok: true };
       case "credits.status":
       case "credits.balances":
         return { accounts: [] };
       case "account.test": {
-        let value;
         try {
-          value = await post("/deveco/refresh", {}, 6e4);
+          const value = await post("/deveco/refresh", {}, 6e4);
+          return value?.ok === true ? { ok: true, ms: 0, message: `目录已刷新（${Number(value.count ?? 0)} 个模型）` } : { ok: false, ms: 0, message: String(value?.error ?? "刷新失败") };
         } catch (error) {
           return { ok: false, ms: 0, message: String(error?.message ?? error).slice(0, 120) };
         }
-        return value?.ok === true ? { ok: true, ms: 0, message: `目录已刷新（${Number(value.count ?? 0)} 个模型）` } : { ok: false, ms: 0, message: String(value?.error ?? "刷新失败") };
       }
-      case "account.refresh":
+      case "account.refresh": {
         try {
           const value = await post("/deveco/refresh", {}, 6e4);
           return { ok: value?.ok === true, message: String(value?.error ?? "") };
         } catch (error) {
           return { ok: false, message: String(error?.message ?? error).slice(0, 120) };
         }
-      case "account.update":
-        return { ok: true };
+      }
       case "account.delete":
         return post("/deveco/logout", {}, 25e3);
-      case "account.use":
-        return { ok: true };
       case "account.create": {
-        const before = await api("/deveco/status", { timeout: 15e3 }).catch(() => null);
+        const before = await load(15e3).catch(() => null);
         loginBaseline = Array.isArray(before?.accounts) ? before.accounts.length : 0;
         const reply = await post("/deveco/login", {}, 3e4);
-        const raw = typeof reply?.url === "string" ? reply.url : "";
-        let loginUrl = "";
-        if (raw !== "") {
-          try {
-            const target = new URL(raw);
-            if (["http:", "https:"].includes(target.protocol) && raw.length <= 2048) loginUrl = raw;
-          } catch {
-          }
-        }
-        return { accountId: "deveco-login", loginUrl };
+        return { accountId: "deveco-login", loginUrl: validateLoginUrl(reply?.url) };
       }
       case "login.cancel":
         try {
@@ -2151,25 +2003,19 @@ function createDevecoRpc() {
           return { pending: false, cancelled: false };
         }
       case "login.poll": {
-        const data = await api("/deveco/status", { timeout: 2e4 });
+        const data = await load(2e4);
         const state = data?.login ?? null;
-        if (state !== null && state.pending === true) return { done: false };
-        if (state !== null && typeof state.error === "string" && state.error !== "") {
-          return { done: true, success: false, error: state.error };
-        }
+        if (state?.pending === true) return { done: false };
+        if (typeof state?.error === "string" && state.error !== "") return { done: true, success: false, error: state.error };
         if (data?.signedIn !== true) return { done: false };
         const rows = Array.isArray(data?.accounts) ? data.accounts : [];
-        if (rows.length === 0) return { done: false };
-        if (loginBaseline > 0 && rows.length <= loginBaseline && state?.ok !== true) return { done: false };
-        const name2 = String(rows[rows.length - 1]?.nickname ?? "").trim() || "DevEco Code";
-        return { done: true, success: true, login: name2 };
+        if (rows.length === 0 || loginBaseline > 0 && rows.length <= loginBaseline && state?.ok !== true) return { done: false };
+        return { done: true, success: true, login: String(rows[rows.length - 1]?.nickname ?? "").trim() || "DevEco Code" };
       }
       default:
         return { ok: true, unsupported: String(method) };
     }
-  }, "call");
-  call.transport = () => DEVECO_TRANSPORT;
-  return call;
+  });
 }
 __name(createDevecoRpc, "createDevecoRpc");
 
@@ -2188,10 +2034,7 @@ function expiryText(entry, t) {
 __name(expiryText, "expiryText");
 function authExpiryBadge(entry, t) {
   if (entry?.needsRelogin === true || entry?.dead === true) {
-    return h("span", {
-      className: "ofm_tagpill authdanger",
-      title: t("chan.auth.needsRelogin")
-    }, t("chan.auth.needsRelogin"));
+    return h("span", { className: "ofm_tagpill authdanger", title: t("chan.auth.needsRelogin") }, t("chan.auth.needsRelogin"));
   }
   const days = entry?.authDaysLeft;
   if (!Number.isFinite(days)) return null;
@@ -2203,6 +2046,19 @@ function authExpiryBadge(entry, t) {
   return h("span", { className: cls, title: t("chan.auth.hint") }, text);
 }
 __name(authExpiryBadge, "authExpiryBadge");
+var DialogModal = /* @__PURE__ */ __name(({ label, body, foot }) => h(
+  "div",
+  { className: "ofm_scrim" },
+  h(
+    "div",
+    { className: "ofm_modal", role: "dialog", "aria-modal": "true", "aria-label": label },
+    h("div", { className: "ofm_modalhead" }, label),
+    h("div", { className: "ofm_modalbody" }, body),
+    h("div", { className: "ofm_modalfoot" }, foot)
+  )
+), "DialogModal");
+var Chevron = /* @__PURE__ */ __name(() => h("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" }, h("path", { d: "M3 1.5l6 4.5-6 4.5z" })), "Chevron");
+var btn = /* @__PURE__ */ __name((cls, props, label) => h("button", { type: "button", className: cls, ...props }, label), "btn");
 function ChannelCard(props) {
   const { channel, status, rpc, t, onError, onChanged, onRemove, autoLogin = false, onAutoSettled } = props;
   const [open, setOpen] = useState("accounts");
@@ -2377,10 +2233,7 @@ function ChannelCard(props) {
       }
       const value = await rpc("model.list", { provider: channel.id });
       setModels(value?.models ?? []);
-      setModelMeta({
-        catalogFallback: value?.catalogFallback === true,
-        lastFetchedAt: Number(value?.lastFetchedAt ?? 0)
-      });
+      setModelMeta({ catalogFallback: value?.catalogFallback === true, lastFetchedAt: Number(value?.lastFetchedAt ?? 0) });
     } catch (error) {
       setModels(null);
       onError(channel, error);
@@ -2453,7 +2306,7 @@ function ChannelCard(props) {
   }, [channel.id, loadBalances]);
   const balanceOf = /* @__PURE__ */ __name((accountId) => {
     const row = (balances ?? []).find((entry) => entry.accountId === accountId);
-    return row?.balance === null || row?.balance === void 0 ? null : row.balance;
+    return row?.balance ?? null;
   }, "balanceOf");
   const balancesTotal = (balances ?? []).reduce((sum, row) => sum + (Number.isFinite(row.balance?.total) ? row.balance.total : 0), 0);
   const balancesKnown = (balances ?? []).some((row) => Number.isFinite(row.balance?.total));
@@ -2477,15 +2330,14 @@ function ChannelCard(props) {
     return () => clearTimeout(timer);
   }, [loadModels]);
   useEffect(() => {
-    if (open !== "accounts") return;
-    if (accounts !== void 0) return;
+    if (open !== "accounts" || accounts !== void 0) return;
     void loadAccounts();
     void loadCredits();
   }, [open, accounts, loadAccounts, loadCredits]);
   const autoClosed = useRef(false);
   useEffect(() => {
     if (autoClosed.current) return;
-    if (!status || !status.accounts || typeof status.accounts.total !== "number") return;
+    if (!status?.accounts || typeof status.accounts.total !== "number") return;
     if (!Array.isArray(catalogue) || accountsCount !== 0) return;
     if (!catalogue.some((row) => row?.disabled !== true)) {
       autoClosed.current = true;
@@ -2534,7 +2386,7 @@ function ChannelCard(props) {
   }, [channel.id]);
   useEffect(() => {
     const attempt = loginAttempt.current;
-    if (!attempt || sameChannelTransport2(attempt.transport, channelTransport2(rpc))) return;
+    if (!attempt || sameChannelTransport(attempt.transport, channelTransport(rpc))) return;
     attempt.cancelled = true;
     closeLoginPopup(attempt.popup);
     loginAttempt.current = null;
@@ -2566,8 +2418,8 @@ function ChannelCard(props) {
       return;
     }
     if (loginAttempt.current && !loginAttempt.current.cancelled) return;
-    const attempt = { popup: null, cancelled: false, transport: channelTransport2(rpc) };
-    const current = /* @__PURE__ */ __name(() => !attempt.cancelled && sameChannelTransport2(attempt.transport, channelTransport2(rpc)), "current");
+    const attempt = { popup: null, cancelled: false, transport: channelTransport(rpc) };
+    const current = /* @__PURE__ */ __name(() => !attempt.cancelled && sameChannelTransport(attempt.transport, channelTransport(rpc)), "current");
     loginAttempt.current = attempt;
     setBusy("add");
     setNotice("");
@@ -2648,22 +2500,22 @@ function ChannelCard(props) {
     Promise.resolve().then(() => startLogin()).catch(() => {
     }).finally(() => {
       autoRunning.current = false;
-      setAutoTick((value) => value + 1);
+      setAutoTick((v) => v + 1);
     });
   }, [autoLogin]);
   useEffect(() => {
     if (autoRan.current !== true || autoSettled.current || typeof onAutoSettled !== "function") return;
-    if (login !== null) return;
-    if (autoRunning.current || busy === "add") return;
+    if (login !== null || autoRunning.current || busy === "add") return;
     if ((status?.accounts?.enabled ?? 0) > 0) {
       autoSettled.current = true;
       onAutoSettled();
       return;
     }
     const timer = setTimeout(() => {
-      if (autoSettled.current) return;
-      autoSettled.current = true;
-      onAutoSettled();
+      if (!autoSettled.current) {
+        autoSettled.current = true;
+        onAutoSettled();
+      }
     }, 1200);
     return () => clearTimeout(timer);
   }, [login, busy, status, autoTick, onAutoSettled]);
@@ -2704,7 +2556,7 @@ function ChannelCard(props) {
       clearInterval(timer);
     };
   }, [login, rpc, channel.id, t, onChanged, loadAccounts, loadCredits, loadBalances]);
-  const accountAction = /* @__PURE__ */ __name(async (key, accountId, fn) => {
+  const accountAction = /* @__PURE__ */ __name(async (key, fn) => {
     setBusy(key);
     setNotice("");
     try {
@@ -2715,12 +2567,12 @@ function ChannelCard(props) {
       setBusy("");
     }
   }, "accountAction");
-  const setAllModels = /* @__PURE__ */ __name(async (disabled) => {
+  const setAllModels = /* @__PURE__ */ __name(async (disabled2) => {
     if (busy !== "" || modelBatchPending.current || !rpc || !models?.length) return;
     modelBatchPending.current = true;
     try {
-      await accountAction(disabled ? "models:hide" : "models:show", "", async () => {
-        await rpc("model.setAllDisabled", { provider: channel.id, disabled });
+      await accountAction(disabled2 ? "models:hide" : "models:show", async () => {
+        await rpc("model.setAllDisabled", { provider: channel.id, disabled: disabled2 });
         await loadModels();
         onChanged();
       });
@@ -2731,7 +2583,7 @@ function ChannelCard(props) {
   const removeAccount = /* @__PURE__ */ __name(async (accountId) => {
     const entry = (accounts ?? []).find((row) => row.id === accountId);
     if (typeof window !== "undefined" && typeof window.confirm === "function" && !window.confirm(t("chan.confirm.delete").replace("{name}", entry?.nickname ?? accountId))) return;
-    await accountAction("del:" + accountId, accountId, async () => {
+    await accountAction("del:" + accountId, async () => {
       await rpc("account.delete", { accountId });
       onChanged();
       await loadAccounts();
@@ -2746,17 +2598,14 @@ function ChannelCard(props) {
     try {
       const value = await rpc("credits.claimAll", { provider: channel.id }, 18e4);
       const summary = value?.summary ?? value;
-      const claimed = Number(summary?.claimed ?? 0);
-      const credit = Number(summary?.totalCredit ?? 0);
-      const failed = (value?.results ?? []).filter((row) => row.outcome?.kind === "failed");
-      const ineligible = (value?.results ?? []).filter((row) => row.outcome?.kind === "ineligible");
-      const successText = t("chan.claim.result").replace("{count}", String(claimed)).replace("{credit}", String(credit));
-      const failureText = t("chan.claim.failed").replace("{reason}", failed.map((row) => row.outcome.message).join("；"));
-      const ineligibleText = t("chan.claim.ineligible").replace("{count}", String(ineligible.length)).replace("{reason}", ineligible[0]?.outcome?.message ?? "");
+      const claimed = Number(summary?.claimed ?? 0), credit = Number(summary?.totalCredit ?? 0);
+      const results = value?.results ?? [];
+      const failed = results.filter((row) => row.outcome?.kind === "failed");
+      const ineligible = results.filter((row) => row.outcome?.kind === "ineligible");
       const parts = [];
-      if (claimed > 0) parts.push(successText);
-      if (failed.length > 0) parts.push(failureText);
-      if (ineligible.length > 0) parts.push(ineligibleText);
+      if (claimed > 0) parts.push(t("chan.claim.result").replace("{count}", String(claimed)).replace("{credit}", String(credit)));
+      if (failed.length > 0) parts.push(t("chan.claim.failed").replace("{reason}", failed.map((row) => row.outcome.message).join("；")));
+      if (ineligible.length > 0) parts.push(t("chan.claim.ineligible").replace("{count}", String(ineligible.length)).replace("{reason}", ineligible[0]?.outcome?.message ?? ""));
       setNotice(parts.length > 0 ? parts.join("；") : t("chan.claim.none"));
       void loadCredits();
       void loadBalances(true);
@@ -2768,6 +2617,27 @@ function ChannelCard(props) {
     }
   }, "claim");
   const creditFor = /* @__PURE__ */ __name((accountId) => (credits ?? []).find((row) => row.accountId === accountId)?.status ?? null, "creditFor");
+  const disabled = busy !== "" || !rpc;
+  const desktopImportBtn = /* @__PURE__ */ __name((busyKey, rpcMethod, i18nPrefix) => btn("ofm_btn", {
+    disabled,
+    "aria-busy": busy === busyKey ? "true" : void 0,
+    title: t(`${i18nPrefix}.import`),
+    onClick: /* @__PURE__ */ __name(() => accountAction(busyKey, async () => {
+      const value = await rpc(rpcMethod, {}, 3e4);
+      const added = Number(value?.added ?? 0), updated = Number(value?.updated ?? 0);
+      setNotice(added + updated > 0 ? t(`${i18nPrefix}.done`).replace("{added}", String(added)).replace("{updated}", String(updated)) : t(`${i18nPrefix}.none`));
+      if (added + updated > 0) {
+        onChanged();
+        await loadAccounts();
+        await loadModels();
+        void loadBalances(true);
+      }
+    }), "onClick")
+  }, busy === busyKey ? "…" : t(`${i18nPrefix}.import`)), "desktopImportBtn");
+  const foldToggle = /* @__PURE__ */ __name((fold, count) => btn("ofm_foldtoggle", {
+    "data-open": open === fold ? "true" : "false",
+    onClick: /* @__PURE__ */ __name(() => void toggle(fold), "onClick")
+  }, h(Fragment, null, h(Chevron), t(`chan.fold.${fold}`), count === void 0 ? null : ` (${count})`)), "foldToggle");
   const card = h(
     "article",
     {
@@ -2778,25 +2648,9 @@ function ChannelCard(props) {
     h(
       "div",
       { className: "ofm_chanhead" },
-      h(
-        "span",
-        { className: "ofm_chanid" },
-        h("b", null, channel.name),
-        h("span", null, channel.org)
-      ),
-      h(
-        "span",
-        { className: "ofm_chanstate" },
-        h("span", { className: `ofm_dot ${connected ? "ok" : closedByAccounts ? "err" : ""}` }),
-        stateText
-      ),
-      typeof onRemove === "function" ? h("button", {
-        type: "button",
-        className: "ofm_chanclose",
-        title: t("chan.hide"),
-        "aria-label": t("chan.hide"),
-        onClick: /* @__PURE__ */ __name(() => onRemove(channel), "onClick")
-      }, "×") : null
+      h("span", { className: "ofm_chanid" }, h("b", null, channel.name), h("span", null, channel.org)),
+      h("span", { className: "ofm_chanstate" }, h("span", { className: `ofm_dot ${connected ? "ok" : closedByAccounts ? "err" : ""}` }), stateText),
+      typeof onRemove === "function" ? btn("ofm_chanclose", { title: t("chan.hide"), "aria-label": t("chan.hide"), onClick: /* @__PURE__ */ __name(() => onRemove(channel), "onClick") }, "×") : null
     ),
     h(
       "div",
@@ -2813,49 +2667,13 @@ function ChannelCard(props) {
     h(
       "div",
       { className: "ofm_chanacts" },
-      channel.id === "trae" ? h("button", {
-        type: "button",
-        className: "ofm_btn",
-        disabled: busy !== "" || !rpc,
-        "aria-busy": busy === "traeDesktopImport" ? "true" : void 0,
-        title: t("chan.trae.desktop.import"),
-        onClick: /* @__PURE__ */ __name(() => accountAction("traeDesktopImport", "", async () => {
-          const value = await rpc("trae.desktop.import", {}, 3e4);
-          const added = Number(value?.added ?? 0), updated = Number(value?.updated ?? 0);
-          setNotice(added + updated > 0 ? t("chan.trae.desktop.done").replace("{added}", String(added)).replace("{updated}", String(updated)) : t("chan.trae.desktop.none"));
-          if (added + updated > 0) {
-            onChanged();
-            await loadAccounts();
-            await loadModels();
-            void loadBalances(true);
-          }
-        }), "onClick")
-      }, busy === "traeDesktopImport" ? "…" : t("chan.trae.desktop.import")) : null,
-      channel.id === "workbuddy" ? h("button", {
-        type: "button",
-        className: "ofm_btn",
-        disabled: busy !== "" || !rpc,
-        "aria-busy": busy === "wbDesktopImport" ? "true" : void 0,
-        title: t("chan.wb.desktop.import"),
-        onClick: /* @__PURE__ */ __name(() => accountAction("wbDesktopImport", "", async () => {
-          const value = await rpc("workbuddy.desktop.import", {}, 3e4);
-          const added = Number(value?.added ?? 0), updated = Number(value?.updated ?? 0);
-          setNotice(added + updated > 0 ? t("chan.wb.desktop.done").replace("{added}", String(added)).replace("{updated}", String(updated)) : t("chan.wb.desktop.none"));
-          if (added + updated > 0) {
-            onChanged();
-            await loadAccounts();
-            await loadModels();
-            void loadBalances(true);
-          }
-        }), "onClick")
-      }, busy === "wbDesktopImport" ? "…" : t("chan.wb.desktop.import")) : null,
-      h("button", { type: "button", className: "ofm_btn", disabled: busy !== "" || !rpc, "aria-busy": busy === "add" ? "true" : void 0, onClick: startLogin }, busy === "add" ? "…" : t("chan.act.add")),
-      accountsCount > 0 ? h("button", {
-        type: "button",
-        className: "ofm_btn ghost",
-        disabled: busy !== "" || !rpc,
+      channel.id === "trae" ? desktopImportBtn("traeDesktopImport", "trae.desktop.import", "chan.trae.desktop") : null,
+      channel.id === "workbuddy" ? desktopImportBtn("wbDesktopImport", "workbuddy.desktop.import", "chan.wb.desktop") : null,
+      btn("ofm_btn", { disabled, "aria-busy": busy === "add" ? "true" : void 0, onClick: startLogin }, busy === "add" ? "…" : t("chan.act.add")),
+      accountsCount > 0 ? btn("ofm_btn ghost", {
+        disabled,
         "aria-busy": busy === "refreshAll" ? "true" : void 0,
-        onClick: /* @__PURE__ */ __name(() => accountAction("refreshAll", "", async () => {
+        onClick: /* @__PURE__ */ __name(() => accountAction("refreshAll", async () => {
           for (const row of accounts ?? await rpc("account.list", { provider: channel.id }).then((v) => v?.accounts ?? [])) {
             try {
               await rpc("account.refresh", { accountId: row.id }, 9e4);
@@ -2868,17 +2686,13 @@ function ChannelCard(props) {
           void loadBalances(true);
         }), "onClick")
       }, busy === "refreshAll" ? "…" : t("chan.act.refresh")) : null,
-      creditCapability ? h("button", {
-        type: "button",
-        className: "ofm_btn ghost",
-        disabled: balanceLoading || busy !== "" || !rpc,
+      creditCapability ? btn("ofm_btn ghost", {
+        disabled: balanceLoading || disabled,
         "aria-busy": balanceLoading ? "true" : void 0,
         onClick: /* @__PURE__ */ __name(() => void loadBalances(true), "onClick")
       }, balanceLoading ? t("chan.credits.loading") : t("chan.credits.refresh")) : null,
-      h("button", {
-        type: "button",
-        className: "ofm_btn ghost",
-        disabled: busy !== "" || !rpc,
+      btn("ofm_btn ghost", {
+        disabled,
         "aria-busy": busy === "refreshModels" ? "true" : void 0,
         onClick: /* @__PURE__ */ __name(async () => {
           setBusy("refreshModels");
@@ -2894,45 +2708,29 @@ function ChannelCard(props) {
           }
         }, "onClick")
       }, busy === "refreshModels" ? "…" : t("chan.models.refresh")),
-      creditCapability?.claim ? h("button", {
-        type: "button",
-        className: "ofm_btn ghost",
-        disabled: busy !== "" || !rpc,
+      creditCapability?.claim ? btn("ofm_btn ghost", {
+        disabled,
         "aria-busy": busy === "claim" ? "true" : void 0,
         onClick: claim
       }, busy === "claim" ? "…" : t("chan.act.claim")) : null,
-      h(
-        "button",
-        { type: "button", className: "ofm_foldtoggle", "data-open": open === "accounts" ? "true" : "false", onClick: /* @__PURE__ */ __name(() => void toggle("accounts"), "onClick") },
-        h("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" }, h("path", { d: "M3 1.5l6 4.5-6 4.5z" })),
-        t("chan.fold.accounts"),
-        accounts === void 0 ? null : ` (${accounts.length})`
-      ),
-      h(
-        "button",
-        { type: "button", className: "ofm_foldtoggle", "data-open": open === "models" ? "true" : "false", onClick: /* @__PURE__ */ __name(() => void toggle("models"), "onClick") },
-        h("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" }, h("path", { d: "M3 1.5l6 4.5-6 4.5z" })),
-        t("chan.fold.models"),
-        models === void 0 ? null : ` (${models.length})`
-      )
+      foldToggle("accounts", accounts?.length),
+      foldToggle("models", models?.length)
     ),
     channel.id === "meoo-web" ? h(
       "div",
       { className: "ofm_apikey" },
-      h(
-        "button",
-        {
-          type: "button",
-          className: "ofm_apikeyhead ofm_foldtoggle",
-          "data-open": apiKeyOpen ? "true" : "false",
-          "aria-expanded": apiKeyOpen ? "true" : "false",
-          onClick: /* @__PURE__ */ __name(() => setApiKeyOpen((value) => value !== true), "onClick")
-        },
-        h("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" }, h("path", { d: "M3 1.5l6 4.5-6 4.5z" })),
+      btn("ofm_apikeyhead ofm_foldtoggle", {
+        "data-open": apiKeyOpen ? "true" : "false",
+        "aria-expanded": apiKeyOpen ? "true" : "false",
+        onClick: /* @__PURE__ */ __name(() => setApiKeyOpen((value) => value !== true), "onClick")
+      }, h(
+        Fragment,
+        null,
+        h(Chevron),
         h("b", null, t("chan.meooweb.apikey.title")),
         h("span", { className: `ofm_dot ${apiKeyState?.has === true ? "ok" : ""}` }),
         h("span", null, apiKeyState === void 0 ? "…" : apiKeyState?.has === true ? t("chan.meooweb.apikey.on").replace("{prefix}", String(apiKeyState?.prefix ?? "")) : t("chan.meooweb.apikey.off"))
-      ),
+      )),
       apiKeyOpen ? h(
         "div",
         { className: "ofm_apikeybox" },
@@ -2950,18 +2748,14 @@ function ChannelCard(props) {
             "aria-label": t("chan.meooweb.apikey.placeholder"),
             onChange: /* @__PURE__ */ __name((event) => setApiKeyText(String(event.target.value ?? "")), "onChange")
           }),
-          h("button", {
-            type: "button",
-            className: "ofm_btn",
+          btn("ofm_btn", {
             disabled: apiKeyBusy !== "" || apiKeyText.trim() === "",
             "aria-busy": apiKeyBusy === "apikey.set" ? "true" : void 0,
             onClick: /* @__PURE__ */ __name(() => {
               void runApiKeyAction("apikey.set", { apiKey: apiKeyText.trim() });
             }, "onClick")
           }, apiKeyBusy === "apikey.set" ? "…" : t("chan.meooweb.apikey.save")),
-          h("button", {
-            type: "button",
-            className: "ofm_btn ghost",
+          btn("ofm_btn ghost", {
             disabled: apiKeyBusy !== "" || !rpc,
             "aria-busy": apiKeyBusy === "apikey.auto" ? "true" : void 0,
             title: t("chan.meooweb.apikey.autoHint"),
@@ -2969,9 +2763,7 @@ function ChannelCard(props) {
               void runApiKeyAction("apikey.auto");
             }, "onClick")
           }, apiKeyBusy === "apikey.auto" ? "…" : t("chan.meooweb.apikey.auto")),
-          apiKeyState?.has === true ? h("button", {
-            type: "button",
-            className: "ofm_btn ghost",
+          apiKeyState?.has === true ? btn("ofm_btn ghost", {
             disabled: apiKeyBusy !== "" || !rpc,
             onClick: /* @__PURE__ */ __name(() => {
               void runApiKeyAction("apikey.clear");
@@ -2996,15 +2788,7 @@ function ChannelCard(props) {
     }) : null,
     typeof channel.noteKey === "string" ? h("p", { className: "ofm_note ofm_channote" }, t(channel.noteKey)) : null,
     notice !== "" ? h("p", { className: "ofm_note" }, notice) : null,
-    balanceError !== "" ? h(
-      "p",
-      { className: "ofm_balanceerror", role: "alert" },
-      t("chan.credits.failed").replace("{reason}", balanceError)
-    ) : balanceFailures > 0 ? h(
-      "p",
-      { className: "ofm_balanceerror", role: "status" },
-      t("chan.credits.partial").replace("{count}", String(balanceFailures))
-    ) : null,
+    balanceError !== "" ? h("p", { className: "ofm_balanceerror", role: "alert" }, t("chan.credits.failed").replace("{reason}", balanceError)) : balanceFailures > 0 ? h("p", { className: "ofm_balanceerror", role: "status" }, t("chan.credits.partial").replace("{count}", String(balanceFailures))) : null,
     open === "accounts" ? h(
       "div",
       { className: "ofm_chanfold" },
@@ -3012,16 +2796,21 @@ function ChannelCard(props) {
         const credit = creditFor(row.id);
         const pending = row.refreshable !== true && !Number.isFinite(row.expiresAt);
         const multi = row.active !== void 0;
+        const balance = balanceOf(row.id);
+        const result = creditCapability ? (balances ?? []).find((entry) => entry.accountId === row.id) : null;
+        const balanceNode = !creditCapability ? null : balanceLoading ? h("span", { className: "ofm_note" }, t("chan.credits.loading")) : balance === null || !Number.isFinite(balance.total) ? h("span", { className: "ofm_balanceerror" }, balanceError ? t("chan.credits.failed").replace("{reason}", balanceError) : result?.error || t("chan.credits.unavailable")) : h(
+          "span",
+          { className: "ofm_creditbadge strong", title: balanceLabel },
+          `${balanceLabel} ${creditCapability.quota ? (balance.packages ?? []).map((pkg) => `${pkg.name} ${pkg.remaining}%`).join(" · ") || "—" : kilo(balance.total)}`
+        );
         return h(
           "div",
           { className: "ofm_acct" + (pending ? " pending" : "") + (multi && row.active ? " current" : ""), key: row.id },
           h("span", { className: "ofm_acctname", title: row.nickname ?? row.id }, row.nickname ?? row.id),
           multi && row.active === true ? h("span", { className: "ofm_creditbadge current" }, t("chan.act.inuse")) : null,
-          multi && row.active !== true && row.enabled !== false ? h("button", {
-            type: "button",
-            className: "ofm_minibtn",
-            disabled: busy !== "" || !rpc,
-            onClick: /* @__PURE__ */ __name(() => accountAction("use:" + row.id, row.id, async () => {
+          multi && row.active !== true && row.enabled !== false ? btn("ofm_minibtn", {
+            disabled,
+            onClick: /* @__PURE__ */ __name(() => accountAction("use:" + row.id, async () => {
               await rpc("account.use", { accountId: row.id });
               onChanged();
               await loadAccounts();
@@ -3030,45 +2819,20 @@ function ChannelCard(props) {
           }, t("chan.act.use")) : null,
           h("span", { className: "ofm_acctmeta" }, row.enabled === false ? t("chan.disabled") : t("chan.enabled"), " · ", expiryText(row, t)),
           authExpiryBadge(row, t),
-          // 只有授权类失败才会被标死，断网、超时、5xx 都不算。
-          row.dead === true ? h("span", {
-            className: "ofm_tagpill dead",
-            title: typeof row.deadReason === "string" ? row.deadReason : ""
-          }, t("chan.acct.dead")) : null,
+          row.dead === true ? h("span", { className: "ofm_tagpill dead", title: typeof row.deadReason === "string" ? row.deadReason : "" }, t("chan.acct.dead")) : null,
           credit?.todayCheckedIn === true ? h(
             "span",
             { className: "ofm_creditbadge" },
             Number.isFinite(credit.todayCredit) && credit.todayCredit > 0 ? t("chan.credit.today").replace("{credit}", String(credit.todayCredit)) : t("chan.credit.todayPlain")
           ) : null,
-          credit?.ineligible === true ? h("span", {
-            className: "ofm_tagpill",
-            title: typeof credit.message === "string" ? credit.message : ""
-          }, t("chan.credit.ineligible")) : null,
-          (() => {
-            const balance = balanceOf(row.id);
-            if (!creditCapability) return null;
-            if (balanceLoading) return h("span", { className: "ofm_note" }, t("chan.credits.loading"));
-            const result = (balances ?? []).find((entry) => entry.accountId === row.id);
-            if (balance === null || !Number.isFinite(balance.total)) return h(
-              "span",
-              { className: "ofm_balanceerror" },
-              balanceError ? t("chan.credits.failed").replace("{reason}", balanceError) : result?.error || t("chan.credits.unavailable")
-            );
-            const reading = creditCapability.quota ? (balance.packages ?? []).map((pkg) => `${pkg.name} ${pkg.remaining}%`).join(" · ") || "—" : kilo(balance.total);
-            return h(
-              "span",
-              { className: "ofm_creditbadge strong", title: balanceLabel },
-              `${balanceLabel} ${reading}`
-            );
-          })(),
+          credit?.ineligible === true ? h("span", { className: "ofm_tagpill", title: typeof credit.message === "string" ? credit.message : "" }, t("chan.credit.ineligible")) : null,
+          balanceNode,
           h(
             "span",
             { className: "ofm_acctacts" },
-            row.dead === true ? h("button", {
-              type: "button",
-              className: "ofm_minibtn",
-              disabled: busy !== "" || !rpc,
-              onClick: /* @__PURE__ */ __name(() => accountAction("relogin:" + row.id, row.id, async () => {
+            row.dead === true ? btn("ofm_minibtn", {
+              disabled,
+              onClick: /* @__PURE__ */ __name(() => accountAction("relogin:" + row.id, async () => {
                 setNotice(t("chan.login.window"));
                 const value = await rpc("login.window", { accountId: row.id, clear: true }, 36e4);
                 if (value?.ok !== true) throw new Error(String(value?.error ?? "登录窗没完成"));
@@ -3078,43 +2842,31 @@ function ChannelCard(props) {
                 void loadCredits();
               }), "onClick")
             }, t("chan.acct.relogin")) : null,
-            h("button", {
-              type: "button",
-              className: "ofm_minibtn",
-              disabled: busy !== "" || !rpc,
-              onClick: /* @__PURE__ */ __name(() => accountAction("test:" + row.id, row.id, async () => {
+            btn("ofm_minibtn", {
+              disabled,
+              onClick: /* @__PURE__ */ __name(() => accountAction("test:" + row.id, async () => {
                 const value = await rpc("account.test", { accountId: row.id }, 9e4);
-                const reason = value?.message ?? value?.error ?? "";
-                setNotice(value?.ok === false ? t("chan.test.failed").replace("{reason}", reason) : t("chan.test.ok").replace("{ms}", String(value?.ms ?? value?.latencyMs ?? "—")));
+                setNotice(value?.ok === false ? t("chan.test.failed").replace("{reason}", value?.message ?? value?.error ?? "") : t("chan.test.ok").replace("{ms}", String(value?.ms ?? value?.latencyMs ?? "—")));
               }), "onClick")
             }, t("chan.act.test")),
-            h("button", {
-              type: "button",
-              className: "ofm_minibtn",
-              disabled: busy !== "" || !rpc,
-              onClick: /* @__PURE__ */ __name(() => accountAction("refresh:" + row.id, row.id, async () => {
+            btn("ofm_minibtn", {
+              disabled,
+              onClick: /* @__PURE__ */ __name(() => accountAction("refresh:" + row.id, async () => {
                 await rpc("account.refresh", { accountId: row.id }, 9e4);
                 onChanged();
                 await loadAccounts();
                 void loadBalances(true);
               }), "onClick")
             }, t("chan.act.refresh")),
-            h("button", {
-              type: "button",
-              className: "ofm_minibtn",
-              disabled: busy !== "" || !rpc,
-              onClick: /* @__PURE__ */ __name(() => accountAction("toggle:" + row.id, row.id, async () => {
+            btn("ofm_minibtn", {
+              disabled,
+              onClick: /* @__PURE__ */ __name(() => accountAction("toggle:" + row.id, async () => {
                 await rpc("account.update", { accountId: row.id, patch: { enabled: row.enabled === false } });
                 onChanged();
                 await loadAccounts();
               }), "onClick")
             }, row.enabled === false ? t("chan.act.enable") : t("chan.act.disable")),
-            h("button", {
-              type: "button",
-              className: "ofm_minibtn danger",
-              disabled: busy !== "" || !rpc,
-              onClick: /* @__PURE__ */ __name(() => void removeAccount(row.id), "onClick")
-            }, t("chan.act.delete"))
+            btn("ofm_minibtn danger", { disabled, onClick: /* @__PURE__ */ __name(() => void removeAccount(row.id), "onClick") }, t("chan.act.delete"))
           )
         );
       }))
@@ -3131,15 +2883,13 @@ function ChannelCard(props) {
           title: modelMeta.catalogFallback !== false ? "目录仍是内置静态表，尚未成功从上游拉取" : "目录来自上游实时清单"
         }, modelMeta.catalogFallback !== false ? "内置列表(离线)" : `实时 · 上次拉取 ${formatQwenFetchedAt(modelMeta.lastFetchedAt)}`),
         h("span", { style: { flex: 1 } }),
-        h("button", {
-          type: "button",
-          className: "ofm_btn ghost",
-          disabled: busy !== "" || !rpc,
-          "aria-busy": busy === "refreshModels" ? "true" : void 0,
-          onClick: /* @__PURE__ */ __name(() => {
+        btn(
+          "ofm_btn ghost",
+          { disabled, "aria-busy": busy === "refreshModels" ? "true" : void 0, onClick: /* @__PURE__ */ __name(() => {
             void reloadQwenModels();
-          }, "onClick")
-        }, busy === "refreshModels" ? "…" : "重新获取模型")
+          }, "onClick") },
+          busy === "refreshModels" ? "…" : "重新获取模型"
+        )
       ) : null,
       models === void 0 ? h("div", { className: "ofm_skel", style: { minHeight: 44 } }) : models.length === 0 ? h("p", { className: "ofm_note" }, "—") : h(
         Fragment,
@@ -3148,22 +2898,8 @@ function ChannelCard(props) {
           "div",
           { className: "ofm_row" },
           h("span", { className: "ofm_note" }, t("chan.model.enabledCount").replace("{enabled}", String(models.filter((model) => model.disabled !== true).length)).replace("{total}", String(models.length))),
-          h("button", {
-            type: "button",
-            className: "ofm_btn ghost",
-            disabled: busy !== "" || !rpc,
-            title: t("chan.model.allScope"),
-            "aria-busy": busy === "models:show" ? "true" : void 0,
-            onClick: /* @__PURE__ */ __name(() => void setAllModels(false), "onClick")
-          }, t("chan.model.enableAll")),
-          h("button", {
-            type: "button",
-            className: "ofm_btn ghost",
-            disabled: busy !== "" || !rpc,
-            title: t("chan.model.allScope"),
-            "aria-busy": busy === "models:hide" ? "true" : void 0,
-            onClick: /* @__PURE__ */ __name(() => void setAllModels(true), "onClick")
-          }, t("chan.model.disableAll"))
+          btn("ofm_btn ghost", { disabled, title: t("chan.model.allScope"), "aria-busy": busy === "models:show" ? "true" : void 0, onClick: /* @__PURE__ */ __name(() => void setAllModels(false), "onClick") }, t("chan.model.enableAll")),
+          btn("ofm_btn ghost", { disabled, title: t("chan.model.allScope"), "aria-busy": busy === "models:hide" ? "true" : void 0, onClick: /* @__PURE__ */ __name(() => void setAllModels(true), "onClick") }, t("chan.model.disableAll"))
         ),
         h("div", { className: "ofm_modellist" }, models.map((model) => h(
           "div",
@@ -3176,23 +2912,14 @@ function ChannelCard(props) {
           model.route === "cookie" ? h("span", { className: "ofm_tagpill" }, t("chan.meooweb.route.web")) : model.route === "agent" ? h("span", { className: "ofm_tagpill" }, t("chan.meooweb.route.api")) : null,
           model.dead === true ? h("span", { className: "ofm_tagpill dead" }, t("chan.model.dead")) : null,
           typeof model.forbiddenReason === "string" && model.forbiddenReason !== "" ? h("span", { className: "ofm_tagpill dead", title: model.forbiddenReason }, t("chan.model.forbidden")) : null,
-          // 上游把这条标成 `enable: false`：这个账号当前用不了（千问办公实测
           model.quotaBlocked === true ? h("span", { className: "ofm_tagpill dead", title: t("chan.model.quotaBlockedHint") }, t("chan.model.quotaBlocked")) : null,
           model.disabled === true ? h("span", { className: "ofm_tagpill" }, t("chan.model.hidden")) : null,
-          h("button", {
-            type: "button",
-            className: "ofm_minibtn",
-            disabled: !rpc,
-            title: t("chan.model.degrade"),
-            onClick: /* @__PURE__ */ __name(() => {
-              void runDegrade(model);
-            }, "onClick")
-          }, t("chan.model.degrade")),
-          h("button", {
-            type: "button",
-            className: "ofm_minibtn",
-            disabled: busy !== "" || !rpc,
-            onClick: /* @__PURE__ */ __name(() => accountAction("model:" + model.id, "", async () => {
+          btn("ofm_minibtn", { disabled: !rpc, title: t("chan.model.degrade"), onClick: /* @__PURE__ */ __name(() => {
+            void runDegrade(model);
+          }, "onClick") }, t("chan.model.degrade")),
+          btn("ofm_minibtn", {
+            disabled,
+            onClick: /* @__PURE__ */ __name(() => accountAction("model:" + model.id, async () => {
               if (model.dead === true) await rpc("model.clearDead", { provider: channel.id, modelId: model.id });
               else await rpc("model.setDisabled", { provider: channel.id, modelId: model.id, disabled: model.disabled !== true });
               await loadModels();
@@ -3203,68 +2930,48 @@ function ChannelCard(props) {
       )
     ) : null
   );
-  const modal = login === null ? null : h(
-    "div",
-    { className: "ofm_scrim" },
-    h(
+  const modal = login === null ? null : h(DialogModal, {
+    label: t("chan.login.title").replace("{name}", channel.name),
+    body: h(
       "div",
-      { className: "ofm_modal", role: "dialog", "aria-modal": "true", "aria-label": t("chan.login.title").replace("{name}", channel.name) },
-      h("div", { className: "ofm_modalhead" }, t("chan.login.title").replace("{name}", channel.name)),
-      h(
-        "div",
-        { className: "ofm_modalbody ofm_loginbody" },
-        h("div", { className: "ofm_loginstep" }, h("b", null, "1"), h("span", null, t("chan.login.step1"))),
-        h("div", { className: "ofm_loginstep" }, h("b", null, "2"), h("span", null, t("chan.login.step2"))),
-        login.url === "" ? null : h("code", { className: "ofm_mono", style: { wordBreak: "break-all", whiteSpace: "pre-wrap" } }, login.url),
-        h("p", { className: "ofm_note ofm_scanline" }, t("chan.login.waiting"))
-      ),
-      h(
-        "div",
-        { className: "ofm_modalfoot" },
-        login.url === "" ? null : h("a", { className: "ofm_btn primary", href: login.url, target: "_blank", rel: "noreferrer noopener" }, t("chan.login.open")),
-        h("button", { type: "button", className: "ofm_btn ghost", onClick: /* @__PURE__ */ __name(() => {
-          if (channel.id === "deveco" && rpc) void Promise.resolve(rpc("login.cancel", {})).catch(() => {
-          });
-          setLogin(null);
-        }, "onClick") }, t("chan.login.cancel"))
-      )
+      { className: "ofm_loginbody" },
+      h("div", { className: "ofm_loginstep" }, h("b", null, "1"), h("span", null, t("chan.login.step1"))),
+      h("div", { className: "ofm_loginstep" }, h("b", null, "2"), h("span", null, t("chan.login.step2"))),
+      login.url === "" ? null : h("code", { className: "ofm_mono", style: { wordBreak: "break-all", whiteSpace: "pre-wrap" } }, login.url),
+      h("p", { className: "ofm_note ofm_scanline" }, t("chan.login.waiting"))
+    ),
+    foot: h(
+      Fragment,
+      null,
+      login.url === "" ? null : h("a", { className: "ofm_btn primary", href: login.url, target: "_blank", rel: "noreferrer noopener" }, t("chan.login.open")),
+      btn("ofm_btn ghost", { onClick: /* @__PURE__ */ __name(() => {
+        if (channel.id === "deveco" && rpc) void Promise.resolve(rpc("login.cancel", {})).catch(() => {
+        });
+        setLogin(null);
+      }, "onClick") }, t("chan.login.cancel"))
     )
-  );
-  const degradeModal = degrade === null ? null : h(
-    "div",
-    { className: "ofm_scrim" },
-    h(
-      "div",
-      { className: "ofm_modal", role: "dialog", "aria-modal": "true", "aria-label": t("chan.degrade.title").replace("{name}", degrade.name ?? "") },
-      h("div", { className: "ofm_modalhead" }, t("chan.degrade.title").replace("{name}", degrade.name ?? "")),
+  });
+  const degradeModal = degrade === null ? null : h(DialogModal, {
+    label: t("chan.degrade.title").replace("{name}", degrade.name ?? ""),
+    body: degrade.running === true ? h("p", { className: "ofm_note" }, t("chan.degrade.running")) : degrade.value !== void 0 && degrade.value.ok === true ? h(
+      Fragment,
+      null,
+      h("p", { className: "ofm_note" }, t("chan.degrade.meta").replace("{first}", String(degrade.value.firstMs ?? 0)).replace("{total}", String(degrade.value.totalMs ?? 0)).replace("{account}", String(degrade.value.nickname ?? ""))),
       h(
-        "div",
-        { className: "ofm_modalbody" },
-        degrade.running === true ? h("p", { className: "ofm_note" }, t("chan.degrade.running")) : degrade.value !== void 0 && degrade.value.ok === true ? h(
-          Fragment,
-          null,
-          h("p", { className: "ofm_note" }, t("chan.degrade.meta").replace("{first}", String(degrade.value.firstMs ?? 0)).replace("{total}", String(degrade.value.totalMs ?? 0)).replace("{account}", String(degrade.value.nickname ?? ""))),
-          h("pre", {
-            className: "ofm_mono",
-            style: { margin: 0, maxHeight: "52vh", overflow: "auto", whiteSpace: "pre", lineHeight: 1.1, fontSize: "12px" }
-          }, degrade.value.text === "" ? t("chan.degrade.empty") : degrade.value.text)
-        ) : h("p", { className: "ofm_note" }, t("chan.degrade.failed").replace("{reason}", String(degrade.value?.message ?? "—")))
-      ),
-      h(
-        "div",
-        { className: "ofm_modalfoot" },
-        h("button", {
-          type: "button",
-          className: "ofm_btn ghost",
-          disabled: degrade.running === true,
-          onClick: /* @__PURE__ */ __name(() => {
-            void runDegrade({ id: degrade.modelId, name: degrade.name });
-          }, "onClick")
-        }, t("chan.degrade.retry")),
-        h("button", { type: "button", className: "ofm_btn ghost", onClick: /* @__PURE__ */ __name(() => setDegrade(null), "onClick") }, t("chan.degrade.close"))
+        "pre",
+        { className: "ofm_mono", style: { margin: 0, maxHeight: "52vh", overflow: "auto", whiteSpace: "pre", lineHeight: 1.1, fontSize: "12px" } },
+        degrade.value.text === "" ? t("chan.degrade.empty") : degrade.value.text
       )
+    ) : h("p", { className: "ofm_note" }, t("chan.degrade.failed").replace("{reason}", String(degrade.value?.message ?? "—"))),
+    foot: h(
+      Fragment,
+      null,
+      btn("ofm_btn ghost", { disabled: degrade.running === true, onClick: /* @__PURE__ */ __name(() => {
+        void runDegrade({ id: degrade.modelId, name: degrade.name });
+      }, "onClick") }, t("chan.degrade.retry")),
+      btn("ofm_btn ghost", { onClick: /* @__PURE__ */ __name(() => setDegrade(null), "onClick") }, t("chan.degrade.close"))
     )
-  );
+  });
   return h(Fragment, null, card, modal, degradeModal);
 }
 __name(ChannelCard, "ChannelCard");
@@ -3719,12 +3426,60 @@ function RiskNotice(props) {
 __name(RiskNotice, "RiskNotice");
 
 // ui/panels/channels-page.js
+var diagMounts = 0;
+var diagApplies = 0;
 function normalizeHiddenChannels(value) {
   if (!Array.isArray(value)) return [];
   const ids = value.filter((id) => typeof id === "string" && /^[a-z][a-z0-9_-]{1,39}$/.test(id));
   return [...new Set(ids)].slice(0, 64);
 }
 __name(normalizeHiddenChannels, "normalizeHiddenChannels");
+function useChannelStatusLoader(path, parse, fallback, keepPrevOnError = false) {
+  const [state, setState] = useState(void 0);
+  const load = useCallback(async () => {
+    try {
+      const data = await api(path, { timeout: 3e4 });
+      setState(parse(data));
+    } catch {
+      setState((prev) => keepPrevOnError && prev !== void 0 ? prev : fallback);
+    }
+  }, [path]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  return [state, load];
+}
+__name(useChannelStatusLoader, "useChannelStatusLoader");
+var parseDoubaoStatus = /* @__PURE__ */ __name((data) => {
+  const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+  const models = /* @__PURE__ */ new Map();
+  let disabled = 0;
+  for (const account of accounts) {
+    for (const model of account.modelList ?? []) {
+      models.set(model.id, true);
+      if (model.disabled === true) disabled += 1;
+    }
+  }
+  return {
+    accounts: { total: accounts.length, enabled: accounts.filter((row) => row.enabled !== false).length },
+    models: { total: models.size, disabled }
+  };
+}, "parseDoubaoStatus");
+var parseRowOrSignedIn = /* @__PURE__ */ __name((data, extra) => {
+  const signedIn = data?.signedIn === true;
+  const rows = Array.isArray(data?.accounts) ? data.accounts : [];
+  const models = qwenworkModelsOf(data);
+  const total = rows.length > 0 ? rows.length : signedIn ? 1 : 0;
+  const enabled = rows.length > 0 ? rows.filter((row) => row?.enabled !== false).length : signedIn ? 1 : 0;
+  return { ...extra, accounts: { total, enabled }, models: { total: models.length, disabled: models.filter((model) => model.disabled === true).length } };
+}, "parseRowOrSignedIn");
+var parseQwenStatus = /* @__PURE__ */ __name((data) => parseRowOrSignedIn(data, {}), "parseQwenStatus");
+var parseMeooWebStatus = /* @__PURE__ */ __name((data) => parseRowOrSignedIn(data, { signedIn: data?.signedIn === true, error: String(data?.error ?? "") }), "parseMeooWebStatus");
+var parseDevecoStatus = /* @__PURE__ */ __name((data) => countStatus(
+  Array.isArray(data?.accounts) ? data.accounts : [],
+  Array.isArray(data?.models) ? data.models : [],
+  { signedIn: data?.signedIn === true }
+), "parseDevecoStatus");
 function ChannelsPage(props) {
   const { t, ctx, summary } = props;
   const { available, rpc } = useChannelRpc(ctx);
@@ -3750,103 +3505,27 @@ function ChannelsPage(props) {
   }, "toggleAuto");
   const [statuses, setStatuses] = useState(void 0);
   const doubaoRpc = useMemo(() => createDoubaoRpc(), []);
-  const [doubaoStatus, setDoubaoStatus] = useState(void 0);
-  const loadDoubao = useCallback(async () => {
-    try {
-      const data = await api("/doubao/status", { timeout: 3e4 });
-      const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
-      const models = /* @__PURE__ */ new Map();
-      let disabled = 0;
-      for (const account of accounts) {
-        for (const model of account.modelList ?? []) {
-          models.set(model.id, true);
-          if (model.disabled === true) disabled += 1;
-        }
-      }
-      setDoubaoStatus({
-        accounts: { total: accounts.length, enabled: accounts.filter((row) => row.enabled !== false).length },
-        models: { total: models.size, disabled }
-      });
-    } catch {
-      setDoubaoStatus({ accounts: { total: 0, enabled: 0 }, models: { total: 0, disabled: 0 } });
-    }
-  }, []);
-  useEffect(() => {
-    void loadDoubao();
-  }, [loadDoubao]);
   const qwenRpc = useMemo(() => createQwenWorkRpc(), []);
-  const [qwenStatus, setQwenStatus] = useState(void 0);
-  const loadQwen = useCallback(async () => {
-    try {
-      const data = await api("/qwenwork/status", { timeout: 3e4 });
-      const signedIn = data?.signedIn === true;
-      const models = qwenworkModelsOf(data);
-      const rows = Array.isArray(data?.accounts) ? data.accounts : [];
-      const total = rows.length > 0 ? rows.length : signedIn ? 1 : 0;
-      const enabled = rows.length > 0 ? rows.filter((row) => row?.enabled !== false).length : signedIn ? 1 : 0;
-      setQwenStatus({
-        accounts: { total, enabled },
-        models: { total: models.length, disabled: models.filter((model) => model.disabled === true).length }
-      });
-    } catch {
-      setQwenStatus({ accounts: { total: 0, enabled: 0 }, models: { total: 0, disabled: 0 } });
-    }
-  }, []);
-  useEffect(() => {
-    void loadQwen();
-  }, [loadQwen]);
   const devecoRpc = useMemo(() => createDevecoRpc(), []);
-  const [devecoStatus, setDevecoStatus] = useState(void 0);
-  const loadDeveco = useCallback(async () => {
-    try {
-      const data = await api("/deveco/status", { timeout: 3e4 });
-      const signedIn = data?.signedIn === true;
-      const rows = Array.isArray(data?.accounts) ? data.accounts : [];
-      const models = Array.isArray(data?.models) ? data.models : [];
-      setDevecoStatus({
-        signedIn,
-        accounts: { total: rows.length, enabled: rows.filter((row) => row?.enabled !== false).length },
-        models: { total: models.length, disabled: models.filter((row) => row?.disabled === true).length }
-      });
-    } catch {
-      setDevecoStatus({ accounts: { total: 0, enabled: 0 }, models: { total: 0, disabled: 0 } });
-    }
-  }, []);
-  useEffect(() => {
-    void loadDeveco();
-  }, [loadDeveco]);
   const meooWebRpc = useMemo(() => createMeooWebRpc(), []);
-  const [meooWebStatus, setMeooWebStatus] = useState(void 0);
-  const loadMeooWeb = useCallback(async () => {
-    try {
-      const data = await api("/meooweb/status", { timeout: 3e4 });
-      const signedIn = data?.signedIn === true;
-      const models = qwenworkModelsOf(data);
-      const accountRows = Array.isArray(data?.accounts) ? data.accounts : [];
-      const total = accountRows.length > 0 ? accountRows.length : signedIn ? 1 : 0;
-      const enabled = accountRows.length > 0 ? accountRows.filter((row) => row?.enabled !== false).length : signedIn ? 1 : 0;
-      setMeooWebStatus({
-        signedIn,
-        error: String(data?.error ?? ""),
-        accounts: { total, enabled },
-        models: { total: models.length, disabled: models.filter((model) => model.disabled === true).length }
-      });
-    } catch {
-      setMeooWebStatus((previous) => previous ?? { signedIn: false, error: "", accounts: { total: 0, enabled: 0 }, models: { total: 0, disabled: 0 } });
-    }
-  }, []);
-  useEffect(() => {
-    void loadMeooWeb();
-  }, [loadMeooWeb]);
+  const [doubaoStatus, loadDoubao] = useChannelStatusLoader("/doubao/status", parseDoubaoStatus, emptyStatus());
+  const [qwenStatus, loadQwen] = useChannelStatusLoader("/qwenwork/status", parseQwenStatus, emptyStatus());
+  const [devecoStatus, loadDeveco] = useChannelStatusLoader("/deveco/status", parseDevecoStatus, emptyStatus());
+  const [meooWebStatus, loadMeooWeb] = useChannelStatusLoader("/meooweb/status", parseMeooWebStatus, emptyStatus({ signedIn: false, error: "" }), true);
   const [error, setError] = useState("");
   const [hiddenChannels, setHiddenChannels] = useState(void 0);
+  const [riskAccepted, setRiskAccepted] = useState(void 0);
   const [adding, setAdding] = useState(false);
   useEffect(() => {
     let alive = true;
     api("/summary").then((data) => {
-      if (alive) setHiddenChannels(normalizeHiddenChannels(data?.settings?.hiddenChannels));
+      if (!alive) return;
+      setHiddenChannels(normalizeHiddenChannels(data?.settings?.hiddenChannels));
+      setRiskAccepted(data?.settings?.riskAccepted === true);
     }).catch(() => {
-      if (alive) setHiddenChannels([]);
+      if (!alive) return;
+      setHiddenChannels([]);
+      setRiskAccepted(true);
     });
     return () => {
       alive = false;
@@ -3900,7 +3579,7 @@ function ChannelsPage(props) {
       try {
         const listed = await api("/channels", { timeout: 15e3 });
         value = { statuses: listed?.statuses ?? {} };
-      } catch (restError) {
+      } catch {
         value = await rpc("provider.status", { providers: CHANNEL_PROVIDERS.map((row) => row.id) }, 8e3);
       }
       if (request < statusApplied.current) return;
@@ -3949,23 +3628,10 @@ function ChannelsPage(props) {
     }
   }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb, loadDeveco]);
   const onError = useCallback((channel, err) => {
-    const reason = String(err?.message ?? err);
-    showToast({ title: t("chan.error").replace("{reason}", reason).slice(0, 120), body: channel.name, tone: "warn" });
+    showToast({ title: t("chan.error").replace("{reason}", String(err?.message ?? err)).slice(0, 120), body: channel.name, tone: "warn" });
   }, [t]);
   const connected = statuses === void 0 ? 0 : filledProviders.length;
   const failed = !ready && pack.state === "failed";
-  const [riskAccepted, setRiskAccepted] = useState(void 0);
-  useEffect(() => {
-    let alive = true;
-    api("/summary").then((data) => {
-      if (alive) setRiskAccepted(data?.settings?.riskAccepted === true);
-    }).catch(() => {
-      if (alive) setRiskAccepted(true);
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
   const acceptRisk = useCallback(() => {
     setRiskAccepted(true);
     void post("/settings", { riskAccepted: true }).catch(() => {
@@ -3974,6 +3640,17 @@ function ChannelsPage(props) {
   if (riskAccepted === false) {
     return h("div", { className: "ofm_page" }, h(RiskNotice, { onAccept: acceptRisk }));
   }
+  const renderCard = /* @__PURE__ */ __name((channel, status, channelRpc, extra = {}) => h(ChannelCard, {
+    key: extra.key ?? channel.id,
+    channel,
+    status,
+    rpc: channelRpc,
+    t,
+    onError,
+    onChanged,
+    onRemove,
+    ...extra
+  }), "renderCard");
   return h(
     "div",
     { className: "ofm_page" },
@@ -4028,29 +3705,13 @@ function ChannelsPage(props) {
       hidden.includes("cli-lane") ? null : h(CliLaneCard, { key: "cli-lane", spec: CLI_SPECS.codebuddy, t, onRemove }),
       hidden.includes("antigravity") ? null : h(CliLaneCard, { key: "antigravity", spec: CLI_SPECS.antigravity, t, onRemove }),
       h(GatewayCard, { key: "gateway", t, rpc: available ? rpc : null }),
-      hidden.includes("doubao") ? null : h(ChannelCard, { key: "doubao", channel: DOUBAO_CHANNEL, status: doubaoStatus, rpc: doubaoRpc, t, onError, onChanged, onRemove }),
-      ...filledProviders.map((channel) => h(ChannelCard, {
-        key: channel.id,
-        channel,
-        status: statuses?.[channel.id],
-        rpc: available ? rpc : null,
-        t,
-        onError,
-        onChanged,
-        onRemove
-      })),
-      hidden.includes("qwenwork") ? null : h(ChannelCard, { key: "qwenwork", channel: QWENWORK_CHANNEL, status: qwenStatus, rpc: qwenRpc, t, onError, onChanged, onRemove }),
-      hidden.includes("meoo-web") ? null : h(ChannelCard, { key: "meoo-web", channel: MEOOWEB_CHANNEL, status: meooWebStatus, rpc: meooWebRpc, t, onError, onChanged, onRemove }),
-      hidden.includes("deveco") ? null : h(ChannelCard, { key: "deveco", channel: DEVECO_CHANNEL, status: devecoStatus, rpc: devecoRpc, t, onError, onChanged, onRemove }),
-      pendingChannel === null ? null : h(ChannelCard, {
+      hidden.includes("doubao") ? null : renderCard(DOUBAO_CHANNEL, doubaoStatus, doubaoRpc),
+      ...filledProviders.map((channel) => renderCard(channel, statuses?.[channel.id], available ? rpc : null)),
+      hidden.includes("qwenwork") ? null : renderCard(QWENWORK_CHANNEL, qwenStatus, qwenRpc),
+      hidden.includes("meoo-web") ? null : renderCard(MEOOWEB_CHANNEL, meooWebStatus, meooWebRpc),
+      hidden.includes("deveco") ? null : renderCard(DEVECO_CHANNEL, devecoStatus, devecoRpc),
+      pendingChannel === null ? null : renderCard(pendingChannel, statuses?.[pendingChannel.id], available ? rpc : null, {
         key: `pending-${pendingChannel.id}`,
-        channel: pendingChannel,
-        status: statuses?.[pendingChannel.id],
-        rpc: available ? rpc : null,
-        t,
-        onError,
-        onChanged,
-        onRemove,
         autoLogin: true,
         onAutoSettled: closePendingLogin
       })
@@ -4078,15 +3739,13 @@ function ChannelsPage(props) {
             style: { "--chan-accent": channel.accent },
             title: needsLogin ? `${channel.name} · ${t("chan.add.unlinked")}` : channel.name,
             onClick: /* @__PURE__ */ __name(() => {
-              if (!needsLogin) {
-                void saveHidden((hiddenChannels ?? []).filter((id) => id !== channel.id));
-                return;
-              }
-              if (hidden.includes(channel.id)) {
+              if (!needsLogin || hidden.includes(channel.id)) {
                 void saveHidden((hiddenChannels ?? []).filter((id) => id !== channel.id));
               }
-              setPendingLogin(channel.id);
-              setAdding(false);
+              if (needsLogin) {
+                setPendingLogin(channel.id);
+                setAdding(false);
+              }
             }, "onClick")
           }, h("b", null, channel.name), h("span", null, needsLogin ? t("chan.add.unlinked") : channel.org));
         })

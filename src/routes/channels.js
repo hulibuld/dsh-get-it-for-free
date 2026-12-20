@@ -1,22 +1,40 @@
 import { noteRpcBridge, readChannelStatuses, readJson } from '../app/helpers.js'
+import { dispatchRoutes, errorText } from './helpers.js'
+
+const ROUTES = {
+  'GET /codearts/refresh': ({ deps }) => ({ last: deps.codeArtsRefreshLast() }),
+  'POST /codearts/refresh': { body: true, fn: ({ deps }, body) => deps.codeArtsRefresh({ force: body?.force === true }) },
+  'GET /qoder/checkin': ({ deps }) => ({ last: deps.qoderCheckinLast() }),
+  'POST /qoder/checkin': { body: true, fn: ({ deps }, body) => deps.qoderCheckin({ force: body?.force === true }) },
+  'GET /eac/status': ({ deps }) => deps.eacAuth.status(),
+  'POST /eac/logout': ({ deps }) => deps.eacAuth.logout(),
+}
+
+const ANY_METHOD_ROUTES = {
+  '/cli-lane/status': { fn: ({ url, deps }) => deps.cliLane.status({ force: url.searchParams.get('refresh') === '1' }) },
+  '/cli-lane/self-test': {
+    fn: ({ deps }) => deps.cliLane.selfTest({}),
+    formatError: error => ({ ok: false, code: 'CLI_SELFTEST_FAILED', message: errorText(error) }),
+  },
+  '/antigravity/status': { fn: ({ url, deps }) => deps.cliLane.antigravityStatus({ force: url.searchParams.get('refresh') === '1' }) },
+  '/antigravity/self-test': {
+    fn: ({ deps }) => deps.cliLane.antigravitySelfTest({}),
+    formatError: error => ({ ok: false, code: 'CLI_SELFTEST_FAILED', message: errorText(error) }),
+  },
+  '/mimo/status': { fn: ({ url, deps }) => deps.mimo.status({ force: url.searchParams.get('refresh') === '1' }) },
+}
 
 export async function handleChannelRoutes(ctx) {
   const { req, url, routePath, method, send, deps } = ctx
   if (method === 'POST' && routePath === '/rpc') {
     const body = await readJson(req)
     const name = typeof body?.method === 'string' ? body.method : ''
-    if (name === '') {
-      send(400, { error: 'method required' })
-      return true
-    }
+    if (name === '') { send(400, { error: 'method required' }); return true }
     const inProcess = typeof deps.inProcessRpc === 'function' ? deps.inProcessRpc() : undefined
     const rpc = typeof inProcess === 'function'
-      ? (channel, _channel, message) => inProcess(message.method, message.payload)
+      ? (_a, _b, message) => inProcess(message.method, message.payload)
       : (typeof deps.rpcCall === 'function' ? deps.rpcCall() : undefined)
-    if (typeof rpc !== 'function') {
-      send(503, { error: 'connection.rpc unavailable' })
-      return true
-    }
+    if (typeof rpc !== 'function') { send(503, { error: 'connection.rpc unavailable' }); return true }
     const startedAt = Date.now()
     try {
       let reply = await rpc('/api', 'channel-pack', { method: name, payload: body?.payload })
@@ -43,7 +61,7 @@ export async function handleChannelRoutes(ctx) {
       send(200, { ok: true, reply })
     } catch (error) {
       noteRpcBridge(name, Date.now() - startedAt, undefined, error)
-      send(502, { ok: false, error: String(error?.message ?? error).slice(0, 300) })
+      send(502, { ok: false, error: errorText(error) })
     }
     return true
   }
@@ -67,73 +85,10 @@ export async function handleChannelRoutes(ctx) {
     send(200, listed)
     return true
   }
-  if (method === 'GET' && routePath === '/codearts/refresh') {
-    send(200, { last: deps.codeArtsRefreshLast() })
-    return true
-  }
-  if (method === 'POST' && routePath === '/codearts/refresh') {
-    try {
-      const body = await readJson(req)
-      send(200, await deps.codeArtsRefresh({ force: body?.force === true }))
-    } catch (error) {
-      send(500, { error: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
-  }
-  if (method === 'GET' && routePath === '/qoder/checkin') {
-    send(200, { last: deps.qoderCheckinLast() })
-    return true
-  }
-  if (method === 'POST' && routePath === '/qoder/checkin') {
-    try {
-      const body = await readJson(req)
-      send(200, await deps.qoderCheckin({ force: body?.force === true }))
-    } catch (error) {
-      send(500, { error: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
-  }
-  if (routePath === '/cli-lane/status') {
-    const force = url.searchParams.get('refresh') === '1'
-    try {
-      send(200, await deps.cliLane.status({ force }))
-    } catch (error) {
-      send(500, { error: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
-  }
-  if (routePath === '/cli-lane/self-test') {
-    try {
-      send(200, await deps.cliLane.selfTest({}))
-    } catch (error) {
-      send(500, { ok: false, code: 'CLI_SELFTEST_FAILED', message: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
-  }
-  if (routePath === '/antigravity/status') {
-    const force = url.searchParams.get('refresh') === '1'
-    try {
-      send(200, await deps.cliLane.antigravityStatus({ force }))
-    } catch (error) {
-      send(500, { error: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
-  }
-  if (routePath === '/antigravity/self-test') {
-    try {
-      send(200, await deps.cliLane.antigravitySelfTest({}))
-    } catch (error) {
-      send(500, { ok: false, code: 'CLI_SELFTEST_FAILED', message: String(error?.message ?? error).slice(0, 300) })
-    }
-    return true
-  }
-  if (routePath === '/mimo/status') {
-    const force = url.searchParams.get('refresh') === '1'
-    try {
-      send(200, await deps.mimo.status({ force }))
-    } catch (error) {
-      send(500, { error: String(error?.message ?? error).slice(0, 300) })
-    }
+  if (Object.hasOwn(ANY_METHOD_ROUTES, routePath)) {
+    const spec = ANY_METHOD_ROUTES[routePath]
+    try { send(200, await spec.fn(ctx)) }
+    catch (error) { send(500, spec.formatError ? spec.formatError(error) : { error: errorText(error) }) }
     return true
   }
   if (method === 'POST' && routePath === '/eac/login/start') {
@@ -143,8 +98,7 @@ export async function handleChannelRoutes(ctx) {
   }
   if (method === 'GET' && routePath === '/eac/login/poll') {
     const polled = await deps.eacAuth.poll(url.searchParams.get('link') ?? '')
-    const status = polled.error === undefined ? 200 : polled.error === 'bad-link' ? 400 : polled.error === 'no-lane' ? 404 : 502
-    send(status, polled)
+    send(polled.error === undefined ? 200 : polled.error === 'bad-link' ? 400 : polled.error === 'no-lane' ? 404 : 502, polled)
     return true
   }
   if (method === 'POST' && routePath === '/eac/login/cancel') {
@@ -152,13 +106,5 @@ export async function handleChannelRoutes(ctx) {
     send(cancelled.error === undefined ? 200 : 400, cancelled)
     return true
   }
-  if (method === 'GET' && routePath === '/eac/status') {
-    send(200, await deps.eacAuth.status())
-    return true
-  }
-  if (method === 'POST' && routePath === '/eac/logout') {
-    send(200, await deps.eacAuth.logout())
-    return true
-  }
-  return false
+  return dispatchRoutes(ctx, ROUTES)
 }

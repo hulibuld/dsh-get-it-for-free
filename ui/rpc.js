@@ -2,6 +2,9 @@ import { useState, useEffect, useRef, useCallback } from './react.js'
 import { API, ensureToken, resetApiToken } from './state.js'
 import { sameChannelTransport } from './channels/registry.js'
 
+let lastRaw = ''
+let lastTransportKind = '?'
+
 export async function api(path, options) {
   // 无超时请求可能阻塞宿主设置页初始化
   const { timeout = 8000, ...fetchOptions } = options ?? {}
