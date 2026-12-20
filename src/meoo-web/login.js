@@ -1,10 +1,19 @@
-// 3. 迁移/清理 profile 目录前必须等子进程真的退出：Windows 上 lockfile 还占
+// 迁移/清理 profile 目录前必须等子进程退出：Windows 上否则会出现 EBUSY / lockfile 占用。
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { cp, mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { cp, mkdir, readdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 
+import {
+  closeBrowser as closeCdpBrowser,
+  connectCdp,
+  cookieHeaderFor as sharedCookieHeaderFor,
+  findSystemBrowser as findCdpBrowser,
+  readAllCookies,
+  readDevtoolsPort,
+  sleep,
+  waitForPage,
+} from '../sdk/cdp-capture.js'
 import { resolveDshHome } from '../store.js'
 
 export const MEEO_WEB_LOGIN_URL = 'https://meoo.com/'
@@ -39,33 +48,8 @@ export function stagingProfileDir() {
   return path.join(profileRoot(), STAGING_PROFILE)
 }
 
-function browserCandidates() {
-  if (process.platform === 'darwin') {
-    return [
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    ]
-  }
-  if (process.platform === 'win32') {
-    const roots = [process.env['PROGRAMFILES'], process.env['PROGRAMFILES(X86)'], process.env['LOCALAPPDATA']]
-    return roots
-      .filter(Boolean)
-      .flatMap(root => [
-        path.join(root, 'Microsoft/Edge/Application/msedge.exe'),
-        path.join(root, 'Google/Chrome/Application/chrome.exe'),
-        path.join(root, 'BraveSoftware/Brave-Browser/Application/brave.exe'),
-      ])
-  }
-  return ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge']
-}
-
 export function findSystemBrowser() {
-  for (const candidate of browserCandidates()) {
-    if (existsSync(candidate)) return candidate
-  }
-  return ''
+  return findCdpBrowser({ preferEdgeOnWin: true })
 }
 
 export function buildBrowserArgs({ profileDir, headless = false, url = MEEO_WEB_LOGIN_URL }) {
@@ -83,145 +67,14 @@ export function buildBrowserArgs({ profileDir, headless = false, url = MEEO_WEB_
   return args
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-export function connect(url, timeoutMs = 10_000) {
-  return new Promise((resolve, reject) => {
-    if (typeof WebSocket !== 'function') {
-      reject(new Error('这个 Node 版本没有内置 WebSocket（需要 22 以上）'))
-      return
-    }
-    const socket = new WebSocket(url)
-    const pending = new Map()
-    let counter = 0
-    const timer = setTimeout(() => {
-      try { socket.close() } catch { /* 已经关了 */ }
-      reject(new Error('连不上调试端口'))
-    }, timeoutMs)
-    socket.addEventListener('open', () => {
-      clearTimeout(timer)
-      resolve({
-        send(method, params) {
-          counter += 1
-          const id = counter
-          return new Promise((done, fail) => {
-            const failTimer = setTimeout(() => {
-              pending.delete(id)
-              fail(new Error(`${method} 超时`))
-            }, timeoutMs)
-            pending.set(id, { done, fail, failTimer })
-            socket.send(JSON.stringify({ id, method, params }))
-          })
-        },
-        close() {
-          try { socket.close() } catch { /* 已经关了 */ }
-        },
-      })
-    })
-    socket.addEventListener('message', event => {
-      let payload = null
-      try {
-        payload = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data))
-      } catch {
-        return
-      }
-      const row = payload?.id !== undefined ? pending.get(payload.id) : undefined
-      if (!row) return
-      pending.delete(payload.id)
-      clearTimeout(row.failTimer)
-      if (payload.error) row.fail(new Error(payload.error.message ?? 'CDP 调用失败'))
-      else row.done(payload.result ?? {})
-    })
-    socket.addEventListener('error', () => {
-      clearTimeout(timer)
-      reject(new Error('调试端口拒绝连接'))
-    })
-  })
-}
-
-async function readJson(url, timeoutMs = 2_000) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetch(url, { signal: controller.signal })
-    if (!response.ok) return null
-    return await response.json()
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-// 等子进程真的退出（迁移目录之前必须做，Windows 上否则 EBUSY）。
-async function awaitExit(child, timeoutMs) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (child === null || child === undefined) return true
-    if (child.exitCode !== null || child.signalCode !== null) return true
-    await sleep(100)
-  }
-  return false
-}
+export { connectCdp as connect }
 
 export async function closeBrowser(child) {
-  if (child === null || child === undefined) return true
-  if (child.exitCode !== null || child.signalCode !== null) return true
-  try { child.kill('SIGTERM') } catch { /* 已经没了 */ }
-  if (await awaitExit(child, 5_000)) return true
-  try { child.kill('SIGKILL') } catch { /* 已经没了 */ }
-  return awaitExit(child, 2_000)
-}
-
-async function readDevtoolsPort(profileDir, child) {
-  const file = path.join(profileDir, 'DevToolsActivePort')
-  const deadline = Date.now() + PORT_TIMEOUT_MS
-  while (Date.now() < deadline) {
-    if (child !== null && child !== undefined && child.exitCode !== null) {
-      throw new Error('浏览器启动后立刻退出了（profile 目录可能被另一个进程占着）')
-    }
-    try {
-      const first = String(await readFile(file, 'utf8')).split('\n')[0].trim()
-      if (/^\d+$/.test(first)) return Number(first)
-    } catch { /* 还没写出来 */ }
-    await sleep(200)
-  }
-  throw new Error('等不到调试端口（浏览器没起来，或 profile 目录被占用）')
-}
-
-async function waitForPage(port, child, timeoutMs = 15_000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (child !== null && child !== undefined && child.exitCode !== null) {
-      throw new Error('浏览器启动后立刻退出了')
-    }
-    const rows = await readJson(`http://127.0.0.1:${port}/json/list`)
-    if (Array.isArray(rows)) {
-      const page = rows.find(row => row?.type === 'page' && typeof row.webSocketDebuggerUrl === 'string' && row.webSocketDebuggerUrl !== '')
-      if (page !== undefined) return page.webSocketDebuggerUrl
-    }
-    await sleep(300)
-  }
-  throw new Error('浏览器起来了，但没有可操作的页面')
-}
-
-async function readAllCookies(client) {
-  try {
-    const result = await client.send('Storage.getCookies', {})
-    if (Array.isArray(result?.cookies)) return result.cookies
-  } catch { /* 换下一个域 */ }
-  const result = await client.send('Network.getAllCookies', {})
-  return Array.isArray(result?.cookies) ? result.cookies : []
+  return closeCdpBrowser(child)
 }
 
 export function cookieHeaderFor(cookies, domain = 'meoo.com') {
-  return (Array.isArray(cookies) ? cookies : [])
-    .filter(cookie => String(cookie?.domain ?? '').includes(domain))
-    .filter(cookie => typeof cookie?.name === 'string' && cookie.name !== '')
-    .map(cookie => `${cookie.name}=${cookie.value}`)
-    .join('; ')
+  return sharedCookieHeaderFor(cookies, domain)
 }
 
 function hasCookies(header, names) {
@@ -243,13 +96,21 @@ export async function collectViaBrowser(profileDir, options = {}) {
   let client = null
   try {
     child = spawn(browser, buildBrowserArgs({ profileDir, headless: options?.headless === true, url: options?.url ?? MEEO_WEB_LOGIN_URL }), { stdio: 'ignore' })
-    const port = await readDevtoolsPort(profileDir, child)
-    const wsUrl = await waitForPage(port, child)
-    client = await connect(wsUrl)
+    const port = await readDevtoolsPort(profileDir, child, {
+      timeoutMs: PORT_TIMEOUT_MS,
+      exitMessage: '浏览器启动后立刻退出了（profile 目录可能被另一个进程占着）',
+      timeoutMessage: '等不到调试端口（浏览器没起来，或 profile 目录被占用）',
+    })
+    const wsUrl = await waitForPage(port, child, {
+      timeoutMs: 15_000,
+      exitMessage: '浏览器启动后立刻退出了',
+      timeoutMessage: '浏览器起来了，但没有可操作的页面',
+    })
+    client = await connectCdp(wsUrl)
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       if (child !== null && child.exitCode !== null) break
-      const cookies = await readAllCookies(client)
+      const cookies = await readAllCookies(client, { preferStorage: true })
       const header = cookieHeaderFor(cookies, domain)
       if (hasCookies(header, options?.requireCookies)) {
         return { cookieHeader: header, browser, cookies: cookies.length }

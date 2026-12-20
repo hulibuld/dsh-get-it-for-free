@@ -1,9 +1,18 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+import {
+  closeBrowser,
+  connectCdp,
+  cookieHeaderFor,
+  findSystemBrowser,
+  readAllCookies,
+  readDevtoolsPort,
+  sleep,
+  waitForPage,
+} from '../sdk/cdp-capture.js'
 import { hasSession, uidFromCookie } from './client.js'
 
 const LOGIN_URL = 'https://www.doubao.com/chat/'
@@ -11,121 +20,19 @@ const POLL_MS = 1_500
 const START_TIMEOUT_MS = 20_000
 const DEFAULT_TIMEOUT_MS = 5 * 60_000
 const SKIP_COOKIE = /^LARK_SUITE_|^feishu_dpop_keypair$/
-
-function browserCandidates() {
-  if (process.platform === 'darwin') {
-    return [
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-      '/Applications/DoubaoWork.app/Contents/MacOS/DoubaoWork',
-      '/Applications/豆包工作.app/Contents/MacOS/DoubaoWork',
-    ]
-  }
-  if (process.platform === 'win32') {
-    const roots = [process.env['PROGRAMFILES'], process.env['PROGRAMFILES(X86)'], process.env['LOCALAPPDATA']]
-    return roots
-      .filter(Boolean)
-      .flatMap(root => [
-        path.join(root, 'Google/Chrome/Application/chrome.exe'),
-        path.join(root, 'Microsoft/Edge/Application/msedge.exe'),
-        path.join(root, 'BraveSoftware/Brave-Browser/Application/brave.exe'),
-      ])
-  }
-  return ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge']
-}
+const DOUBAO_EXTRA_DARWIN = [
+  '/Applications/DoubaoWork.app/Contents/MacOS/DoubaoWork',
+  '/Applications/豆包工作.app/Contents/MacOS/DoubaoWork',
+]
 
 export function findBrowser() {
-  for (const candidate of browserCandidates()) {
-    if (existsSync(candidate)) return candidate
-  }
-  return ''
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-async function readJson(url, timeoutMs = 2_000) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetch(url, { signal: controller.signal })
-    if (!response.ok) return null
-    return await response.json()
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-export function connect(url, timeoutMs = 10_000) {
-  return new Promise((resolve, reject) => {
-    if (typeof WebSocket !== 'function') {
-      reject(new Error('这个 Node 版本没有内置 WebSocket（需要 22 以上）'))
-      return
-    }
-    const socket = new WebSocket(url)
-    const pending = new Map()
-    let counter = 0
-    const timer = setTimeout(() => {
-      try {
-        socket.close()
-      } catch {}
-      reject(new Error('连不上调试端口'))
-    }, timeoutMs)
-    socket.addEventListener('open', () => {
-      clearTimeout(timer)
-      resolve({
-        send(method, params) {
-          counter += 1
-          const id = counter
-          return new Promise((done, fail) => {
-            const failTimer = setTimeout(() => {
-              pending.delete(id)
-              fail(new Error(`${method} 超时`))
-            }, timeoutMs)
-            pending.set(id, { done, fail, failTimer })
-            socket.send(JSON.stringify({ id, method, params }))
-          })
-        },
-        close() {
-          try {
-            socket.close()
-          } catch {}
-        },
-      })
-    })
-    socket.addEventListener('message', event => {
-      let payload = null
-      try {
-        payload = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data))
-      } catch {
-        return
-      }
-      const row = payload?.id !== undefined ? pending.get(payload.id) : undefined
-      if (!row) return
-      pending.delete(payload.id)
-      clearTimeout(row.failTimer)
-      if (payload.error) row.fail(new Error(payload.error.message ?? 'CDP 调用失败'))
-      else row.done(payload.result ?? {})
-    })
-    socket.addEventListener('error', () => {
-      clearTimeout(timer)
-      reject(new Error('调试端口拒绝连接'))
-    })
+  return findSystemBrowser({
+    extraDarwin: DOUBAO_EXTRA_DARWIN,
+    preferEdgeOnWin: false,
   })
 }
 
-function headerFromCookies(cookies, domain) {
-  return cookies
-    .filter(cookie => String(cookie?.domain ?? '').includes(domain))
-    .filter(cookie => !SKIP_COOKIE.test(String(cookie?.name ?? '')))
-    .map(cookie => `${cookie.name}=${cookie.value}`)
-    .join('; ')
-}
+export { connectCdp as connect }
 
 // 默认那套参数是豆包的；秒悟网页版（meoo.com）这类「登录态就是 cookie」的站点
 export function createLoginFlow({
@@ -145,48 +52,28 @@ export function createLoginFlow({
   function snapshot() {
     return { ...state, steps: [...state.steps] }
   }
-  async function waitForPage(port, child, pattern = /doubao\.com/) {
-    const deadline = Date.now() + START_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null) throw new Error('浏览器启动后立刻退出了')
-      const targets = await readJson(`http://127.0.0.1:${port}/json/list`)
-      if (Array.isArray(targets)) {
-        const page = targets.find(row => row.type === 'page' && pattern.test(String(row.url ?? ''))) ??
-          targets.find(row => row.type === 'page')
-        if (page?.webSocketDebuggerUrl) return page.webSocketDebuggerUrl
-      }
-      await sleep(300)
-    }
-    throw new Error('浏览器起来了但没找到页面（可能在等首启提示）')
-  }
   async function loop(child, profileDir) {
-    const portFile = path.join(profileDir, 'DevToolsActivePort')
-    const deadline = Date.now() + START_TIMEOUT_MS
-    let port = 0
-    while (Date.now() < deadline) {
-      try {
-        const raw = await readFile(portFile, 'utf8')
-        const first = raw.split('\n')[0]?.trim() ?? ''
-        if (/^\d+$/.test(first)) {
-          port = Number(first)
-          break
-        }
-      } catch {}
-      if (child.exitCode !== null) throw new Error('浏览器启动失败（可能是 profile 目录被占用）')
-      await sleep(200)
-    }
-    if (port === 0) throw new Error('浏览器没有开放调试端口')
+    const port = await readDevtoolsPort(profileDir, child, {
+      timeoutMs: START_TIMEOUT_MS,
+      exitMessage: '浏览器启动失败（可能是 profile 目录被占用）',
+      timeoutMessage: '浏览器没有开放调试端口',
+    })
     state.steps.push({ step: 'browser', port })
-    const wsUrl = await waitForPage(port, child, hostPattern)
-    const client = await connect(wsUrl)
+    const wsUrl = await waitForPage(port, child, {
+      timeoutMs: START_TIMEOUT_MS,
+      pattern: hostPattern,
+      exitMessage: '浏览器启动后立刻退出了',
+      timeoutMessage: '浏览器起来了但没找到页面（可能在等首启提示）',
+    })
+    const client = await connectCdp(wsUrl)
     state.steps.push({ step: 'cdp', url: loginUrl })
     try {
-      const deadline2 = Date.now() + timeoutMs
-      while (Date.now() < deadline2) {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
         if (state.status === 'canceled') return null
         if (child.exitCode !== null) throw new Error('浏览器被关掉了')
-        const { cookies } = await client.send('Network.getAllCookies', {})
-        const header = headerFromCookies(Array.isArray(cookies) ? cookies : [], domain)
+        const cookies = await readAllCookies(client, { preferStorage: false })
+        const header = cookieHeaderFor(cookies, domain, { skipName: SKIP_COOKIE })
         if (header !== '' && isSignedIn(header)) {
           state.steps.push({ step: 'cookie', uid: cookieUid(header) })
           return header
@@ -234,11 +121,7 @@ export function createLoginFlow({
         logger?.warn?.(`[doubao] 登录失败：${message}`)
         state = { ...state, status: 'error', error: message }
       } finally {
-        if (child !== null && child.exitCode === null) {
-          try {
-            child.kill('SIGTERM')
-          } catch {}
-        }
+        await closeBrowser(child)
         if (profileDir !== '') {
           setTimeout(() => {
             void rm(profileDir, { recursive: true, force: true }).catch(() => {})

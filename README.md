@@ -146,8 +146,8 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 
 | 路径 | 职责 |
 | --- | --- |
-| `index.js` | 纯装配入口（453 行）：挂载插件服务、可选通道、定时任务与 API 路由 |
-| `src/sdk/` | 公共底座（3 个模块）：`store.js`（原子落盘与路径解析）、`sse.js`（SSE 帧解析）、`http-client.js`（超时与 JSON/HTTP 请求） |
+| `index.js` | 纯装配入口（428 行）：挂载插件服务、可选通道、定时任务与 API 路由 |
+| `src/sdk/` | 公共底座（4 个模块）：`store.js`（原子落盘与路径解析）、`sse.js`（SSE 帧解析）、`http-client.js`（超时与 JSON/HTTP 请求）、`cdp-capture.js`（浏览器定位、CDP 连接、Cookie 提取与进程关闭，供 `src/doubao/login.js` 与 `src/meoo-web/login.js` 复用） |
 | `src/routes/` | 按领域拆分的 11 个路由模块：`index.js`、`helpers.js`、`settings.js`、`channels.js`、`models.js`、`doubao.js`、`deveco.js`、`qwenwork.js`、`meoo-web.js`、`gateway.js`、`token-saver.js` |
 | `src/app/` | 装配辅助（7 个模块）：通道挂载（`channels.js`）、控制器（`controllers.js`）、模型刷新（`model-refresh.js`）、轮询清理（`sweeps.js`）、辅助函数（`helpers.js`、`meoo-helpers.js`、`constants.js`） |
 | `src/token-saver/` | 短上下文压缩与省 Token 模块（完整保留） |
@@ -156,15 +156,21 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 | `src/egress.js` | 出口代理路由（订阅/客户端代理） |
 | `ui/` | 21 个前端组件源码（约 3,500 行，按 `channels/`、`panels/` 及公共模块拆分；4 个通道 RPC 的公共逻辑收在 `ui/channels/http-rpc-helpers.js`） |
 | `scripts/build-client.mjs` | 通过 `esbuild` 将 `ui/index.js` 打包为根目录 `client.js`（保持零前端运行依赖） |
+| `test/` | 离线单元测试（`node:test`）与 `test/probes/` 下 10 个回归探针（不打进发布包） |
+| `eslint.config.mjs` | ESLint 静态检查配置（覆盖 `index.js`、`src/`、`ui/`、`scripts/*.mjs`、`test/**/*.mjs`） |
+| `.github/workflows/ci.yml` | CI 工作流（依次执行 `build:client`、产物一致性检查、`lint`、`test` 与 `selftest`） |
+| `docs/维护规范.md` | 长期维护规范（`pack.js` 冻结原则、新渠道接入规范、提交前校验流程） |
 | `vendor/channel-pack/pack.js` | 内置渠道包运行时产物；已剥离内联 `undici` 与 `jose`，改为从 `package.json` 正式依赖导入 |
 
 ## 开发、构建与安装依赖
 
-精简重构新增了 2 个运行时依赖（`jose`、`undici`）和 1 个开发依赖（`esbuild`），均已在根目录 `package.json` 中声明。
+根目录 `package.json` 声明了 2 个运行时依赖（`jose`、`undici`）和 2 个开发依赖（`esbuild`、`eslint`）。
 
 - **拉取或覆盖源码后**：先执行 `npm install` 安装依赖。若覆盖到 DSH 宿主 profile 中运行，需确保对应依赖（尤其是 `jose`、`undici`）已在目标环境中安装。
-- **修改 `ui/` 前端源码后**：执行 `npm run build:client` 重新生成根目录 `client.js`。
-- **自检验证**：执行 `npm run selftest` 检查入口语法、宿主半身导入、`apply()` 试跑、全仓 AST 未声明标识符检查（`index.js`、`ui/**/*.js`、`src/**/*.js`），以及在隔离 `vm` 里加载 `client.js`、执行 `apply()`、递归渲染设置页到全部渠道卡并执行 `useEffect`/清理函数的挂载冒烟测试。
+- **构建前端产物**：修改 `ui/` 源码后执行 `npm run build:client`，重新生成根目录 `client.js`（提交前须保持与 `ui/` 同步）。
+- **静态检查**：执行 `npm run lint`（`eslint .`），检查未声明变量、重复键、不可达代码与未使用变量。
+- **离线测试**：执行 `npm test`（`node --test test/*.test.mjs`），运行离线单元测试（包含 `cdp-capture`、`qwenwork-stream`、`store-and-sync`）与 10 个离线回归探针。
+- **自检验证**：执行 `npm run selftest`，检查入口语法、宿主半身导入、`apply()` 试跑，以及在隔离 `vm` 中加载 `client.js`、执行 `apply()`、递归渲染设置页到全部渠道卡并执行 `useEffect`/清理函数的挂载冒烟测试。
 
 ## 修过的坑
 
