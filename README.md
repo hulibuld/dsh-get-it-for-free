@@ -19,7 +19,7 @@ pnpm add dsh-get-it-for-free
 
 从 3.8.2 起，`/api/get-it-for-free` 下的路由由插件自己守门：先查 Host / Origin 是否同源回环，再校验页面从 `/handshake` 拿到的一次性进程内令牌。DSH 0.3 的宿主把 `/api` 整片按 `auth: required` 处理，凭据链一出错就回 503，设置页便显示「无法连接插件后端 / admission unavailable」；3.8.1 的 npm 包里还没有这个修法，装到新机器上就会撞上，升级到 3.8.2 即可。写入类请求（改设置、登录、退出等）仍会再走一遍宿主的凭据校验。
 
-3.8.3 这一版修了几处会中断会话的毛病：CodeArts 续期加了跨进程锁，豆包只列对话类模型，热重载后取凭据改从最新的插件实例取，DevEco Code 每个会话固定 Chat-Id。细节见下面「修过的坑」。
+3.8.3 这一版修了几处会中断会话的毛病：CodeArts 续期加了跨进程锁，豆包只列对话类模型，热重载后取凭据改从最新的插件实例取，DevEco Code 每个会话固定 Chat-Id。
 
 ## 支持的渠道
 
@@ -158,7 +158,7 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 | `scripts/build-client.mjs` | 通过 `esbuild` 将 `ui/index.js` 打包为根目录 `client.js`（保持零前端运行依赖） |
 | `test/` | 离线单元测试（`node:test`）与 `test/probes/` 下 10 个回归探针（不打进发布包） |
 | `eslint.config.mjs` | ESLint 静态检查配置（覆盖 `index.js`、`src/`、`ui/`、`scripts/*.mjs`、`test/**/*.mjs`） |
-| `.github/workflows/ci.yml` | CI 工作流（依次执行 `build:client`、产物一致性检查、`lint`、`test` 与 `selftest`） |
+| `.github/workflows/ci.yml` | CI 工作流（依次执行 `lint`、`test` 与语法检查） |
 | `docs/维护规范.md` | 长期维护规范（`pack.js` 冻结原则、新渠道接入规范、提交前校验流程） |
 | `vendor/channel-pack/pack.js` | 内置渠道包运行时产物；已剥离内联 `undici` 与 `jose`，改为从 `package.json` 正式依赖导入 |
 
