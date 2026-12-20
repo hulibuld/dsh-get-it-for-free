@@ -59,3 +59,16 @@ export class QwenAuthError extends Error {
     };
   }
 }
+
+const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu;
+const SECRET_KV_RE = /(\b(?:code|token|refresh_token|access_token|id_token|secret|password)=)[^&\s]+/giu;
+const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/giu;
+
+export function safeMessage(error) {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  return raw
+    .replace(JWT_RE, '[redacted token]')
+    .replace(BEARER_RE, '$1[redacted]')
+    .replace(SECRET_KV_RE, '$1[redacted]')
+    .slice(0, 500);
+}

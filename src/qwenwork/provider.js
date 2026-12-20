@@ -8,17 +8,20 @@ import {
   publicAccount,
   writeStore,
 } from './account-store.js'
-import { requestTokenRefresh } from './auth.js'
-import { startChatShim } from './chat-shim.js'
+import { getValidToken, requestTokenRefresh } from './auth.js'
+import { createQwenWorkChatClient } from './chat-shim.js'
 import { createCatalogStore } from './catalog.js'
-import { getAccountContext, getValidCredential, getValidToken } from './credentials-seam.js'
-import { readSseFrames } from '../sdk/sse.js'
 import { resolveGatewayEndpoint, relaxTlsForVpc } from './endpoint.js'
-import { clearLocalCredential, describeHold, getLocalCredential } from './local-credentials.js'
+import {
+  clearLocalCredential,
+  describeHold,
+  getAccountContext,
+  getLocalCredential,
+  getValidCredential,
+} from './local-credentials.js'
 import { decodeJwt, startDeviceLogin } from './login-device-flow.js'
 import { FALLBACK_QWENWORK_MODELS, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS } from './models.js'
 import { fetchAccountOverview } from './rest.js'
-import { createChannel } from '../channel.js'
 import { toChatMessages, toToolDefs } from '../messages.js'
 import { finishReason, readStream } from '../stream.js'
 
@@ -71,11 +74,13 @@ function nameOf(entry, id) {
 // @param options.logger - 日志（默认 console）。
 export function createQwenWork({ logger = console, onTopology = () => {}, readImage } = {}) {
   const catalog = createCatalogStore(FALLBACK_QWENWORK_MODELS)
-  let shim = null
-  let starting = null
   let disposed = false
   let lastError = ''
   let modelError = ''
+  const chatClient = createQwenWorkChatClient({
+    getCredential: () => resolveCredential(),
+    logger,
+  })
 
 // 服务端的 refresh_token 是单代际轮换的：换到新的就必须立刻落盘，否则下一次
   async function refreshAccount(account) {
@@ -186,11 +191,9 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     return next.store.accounts.find(row => row.id === seed.id) ?? null
   }
 
-// 换账号 = 换 token，所以 shim 里那条签名会话必须跟着重建。
+  // 换账号 = 换 token，清空签名会话以便下次请求按新凭据重建。
   function recycleShim() {
-    const closing = shim?.close
-    shim = null
-    if (typeof closing === 'function') Promise.resolve(closing()).catch(() => {})
+    chatClient.resetSession()
   }
   function accountList() {
     const store = readState()
@@ -250,31 +253,6 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     recycleShim()
     onTopology()
     return { ok: true, accounts: accountList().accounts, activeAccountId: next.store.activeAccountId }
-  }
-  async function ensureShim() {
-    if (disposed) return null
-    if (shim !== null) return shim
-    if (starting !== null) return starting
-    starting = (async () => {
-      try {
-        const started = await startChatShim({
-// 否则会和宿主里 t1 那一侧形成两套凭据代际。
-          getCredential: () => resolveCredential(),
-          logger,
-        })
-        shim = started
-        lastError = ''
-        logger.info?.(`get-it-for-free: 千问办公 shim 监听 127.0.0.1:${started.port}`)
-        return started
-      } catch (error) {
-        lastError = error?.message ?? String(error)
-        logger.warn?.(`get-it-for-free: 千问办公 shim 启动失败：${lastError}`)
-        return null
-      } finally {
-        starting = null
-      }
-    })()
-    return starting
   }
   async function refresh(force = false) {
     if (disposed || catalog.shouldRefresh(force) !== true) return catalog.models()
@@ -338,7 +316,7 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
           }
         })
         .filter(row => row !== null),
-      shimPort: shim?.port ?? null,
+      shimPort: null,
       login: loginRun === null ? null : { url: loginRun.url, pending: loginRun.pending },
       error: lastError === '' ? undefined : lastError,
       refreshError: modelError === '' ? undefined : modelError,
@@ -406,54 +384,36 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     return body
   }
   async function* stream(options, modelId) {
-    const running = await ensureShim()
-    if (running === null) {
-      throw new Error(
-        `千问办公还没接上：先在本机 QwenWork 桌面端登录一次（${lastError === '' ? '未找到凭据' : lastError}）`,
-      )
-    }
-    const channel = createChannel()
+    const body = await buildBody(options, modelId)
     const controller = new AbortController()
     const signal = options?.signal
     if (signal !== undefined && signal !== null) {
       if (signal.aborted === true) { try { controller.abort() } catch { /* 已经断了 */ } }
-// abort 回调里不能抛：宿主对未捕获异常直接 process.exit（2026-11-28 闪退
+      // abort 回调里不能抛：宿主对未捕获异常直接 process.exit。
       else signal.addEventListener('abort', () => { try { controller.abort() } catch { /* 已经断了 */ } }, { once: true })
     }
-    void (async () => {
-      let response
+    const chunks = chatClient.stream(body, { signal: controller.signal })
+    async function* serializeChunks() {
       try {
-        response = await fetch(running.baseUrl, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${running.sharedSecret}`,
-            accept: 'text/event-stream',
-          },
-          body: JSON.stringify(await buildBody(options, modelId)),
-          signal: controller.signal,
-        })
-      } catch (error) {
-        channel.push(new Error(`千问办公：本地 shim 请求失败（${error?.message ?? error}）`))
-        return
-      }
-      if (!response.ok || response.body === null) {
-        const text = await response.text().catch(() => '')
-        channel.push(new Error(`千问办公：上游返回 ${response.status} ${text.slice(0, 200)}`))
-        return
-      }
-      try {
-        for await (const payload of readSseFrames(response.body, { parseJson: false })) {
-          channel.push(payload)
+        for await (const chunk of chunks) {
+          yield JSON.stringify(chunk)
         }
-        channel.push(undefined)
       } catch (error) {
-        channel.push(error instanceof Error ? error : new Error(String(error)))
+        const status = error?.status
+        const detail = error?.message ?? String(error)
+        const prefix = typeof status === 'number' && !detail.includes(`HTTP ${status}`)
+          ? `千问办公：上游返回 ${status} ${detail}`
+          : `千问办公：${detail}`
+        throw Object.assign(new Error(prefix), {
+          ...(typeof status === 'number' ? { status } : {}),
+          ...(error?.code === undefined ? {} : { code: error.code }),
+          ...(error?.errorType === undefined ? {} : { errorType: error.errorType }),
+        })
       }
-    })().catch(() => {})
+    }
 
-// readStream 只把上游的 finish 记进快照，不产出 finish 块 —— 而宿主的块协议
-    const outcome = yield* readStream(channel.read(), 'chat', new Map(), () => Date.now(), {})
+    // readStream 消费 JSON 字符串帧并负责块协议与错误分类。
+    const outcome = yield* readStream(serializeChunks(), 'chat', new Map(), () => Date.now(), {})
     if (outcome.sawUsage === true) yield { type: 'usage', usage: outcome.usage }
     yield { type: 'finish', reason: outcome.brokenToolCall === true ? { kind: 'max-tokens' } : finishReason(outcome.finish) }
   }
@@ -632,10 +592,6 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     }
   }
   async function runPlain({ modelId, messages, maxTokens, timeoutMs }) {
-    const running = await ensureShim()
-    if (running === null) {
-      return { ok: false, message: lastError === '' ? '千问办公还没接上：先登录一次' : lastError }
-    }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     if (typeof timer.unref === 'function') timer.unref()
@@ -643,22 +599,17 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     let firstMs = 0
     let text = ''
     try {
-      const response = await fetch(running.baseUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${running.sharedSecret}`,
-          accept: 'text/event-stream',
-        },
-        body: JSON.stringify({ model: modelId, messages, stream: true, max_tokens: maxTokens }),
-        signal: controller.signal,
-      })
-      if (!response.ok || response.body === null) {
-        const detail = await response.text().catch(() => '')
-        return { ok: false, message: `上游返回 ${response.status} ${detail.slice(0, 200)}`.trim() }
-      }
-      for await (const parsed of readSseFrames(response.body)) {
-        const delta = parsed?.choices?.[0]?.delta?.content
+      const body = { model: modelId, messages, stream: true, max_tokens: maxTokens }
+      for await (const chunk of chatClient.stream(body, { signal: controller.signal })) {
+        if (chunk?.error) {
+          return {
+            ok: false,
+            firstMs,
+            totalMs: Date.now() - startedAt,
+            message: String(chunk.error.message ?? 'upstream error'),
+          }
+        }
+        const delta = chunk?.choices?.[0]?.delta?.content
         if (typeof delta === 'string' && delta !== '') {
           if (firstMs === 0) firstMs = Date.now() - startedAt
           text += delta
@@ -667,13 +618,17 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
       return { ok: true, text, firstMs, totalMs: Date.now() - startedAt }
     } catch (error) {
       const aborted = controller.signal.aborted === true
+      const status = error?.status
+      const detail = error?.message ?? String(error)
       return {
         ok: false,
         firstMs,
         totalMs: Date.now() - startedAt,
         message: aborted
           ? `等了 ${Math.round(timeoutMs / 1000)} 秒还没回完`
-          : `请求失败：${error?.message ?? error}`,
+          : typeof status === 'number' && !detail.includes(`HTTP ${status}`)
+            ? `上游返回 ${status} ${detail}`.trim()
+            : `请求失败：${detail}`,
       }
     } finally {
       clearTimeout(timer)
@@ -757,7 +712,6 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
   }
   const prime = setTimeout(() => {
     void refresh(false)
-    void ensureShim()
   }, 3_000)
   if (typeof prime.unref === 'function') prime.unref()
   return {
@@ -827,9 +781,7 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     dispose() {
       disposed = true
       clearTimeout(prime)
-      const closing = shim?.close
-      shim = null
-      if (typeof closing === 'function') Promise.resolve(closing()).catch(() => {})
+      chatClient.dispose()
     },
   }
 }

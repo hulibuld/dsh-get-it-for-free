@@ -73,15 +73,3 @@ export function displayName(info) {
   if (info.isNew === true) parts.push('新');
   return parts.join(' · ');
 }
-
-function describeModel(info) {
-  const rate = formatRate(info.billingRate);
-  const ctx = info.contextWindow >= 1000000 ? '1M' : `${Math.round(info.contextWindow / 1000)}K`;
-  return [
-    info.supportsImages === true ? '视觉' : '仅文本',
-    ctx,
-    rate === '' ? undefined : rate === '免费' ? '免费' : rate,
-  ]
-    .filter(Boolean)
-    .join(' · ');
-}

@@ -21,14 +21,6 @@ export function extractData(line) {
   return extractSseData(line);
 }
 
-function decodeUtf8(bytes) {
-  try {
-    return new TextDecoder('utf-8').decode(bytes);
-  } catch {
-    return '';
-  }
-}
-
 export function parseQwenWorkFrame(payload) {
   if (typeof payload !== 'string') return { kind: 'skip' };
 // 明确接受两种形态，避免这个边界成为隐蔽的踩坑点。

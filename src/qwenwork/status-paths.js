@@ -1,1 +1,0 @@
-export const QWENWORK_STATUS_PATH = '/plugins/dsh-qwenwork-connect/status';

@@ -2,7 +2,6 @@
 
 import { writeFileAtomicSync, writeJsonAtomicSync } from '../sdk/store.js';
 import fs from 'node:fs';
-import path from 'node:path';
 import { QwenAuthError, ErrorCode } from './errors.js';
 import { decryptV10, encryptV10, isTokenExpired, loadCredentials } from './credentials.js';
 

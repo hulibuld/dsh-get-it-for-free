@@ -266,8 +266,3 @@ export function isTokenExpired(creds, skewMs = 60_000, now = Date.now()) {
   if (at === null) return false;
   return at.getTime() - skewMs <= now;
 }
-
-function maskId(id) {
-  if (typeof id !== 'string' || id.length <= 8) return id ?? null;
-  return `${id.slice(0, 8)}...`;
-}

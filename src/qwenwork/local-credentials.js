@@ -1,12 +1,13 @@
 // `~/.dsh/qwenwork-desktop.json`（字段契约见 `login-device-flow.js` 的
 
 import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 
-import { requestTokenRefresh } from './auth.js'
+import { getValidToken, requestTokenRefresh } from './auth.js'
+import { isTokenExpired, loadCredentials } from './credentials.js'
+import { relaxTlsForVpc, resolveGatewayEndpoint } from './endpoint.js'
+import { ErrorCode, QwenAuthError } from './errors.js'
 import { decodeJwt, resolveCredentialPath } from './login-device-flow.js'
-import { isTokenExpired } from './credentials.js'
+import { fetchAccountOverview } from './rest.js'
 
 const EXPIRY_SKEW_MS = 120_000
 
@@ -90,4 +91,47 @@ export function clearLocalCredential(explicit) {
   } catch {
     return false
   }
+}
+
+function unwrapToken(value) {
+  if (typeof value === 'string') {
+    if (value === '') {
+      throw new QwenAuthError(ErrorCode.CREDENTIALS_MISSING, '凭据中的 token 为空。', {
+        recovery: '请重新登录千问办公桌面应用。',
+      })
+    }
+    return value
+  }
+  if (typeof value === 'object' && value !== null) {
+    const token = value.token
+    if (typeof token === 'string' && token !== '') return token
+  }
+  throw new QwenAuthError(
+    ErrorCode.CREDENTIALS_MISSING,
+    `凭据模块返回的 token 形态不符合预期（收到 ${typeof value}）。`,
+    { recovery: '内部接口不匹配，请联系插件维护者。' },
+  )
+}
+
+export async function getValidCredential(opts = {}) {
+  const raw = await getValidToken(opts)
+  if (typeof raw === 'object' && raw !== null && typeof raw.credentials === 'object' && raw.credentials !== null) {
+    return raw.credentials
+  }
+  const token = unwrapToken(raw)
+  return { ...loadCredentials(opts), token }
+}
+
+export async function getAccountContext(opts = {}) {
+  const hinted = typeof opts.baseUrl === 'string' ? opts.baseUrl : ''
+  const credential = await getValidCredential({
+    ...opts,
+    fetchImpl: opts.fetchImpl ?? relaxTlsForVpc(hinted),
+  })
+  const token = typeof credential?.token === 'string' ? credential.token : unwrapToken(credential)
+  const baseUrl = opts.baseUrl ?? resolveGatewayEndpoint(
+    typeof credential === 'object' && credential !== null && credential.token ? credential : { token },
+  )
+  const fetchImpl = opts.fetchImpl ?? relaxTlsForVpc(baseUrl)
+  return fetchAccountOverview(token, { ...opts, baseUrl, fetchImpl })
 }
