@@ -14644,7 +14644,9 @@ var RaccoonAdapter = class extends LlmAdapter8 {
       }
     };
     const tried = /* @__PURE__ */ new Set();
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let busyRetries = 0;
+    const maxBusyRetries = resolveRaccoonBusyRetries();
+    for (;;) {
       if (accountId) tried.add(accountId);
       let emitted = false;
       try {
@@ -14683,15 +14685,36 @@ var RaccoonAdapter = class extends LlmAdapter8 {
         }
         return;
       } catch (error) {
-        const failoverable = error instanceof LlmError11 && (error.code === "QUOTA_EXCEEDED" || error.code === "RATE_LIMIT");
-        if (options.signal?.aborted || !failoverable) throw error;
-        if (accountId) {
-          const resetAt = error.code === "QUOTA_EXCEEDED" ? nextUtc8DayStartMs() : Date.now() + 6e4;
-          await this.options.accountPool?.updateModelRateLimit(accountId, options.model, resetAt);
+        const quota = error instanceof LlmError11 && error.code === "QUOTA_EXCEEDED";
+        const busy = error instanceof LlmError11 && error.code === "RATE_LIMIT";
+        if (options.signal?.aborted || (!quota && !busy)) throw error;
+        if (accountId && quota) {
+          await this.options.accountPool?.updateModelRateLimit(accountId, options.model, nextUtc8DayStartMs());
         }
-        if (emitted || attempt === 2 || this.options.nextAccount === void 0) throw error;
-        const next = await this.options.nextAccount(options.model, tried);
-        if (next === void 0 || tried.has(next.accountId)) throw error;
+        if (emitted || this.options.nextAccount === void 0) throw error;
+        let next = await this.options.nextAccount(options.model, tried);
+        if (next !== void 0 && tried.has(next.accountId)) next = void 0;
+        if (next === void 0 && busy) {
+          if (busyRetries >= maxBusyRetries) throw error;
+          busyRetries += 1;
+          const delayMs = Math.min(8e3, 500 * 2 ** (busyRetries - 1)) + Math.floor(Math.random() * 250);
+          await new Promise((resolve) => {
+            let timer;
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            timer = setTimeout(() => {
+              options.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, delayMs);
+            options.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+          if (options.signal?.aborted) throw error;
+          tried.clear();
+          next = await this.options.nextAccount(options.model, tried);
+        }
+        if (next === void 0) throw error;
         accountId = next.accountId;
         credential = next.credential;
         if (isRaccoonExpired(credential)) {
@@ -14708,6 +14731,10 @@ function resolveFirstTokenTimeoutMs8() {
 function resolveChunkTimeoutMs8() {
   const raw = Number(process.env.DSH_RACCOON_CHUNK_TIMEOUT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : 12e4;
+}
+function resolveRaccoonBusyRetries() {
+  const raw = Number(process.env.DSH_RACCOON_BUSY_RETRIES);
+  return Number.isFinite(raw) && raw >= 0 ? Math.min(10, Math.floor(raw)) : 5;
 }
 function registerRaccoonLlm(ctx, options) {
   const product = options.product ?? RACCOON;
