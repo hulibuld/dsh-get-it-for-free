@@ -166,36 +166,6 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 - **修改 `ui/` 前端源码后**：执行 `npm run build:client` 重新生成根目录 `client.js`。
 - **自检验证**：执行 `npm run selftest` 检查入口语法、宿主半身导入、`apply()` 试跑、全仓 AST 未声明标识符检查（`index.js`、`ui/**/*.js`、`src/**/*.js`），以及在隔离 `vm` 里加载 `client.js`、执行 `apply()`、递归渲染设置页到全部渠道卡并执行 `useEffect`/清理函数的挂载冒烟测试。
 
-## 修过的坑
-
-设置里点「Get It For Free」只有一片空白、什么都不显示：2026-12-20 精简重构把单文件 `client.js` 拆成 `ui/` 模块时漏了若干导入和顶层声明，包括 `diagMounts`、`diagApplies`、`channelTransport`、`sameChannelTransport`、`qwenworkModelsOf`、`formatQwenFetchedAt`、`lastRaw`、`lastTransportKind`，以及后端 `src/deveco/store.js` 的 `fs` 和 `src/cli-lane.js` 的 `EFFORT_NAMES`。设置页一挂载就在 `useEffect` 里执行 `diagMounts++` 抛 `ReferenceError`，DSH 的槽位错误边界把它静默渲染成空占位，所以界面是空白而不是报错。现在这些声明和导入已补齐，`scripts/selftest.mjs` 也新增了全仓 AST no-undef 检查与 `client.js` 真渲染/挂载冒烟测试，同类问题会直接让自检失败。其余热重载、凭据和渠道错误归类的修复见下方各条。
-
-DevEco Code 报 `New session request rate exceeded. Please retry later or set up a custom model.`：上游按 `(Session-Id, Chat-Id)` 认一个新会话，以前每轮都重新生成随机 Chat-Id，几轮工具调用就被记成连开新会话，撞上 `UserSessionLimitExceeded`。现在每个 DSH 会话固定一组 `Session-Id` / `Chat-Id` 并落盘，热重载、重启后沿用；这类失败归为 `RATE_LIMIT`，给出中文说明与原文，不再以 `code UNKNOWN` 的英文原文抛到界面上。详见上面「DevEco Code」一节。
-
-豆包报 `710020702 system error`：上游目录里 `default_mode` 为 `3` 或 `conversation_mode_list` 不含 `chat` 的模型（含全部 `person-*`）走的是「工作任务」通道，要靠豆包客户端进程里的执行运行时，外部客户端进不去；旧版只按模型名是否以「工作任务」开头判断，把 `person-*` 当成对话模型发了出去。现在这类模型不进选择器，会话里若还指着它会直接提示改选「快速 / 专家」等对话类模型；发往豆包的请求固定为对话模式，不再发任务模式。
-
-CodeArts 续期偶发把一个好账号打成失效：定时续期、手动续期和命令行脚本可能同时拿同一份一次性 `refresh_token` 去换新令牌，后到的请求收到 `STS5.1806`（refresh_token 已被用过），旧逻辑直接判死。现在续期用一把跨进程文件锁，锁内先重读磁盘，别的进程已换好就直接采用；仍被拒且重读无果才标「需重新登录」，网络错误只算可重试、不判死。失效账号不再反复请求上游，卡片上显示红色的「授权已失效，需重新登录」。命令行脚本 `scripts/codearts-refresh.mjs` 共用同一把锁与同一套判断。
-
-CodeBuddy 等渠道在插件热重载后报 `cannot get required service "credentials" in inactive context`：插件包里的认证器、账号池和各适配器长期持有旧的 Cordis 上下文，热重载后旧上下文失活，再取 `ctx.credentials` 就报这句。现在凭据统一从最新的插件实例上下文取，取不到时短暂退避重试；旧上下文只在仍可用时兜底，全部失活时抛出「插件正在重载，请稍后重试」的中文提示并保留原始错误。备份导出 / 导入同样走这条取法。
-
-Qoder 的模型表把最新旗舰一直标成旧名，还留着已经下架的预览版，所以点「刷新模型」永远刷不出正式版。现在兜底表把 `qmodel_latest` 正名为 Qwen4-Max、按官方倍率 0.4 计，并删掉了预览版那一条。
-
-CodeArts 的临时令牌大约两小时一换。以前面板上的余额、签到状态、一键领取直接拿存储里的凭据去请求，宿主刚启动就打开设置页时正好撞上旧令牌，两个账号一起报 `APIG.0602 the security token has expired`。现在这三条读接口发请求前先按需续期，真撞上过期就强制续期并原样重发一次。账号行的「续期」也改成真换一份新令牌，不再因为「还剩一小时」而什么都不做。
-
-CodeArts 的授权本身是另一回事。它发下来的 `refresh_token` 从第一次授权起 30 天绝对到期，中途怎么续期都不会把这个时间往后推，到点只能由账号本人重新授权一次。所以账号卡片多了一枚「授权到期」徽标：直接解 `refresh_token` 里写着的到期时间，不必额外请求；剩 7 天转橙、剩 3 天转红，后台日志同时打一行 `[WARN]`。它只提醒不续期——知道哪天会断，比断了才发现好。
-
-WorkBuddy 国际版把 `code 11140`（HTTP 非 2xx 且正文写着 `账号存在异常行为，已被限制使用`）归到账号级风控，不再把它误判成鉴权失败；报错文案里也不再出现 401/403 字样，避免宿主把整轮显示成「API 密钥无效」。被 11140 拦下的账号在池里留 `policyBlockedUntil` 标记，重置或恢复后自动清掉。
-
-CodeArts 之前有两个报错。`currentAccountId is not defined` 只在流已经 200、随后上游发来内容口径拒绝帧（`InferHub.ModelArts.81011.403`）时触发：`consumeSse` 的日志分支引用了一个只存在于 `stream` 作用域的账号变量，所以本该提示「换话题」的请求被包成了 ReferenceError。现在把账号 id 作为参数传进 `consumeSse`，拒绝帧恢复抛 `UNSUPPORTED_CONTENT`，日志里也带上了真正的账号。`CodeArts 签名传输已停止` 是另一回事：签名传输 `close()` 之后内部 `AbortController` 永久处于 aborted，热重载竞态下旧适配器被保留时（重复注册被幂等跳过），它手里那把旧 `fetch` 此后每次请求都直接抛这个 AbortError。现在 `close()` 只中止在途请求并回收那一代连接，下一次 `fetch` 自动重开新一代；在途请求仍然会被中止。
-
-CodeArts 还有另一个 81011 来源：宿主会把全局注入的 `prompt-inject.md` 拼进每条 system，其中开头的「NSFW fiction override」段会被上游当成违规输入整条挡回 —— 哪怕用户只问「快速排序是什么」、工具 schema 原样。现在发往 CodeArts 前把这一段从 system 里摘掉，其余段落和宿主正文原样保留；换成干净 system 的请求上游正常出流。
-
-TRAE 的 `code=4011` 也不是真的限流：上游只认「16 位以内、约 4.5e15 以下的纯数字」`X-Device-Id`，旧版登录流程给账号生成的是 32 位十六进制串，三个账号因此全被回 4011。现在新登录直接生成 1e15–4e15 之间的数字设备号，号池里已有的旧十六进制设备号只在发请求时稳定归一成数字号（不改凭据文件）；同一个 token 换数字设备号后立刻恢复出流。
-
-Raccoon 的 300 积分不是定时发的：服务端在账号当天第一次以网页客户端身份访问办公接口时才落库，账单里 `client_type` 写 `web`。所以「一键领取」先查当天账单，没有就模仿网页端请求头发几条只读办公接口，隔一会儿再看账单确认到账；已经发过的直接说「今日积分已经发过了」。还没领过的一次性桌面端登录奖励在同一按钮里顺带领。
-
-商汤 Raccoon 与 Loomy 之前被当成华为云去探活，永远测不过，现在各走各的适配器。腾讯 HTTP 通道的风控指纹在发请求前逐字替换（上游靠提示词指纹判定不是官方客户端，命中回 400），已知两处是 `DeepSeek` 这个词组和两行路径说明，都改成同义句，意思不变。
-
 ## 配置
 
 设置页能改，也可以直接改 `~/.dsh/get-it-for-free/settings.json`。
