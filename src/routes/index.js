@@ -1,13 +1,16 @@
 import { admissionMessage } from '../app/helpers.js'
 import { tokenMatches } from '../launch-token.js'
 import { isReadOnlyRoute, presentedToken, rejectionFor } from '../trust.js'
+import { handleCapyRoutes } from './capy.js'
 import { handleChannelRoutes } from './channels.js'
+import { handleDeepSeekWebRoutes } from './deepseek-web.js'
 import { handleDevecoRoutes } from './deveco.js'
 import { handleDoubaoRoutes } from './doubao.js'
 import { handleGatewayRoutes } from './gateway.js'
 import { handleMeooWebRoutes } from './meoo-web.js'
 import { handleModelRoutes } from './models.js'
 import { handleQwenWorkRoutes } from './qwenwork.js'
+import { handleSearchRoutes } from './search.js'
 import { handleSettingsRoutes } from './settings.js'
 import { handleTokenSaverRoutes } from './token-saver.js'
 
@@ -17,6 +20,9 @@ const ROUTE_HANDLERS = [
   handleModelRoutes,
   handleDoubaoRoutes,
   handleDevecoRoutes,
+  handleCapyRoutes,
+  handleDeepSeekWebRoutes,
+  handleSearchRoutes,
   handleQwenWorkRoutes,
   handleMeooWebRoutes,
   handleGatewayRoutes,

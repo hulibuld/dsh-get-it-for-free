@@ -45,7 +45,7 @@ const Chevron = () => h('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' }, 
 const btn = (cls, props, label) => h('button', { type: 'button', className: cls, ...props }, label)
 
 function ChannelCard(props) {
-  const { channel, status, rpc, t, onError, onChanged, onRemove, autoLogin = false, onAutoSettled } = props
+  const { channel, status, rpc, t, onError, onChanged, onRemove, autoLogin = false, onAutoSettled, extraSection = null } = props
   const [open, setOpen] = useState('accounts')
   const [apiKeyOpen, setApiKeyOpen] = useState(false)
   const [accounts, setAccounts] = useState(undefined)
@@ -159,6 +159,7 @@ function ChannelCard(props) {
   const [balanceLoading, setBalanceLoading] = useState(false)
   const balancePending = useRef(null)
   const balanceGeneration = useRef(0)
+  const creditGeneration = useRef(0)
   const claimPending = useRef(false)
   const creditCapability = CHANNEL_CREDITS[channel.id]
   const zcodeProvider = 'bigmodel'
@@ -212,10 +213,20 @@ function ChannelCard(props) {
   }, [busy, rpc, loadModels, channel, t, flashNotice, onError])
   const loadCredits = useCallback(async () => {
     if (!CHANNEL_CREDITS[channel.id]?.status) return
+    const generation = ++creditGeneration.current
     try {
       const value = await rpc('credits.status', { provider: channel.id })
-      setCredits(value?.accounts ?? [])
-    } catch { setCredits([]) }
+      if (generation !== creditGeneration.current) return
+      const rows = Array.isArray(value?.accounts) ? value.accounts : null
+      if (rows === null) return
+      setCredits(previous => {
+        const known = new Map((previous ?? []).map(row => [row.accountId, row.status]))
+        return rows.map(row => {
+          const prior = known.get(row.accountId)
+          return row.status == null && prior != null ? { ...row, status: prior } : row
+        })
+      })
+    } catch { /* 保留上一次已知签到状态，别让一次刷新失败把徽章清空 */ }
   }, [rpc, channel.id])
   const loadBalances = useCallback((afterWrite = false) => {
     if (!CHANNEL_CREDITS[channel.id] || !rpc) return Promise.resolve()
@@ -315,7 +326,7 @@ function ChannelCard(props) {
       try {
         const value = await rpc('login.window', {}, 360_000)
         if (value?.ok === true) {
-          setNotice(t('chan.paste.done')); onChanged()
+          setNotice(t('chan.login.windowDone').replace('{name}', channel.name)); onChanged()
           await loadAccounts(); void loadModels(); void loadCredits(); void loadBalances(true)
         } else {
           setNotice(t('chan.login.failed').replace('{reason}', String(value?.error ?? '登录窗没完成')))
@@ -440,8 +451,16 @@ function ChannelCard(props) {
       const results = value?.results ?? []
       const failed = results.filter(row => row.outcome?.kind === 'failed')
       const ineligible = results.filter(row => row.outcome?.kind === 'ineligible')
+      const already = results.filter(row => row.outcome?.kind === 'already-claimed')
+      const alreadyCredit = already.reduce((sum, row) => {
+        const amount = Number(row.outcome?.credit)
+        return sum + (Number.isFinite(amount) && amount > 0 ? amount : 0)
+      }, 0)
       const parts = []
       if (claimed > 0) parts.push(t('chan.claim.result').replace('{count}', String(claimed)).replace('{credit}', String(credit)))
+      if (already.length > 0) parts.push(alreadyCredit > 0
+        ? t('chan.claim.alreadyCredit').replace('{count}', String(already.length)).replace('{credit}', String(alreadyCredit))
+        : t('chan.claim.already').replace('{count}', String(already.length)))
       if (failed.length > 0) parts.push(t('chan.claim.failed').replace('{reason}', failed.map(row => row.outcome.message).join('；')))
       if (ineligible.length > 0) parts.push(t('chan.claim.ineligible').replace('{count}', String(ineligible.length)).replace('{reason}', ineligible[0]?.outcome?.message ?? ''))
       setNotice(parts.length > 0 ? parts.join('；') : t('chan.claim.none'))
@@ -545,6 +564,7 @@ function ChannelCard(props) {
       onRun: () => { void runDailyLogin() }, onAuto: enabled => { void toggleDailyAuto(enabled) },
     }) : null,
     typeof channel.noteKey === 'string' ? h('p', { className: 'ofm_note ofm_channote' }, t(channel.noteKey)) : null,
+    extraSection,
     notice !== '' ? h('p', { className: 'ofm_note' }, notice) : null,
     balanceError !== '' ? h('p', { className: 'ofm_balanceerror', role: 'alert' }, t('chan.credits.failed').replace('{reason}', balanceError))
       : balanceFailures > 0 ? h('p', { className: 'ofm_balanceerror', role: 'status' }, t('chan.credits.partial').replace('{count}', String(balanceFailures))) : null,
@@ -655,7 +675,7 @@ function ChannelCard(props) {
       h('p', { className: 'ofm_note ofm_scanline' }, t('chan.login.waiting'))),
     foot: h(Fragment, null,
       login.url === '' ? null : h('a', { className: 'ofm_btn primary', href: login.url, target: '_blank', rel: 'noreferrer noopener' }, t('chan.login.open')),
-      btn('ofm_btn ghost', { onClick: () => { if (channel.id === 'deveco' && rpc) void Promise.resolve(rpc('login.cancel', {})).catch(() => {}); setLogin(null) } }, t('chan.login.cancel'))),
+      btn('ofm_btn ghost', { onClick: () => { if (['deveco', 'capy', 'deepseek-web'].includes(channel.id) && rpc) void Promise.resolve(rpc('login.cancel', {})).catch(() => {}); setLogin(null) } }, t('chan.login.cancel'))),
   })
   const degradeModal = degrade === null ? null : h(DialogModal, {
     label: t('chan.degrade.title').replace('{name}', degrade.name ?? ''),

@@ -10,6 +10,25 @@ const ROUTES = {
   'POST /eac/logout': ({ deps }) => deps.eacAuth.logout(),
 }
 
+// 续期结果是上一轮 sweep 的快照：只有它记录的访问令牌到期时间仍与账号池一致时才可信。
+// 账号重新登录或令牌已续期后，旧快照里的 needsRelogin / 过期天数不能再覆盖新状态。
+export function mergeCodeArtsRefresh(accounts, last) {
+  const byId = new Map((last?.accounts ?? []).map(entry => [entry.id, entry]))
+  return accounts.map(row => {
+    const auth = byId.get(row.id)
+    const toMs = value => (typeof value === 'string' ? Date.parse(value) : Number(value))
+    const sweepMs = toMs(auth?.newExpiresAt ?? auth?.expiresAt)
+    const rowMs = toMs(row?.expiresAt)
+    if (auth === undefined || !Number.isFinite(sweepMs) || !Number.isFinite(rowMs) || sweepMs !== rowMs) return row
+    const merged = auth.authExpiresAt !== undefined || auth.authDaysLeft !== undefined
+      ? { ...row, authExpiresAt: auth.authExpiresAt ?? null, authDaysLeft: auth.authDaysLeft ?? null }
+      : row
+    return auth.needsRelogin === true || merged.needsRelogin === true
+      ? { ...merged, needsRelogin: true, needsReloginAt: auth.needsReloginAt ?? merged.needsReloginAt ?? null }
+      : merged
+  })
+}
+
 const ANY_METHOD_ROUTES = {
   '/cli-lane/status': { fn: ({ url, deps }) => deps.cliLane.status({ force: url.searchParams.get('refresh') === '1' }) },
   '/cli-lane/self-test': {
@@ -40,22 +59,7 @@ export async function handleChannelRoutes(ctx) {
       let reply = await rpc('/api', 'channel-pack', { method: name, payload: body?.payload })
       if (name === 'account.list' && body?.payload?.provider === 'codearts' && reply?.ok === true && Array.isArray(reply?.value?.accounts)) {
         const last = typeof deps.codeArtsRefreshLast === 'function' ? deps.codeArtsRefreshLast() : null
-        const byId = new Map((last?.accounts ?? []).map(entry => [entry.id, entry]))
-        reply = {
-          ...reply,
-          value: {
-            ...reply.value,
-            accounts: reply.value.accounts.map(row => {
-              const auth = byId.get(row.id)
-              const merged = auth !== undefined && (auth.authExpiresAt !== undefined || auth.authDaysLeft !== undefined)
-                ? { ...row, authExpiresAt: auth.authExpiresAt ?? null, authDaysLeft: auth.authDaysLeft ?? null }
-                : row
-              return auth?.needsRelogin === true || merged.needsRelogin === true
-                ? { ...merged, needsRelogin: true, needsReloginAt: auth?.needsReloginAt ?? merged.needsReloginAt ?? null }
-                : merged
-            }),
-          },
-        }
+        reply = { ...reply, value: { ...reply.value, accounts: mergeCodeArtsRefresh(reply.value.accounts, last) } }
       }
       noteRpcBridge(name, Date.now() - startedAt, reply, undefined)
       send(200, { ok: true, reply })
@@ -70,18 +74,20 @@ export async function handleChannelRoutes(ctx) {
       const direct = deps.inProcessCatalog
       return typeof direct === 'function' ? direct(provider) : undefined
     })
-    try {
-      const state = deps.deveco?.status?.() ?? null
-      if (state !== null && typeof state === 'object') {
-        const accountRows = Array.isArray(state.accounts) ? state.accounts : []
-        const modelRows = Array.isArray(state.models) ? state.models : []
-        listed.statuses.deveco = {
-          accounts: { total: accountRows.length, enabled: accountRows.filter(row => row?.enabled !== false).length },
-          models: { total: modelRows.length, disabled: modelRows.filter(row => row?.disabled === true).length },
-          closed: accountRows.length > 0 && accountRows.every(row => row?.enabled === false),
+    for (const [id, handle] of [['deveco', deps.deveco], ['capy', deps.capy], ['deepseek-web', deps.deepseekWeb]]) {
+      try {
+        const state = handle?.status?.() ?? null
+        if (state !== null && typeof state === 'object') {
+          const accountRows = Array.isArray(state.accounts) ? state.accounts : []
+          const modelRows = Array.isArray(state.models) ? state.models : []
+          listed.statuses[id] = {
+            accounts: { total: accountRows.length, enabled: accountRows.filter(row => row?.enabled !== false).length },
+            models: { total: modelRows.length, disabled: modelRows.filter(row => row?.disabled === true).length },
+            closed: accountRows.length > 0 && accountRows.every(row => row?.enabled === false),
+          }
         }
-      }
-    } catch { /* 单个通道读不出来不拖垮整张表 */ }
+      } catch { /* 单个通道读不出来不拖垮整张表 */ }
+    }
     send(200, listed)
     return true
   }

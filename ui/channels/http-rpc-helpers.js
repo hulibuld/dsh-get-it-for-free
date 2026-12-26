@@ -1,4 +1,4 @@
-import { isMissingRoute } from '../rpc.js'
+import { api, post, isMissingRoute } from '../rpc.js'
 
 const parsePayload = payload => {
   const body = payload !== null && typeof payload === 'object' ? payload : {}
@@ -85,6 +85,110 @@ const normalizeModels = data => {
     .map(name => ({ id: name, name, disabled: false, dead: false }))
 }
 
+const createStandardChannelRpc = (prefix, { name = `${prefix.replace(/^\//, '')}-rest`, defaultAccountId, defaultAccountName, extraHandlers = {} } = {}) => {
+  const transport = { name }
+  const base = prefix.replace(/\/+$/, '')
+  const providerId = base.slice(1)
+  return wrapRpc(transport, async (method, payload, timeoutMs) => {
+    if (typeof extraHandlers[method] === 'function') {
+      return extraHandlers[method](payload, timeoutMs)
+    }
+    const { body, modelId, disabled } = parsePayload(payload)
+    const readStatus = statusTimeout(timeoutMs)
+    const load = (timeout = readStatus) => api(`${base}/status`, { timeout })
+    switch (method) {
+      case 'status':
+        return load()
+      case 'account.list':
+      case 'accounts.list': {
+        const data = await load()
+        if (data?.signedIn !== true) return { accounts: [], activeAccountId: '' }
+        const rows = Array.isArray(data?.accounts) ? data.accounts : []
+        const mapped = mapAccounts(rows, defaultAccountId ?? `${providerId}-default`, defaultAccountName ?? data?.accountName ?? providerId)
+        return {
+          accounts: mapped.accounts.map(row => ({ ...row, online: true })),
+          activeAccountId: mapped.accounts[0]?.id ?? '',
+        }
+      }
+      case 'model.list':
+      case 'models.list': {
+        const data = await load()
+        if (data?.signedIn !== true) return { models: [], catalogFallback: false, lastFetchedAt: 0 }
+        return {
+          models: normalizeModels(data).map(row => ({ ...row, isFree: true })),
+          catalogFallback: false,
+          lastFetchedAt: 0,
+        }
+      }
+      case 'model.refresh':
+      case 'models.refresh':
+      case 'refresh': {
+        const value = await callOrMissing(() => post(`${base}/refresh`, {}, 60_000), null)
+        return { refreshed: [providerId], value }
+      }
+      case 'model.setDisabled':
+      case 'models.toggle':
+        return post(`${base}/models/toggle`, { ids: [modelId], disabled }, 30_000)
+      case 'model.setAllDisabled':
+      case 'models.toggleAll': {
+        let ids = Array.isArray(body.ids) ? body.ids.filter(id => typeof id === 'string' && id !== '') : []
+        if (ids.length === 0) {
+          const data = await load()
+          ids = normalizeModels(data).map(row => row.id)
+        }
+        return post(`${base}/models/toggle`, { ids, disabled }, 60_000)
+      }
+      case 'model.clearDead':
+      case 'account.update':
+      case 'account.use':
+        return { ok: true }
+      case 'credits.status':
+      case 'credits.balances':
+        return { accounts: [] }
+      case 'degrade.test':
+        return { ok: true, unsupported: 'degrade.test' }
+      case 'apikey.status':
+        return { has: false, prefix: '', length: 0, path: '', unsupported: 'apikey.status' }
+      case 'dailyLogin.state':
+        return { supported: false, auto: false, last: null }
+      case 'account.test':
+      case 'account.refresh': {
+        try {
+          const value = await callOrMissing(() => post(`${base}/refresh`, {}, 60_000), { ok: true })
+          return { ok: value?.ok !== false, ms: 0, message: String(value?.error ?? '') }
+        } catch (error) {
+          return { ok: false, ms: 0, message: String(error?.message ?? error).slice(0, 120) }
+        }
+      }
+      case 'account.delete':
+      case 'logout':
+        return post(`${base}/logout`, {}, 25_000)
+      case 'login.window': {
+        const reply = await post(`${base}/login`, body, timeoutMs && timeoutMs > 60_000 ? timeoutMs : 360_000)
+        return reply ?? { ok: false, error: '登录窗没有响应' }
+      }
+      case 'account.create':
+      case 'login': {
+        const reply = await post(`${base}/login`, body, 60_000)
+        return { accountId: `${providerId}-login`, loginUrl: validateLoginUrl(reply?.url), ...reply }
+      }
+      case 'login.poll': {
+        const data = await load(20_000)
+        if (data?.loginPending === true) return { done: false }
+        if (data?.signedIn === true) {
+          const rows = Array.isArray(data?.accounts) ? data.accounts : []
+          return { done: true, success: true, login: String(rows[0]?.nickname ?? defaultAccountName ?? providerId) }
+        }
+        return { done: true, success: false, error: String(data?.error ?? '') || '登录未完成' }
+      }
+      case 'login.cancel':
+        try { return await post(`${base}/login/cancel`, {}, 15_000) } catch { return { pending: false, cancelled: false } }
+      default:
+        return { ok: true, unsupported: String(method) }
+    }
+  })
+}
+
 export {
   parsePayload,
   statusTimeout,
@@ -97,4 +201,5 @@ export {
   emptyCreditRow,
   mapAccounts,
   normalizeModels,
+  createStandardChannelRpc,
 }

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
@@ -23,7 +24,7 @@ export function resolveDataPath(filename, env = process.env, dirName = DATA_DIR_
 
 function makeTempPath(file, suffix) {
   if (typeof suffix === 'string' && suffix !== '') return `${file}${suffix}`
-  return `${file}.${process.pid}.${Date.now().toString(36)}.tmp`
+  return `${file}.${process.pid}.${Date.now().toString(36)}.${randomBytes(6).toString('hex')}.tmp`
 }
 
 export function readJsonSync(file, fallback = null) {
@@ -49,18 +50,19 @@ export async function readJson(file, fallback = null) {
 
 export function writeFileAtomicSync(file, content, options = {}) {
   const mode = options.mode ?? SECRET_FILE_MODE
-  const dirMode = options.dirMode
+  const enforceSecretMode = mode <= SECRET_FILE_MODE && options.chmod !== false
+  const dirMode = options.dirMode ?? (mode <= SECRET_FILE_MODE ? 0o700 : undefined)
   const dir = path.dirname(file)
   if (dirMode !== undefined) fs.mkdirSync(dir, { recursive: true, mode: dirMode })
   else fs.mkdirSync(dir, { recursive: true })
   const temp = makeTempPath(file, options.tempSuffix)
   try {
     fs.writeFileSync(temp, content, { mode })
-    if (options.chmod === true) {
+    if (options.chmod === true || enforceSecretMode) {
       try { fs.chmodSync(temp, mode) } catch { /* non-POSIX filesystem */ }
     }
     fs.renameSync(temp, file)
-    if (options.chmodFile === true) {
+    if (options.chmodFile === true || enforceSecretMode) {
       try { fs.chmodSync(file, mode) } catch { /* non-POSIX filesystem */ }
     }
   } catch (error) {
@@ -78,18 +80,19 @@ export function writeJsonAtomicSync(file, value, options = {}) {
 
 export async function writeFileAtomic(file, content, options = {}) {
   const mode = options.mode ?? SECRET_FILE_MODE
-  const dirMode = options.dirMode
+  const enforceSecretMode = mode <= SECRET_FILE_MODE && options.chmod !== false
+  const dirMode = options.dirMode ?? (mode <= SECRET_FILE_MODE ? 0o700 : undefined)
   const dir = path.dirname(file)
   if (dirMode !== undefined) await fsp.mkdir(dir, { recursive: true, mode: dirMode })
   else await fsp.mkdir(dir, { recursive: true })
   const temp = makeTempPath(file, options.tempSuffix)
   try {
     await fsp.writeFile(temp, content, { mode })
-    if (options.chmod === true) {
+    if (options.chmod === true || enforceSecretMode) {
       try { await fsp.chmod(temp, mode) } catch { /* non-POSIX filesystem */ }
     }
     await fsp.rename(temp, file)
-    if (options.chmodFile === true) {
+    if (options.chmodFile === true || enforceSecretMode) {
       try { await fsp.chmod(file, mode) } catch { /* non-POSIX filesystem */ }
     }
   } catch (error) {

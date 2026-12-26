@@ -236,6 +236,8 @@ export function apply(ctx, config) {
     routes,
     getChannelPackModule: () => channelPackModule,
     getDeveco: channels.getDeveco,
+    getCapy: channels.getCapy,
+    getDeepSeekWeb: channels.getDeepSeekWeb,
     connectionRpcCall,
     emitTopology: () => emitTopology(),
     isDisposed: () => disposed,
@@ -258,6 +260,9 @@ export function apply(ctx, config) {
     mimo: channels.mimo,
     qwenwork: channels.qwenwork,
     deveco: channels.deveco,
+    capy: channels.capy,
+    deepseekWeb: channels.deepseekWeb,
+    search: channels.search,
     meooWeb: channels.meooWeb,
     cliLane: channels.cliLane,
     refreshCliLane: channels.refreshCliLane,
@@ -378,7 +383,7 @@ export function apply(ctx, config) {
   ctx.effect(() => () => { modelRuntime.dispose(); stores.dispose() }, 'get-it-for-free: stores')
   ctx.effect(() => () => { forwardCtl.close(); egressCtl.close() }, 'get-it-for-free: forward listener')
   ctx.effect(() => () => { registration() }, 'get-it-for-free: adapter routes')
-  ctx.effect(() => () => { disposed = true; eac.reset(); modelRuntime.dispose(); push.dispose(); watcher?.() }, 'get-it-for-free: push + watcher')
+  ctx.effect(() => () => { disposed = true; eac.reset(); push.dispose(); watcher?.() }, 'get-it-for-free: push + watcher')
   ctx.effect(() => {
     void (async () => {
       modelRuntime.setAttributionUserAgent(await resolveAttributionUserAgent(logger))

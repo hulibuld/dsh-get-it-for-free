@@ -7,6 +7,7 @@ import path from 'node:path'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { spawn } from 'node:child_process'
+import { Agent as UndiciAgent } from 'undici'
 
 const RELAY_HOST = '127.0.0.1'
 const TARGET_HEADER = 'x-ofm-egress-target'
@@ -20,6 +21,10 @@ let activeRelay = null
 
 export function egressActive() {
   return activeRelay !== null
+}
+
+export function getActiveEgressOutlet() {
+  return activeRelay?.outlet ?? null
 }
 
 export async function egressFetch(url, init, send = fetch) {
@@ -222,7 +227,7 @@ function failOnce(res, error) {
   sendLocal(res, 502, `egress tunnel failed: ${error?.message ?? error}`)
 }
 
-async function openTunnel(upstream, outlet) {
+export async function openTunnel(upstream, outlet, { forceRemoteDns = false } = {}) {
   const isTls = upstream.protocol === 'https:'
   const host = upstream.hostname
   const port = Number(upstream.port) || (isTls ? 443 : 80)
@@ -230,7 +235,7 @@ async function openTunnel(upstream, outlet) {
   if (outlet.kind === 'url') {
     const proxy = outlet.url
     if (proxy.protocol === 'http:' || proxy.protocol === 'https:') socket = await httpConnect(proxy, host, port)
-    else if (proxy.protocol === 'socks5:' || proxy.protocol === 'socks5h:') socket = await socks5Connect(proxy, host, port, proxy.protocol === 'socks5h:')
+    else if (proxy.protocol === 'socks5:' || proxy.protocol === 'socks5h:') socket = await socks5Connect(proxy, host, port, forceRemoteDns || proxy.protocol === 'socks5h:')
     else throw new Error(`unsupported proxy scheme "${proxy.protocol}"`)
   } else {
     socket = await netConnect(host, port)
@@ -412,7 +417,63 @@ function withTimeout(promise, ms, what, socket) {
   ])
 }
 
-async function freePort() {
+export function createProxyDispatcher(outlet, { forceRemoteDns = true, ...agentOptions } = {}) {
+  const normalized = outlet instanceof URL ? { kind: 'url', url: outlet } : outlet
+  return new UndiciAgent({
+    ...agentOptions,
+    connect(connectOpts, callback) {
+      const protocol = connectOpts.protocol === 'https:' ? 'https:' : 'http:'
+      const hostname = connectOpts.hostname
+      const port = Number(connectOpts.port) || (protocol === 'https:' ? 443 : 80)
+      const formattedHost = net.isIPv6(hostname) ? `[${hostname}]` : hostname
+      const upstream = new URL(`${protocol}//${formattedHost}:${port}`)
+      openTunnel(upstream, normalized, { forceRemoteDns })
+        .then(socket => callback(null, socket), error => callback(error, null))
+    },
+  })
+}
+
+export async function spawnManagedMihomo({
+  binary,
+  dataDir,
+  configYaml,
+  readyPorts = [],
+  logFile,
+  onExit,
+  readyTimeoutMs = READY_TIMEOUT_MS,
+}) {
+  fs.mkdirSync(dataDir, { recursive: true })
+  const configPath = path.join(dataDir, 'mihomo.yaml')
+  fs.writeFileSync(configPath, configYaml, { mode: 0o600 })
+  const child = spawn(binary, ['-d', dataDir, '-f', configPath], { windowsHide: true, stdio: 'ignore' })
+  let spawnError = null
+  let exited = null
+  child.on('error', error => { spawnError = error })
+  child.on('exit', (code, signal) => {
+    if (exited === null && spawnError === null) exited = `mihomo exited (${signal ?? code})`
+    try { onExit?.(code, signal) } catch { /* ignore listener failure */ }
+  })
+  const check = () => {
+    if (spawnError !== null) throw new Error(`mihomo could not start (${spawnError.message})`)
+    if (exited !== null) throw new Error(`${exited}${logFile ? ` — see ${logFile}` : ''}`)
+  }
+  try {
+    for (const port of readyPorts) {
+      await waitForPort(RELAY_HOST, port, readyTimeoutMs, check)
+    }
+  } catch (error) {
+    await killChild(child)
+    throw error
+  }
+  return {
+    child,
+    dir: dataDir,
+    configPath,
+    close: async () => { await killChild(child) },
+  }
+}
+
+export async function freePort() {
   const server = net.createServer()
   await new Promise(resolve => server.listen(0, RELAY_HOST, resolve))
   const { port } = server.address()
@@ -420,7 +481,7 @@ async function freePort() {
   return port
 }
 
-async function waitForPort(host, port, timeoutMs, check) {
+export async function waitForPort(host, port, timeoutMs, check) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     check?.()
@@ -440,7 +501,7 @@ async function waitForPort(host, port, timeoutMs, check) {
   }
 }
 
-async function killChild(proc) {
+export async function killChild(proc) {
   if (proc === null || proc.exitCode !== null || proc.signalCode !== null) return
   proc.removeAllListeners('exit')
   try { proc.kill() } catch { /* already gone */ }
@@ -508,7 +569,14 @@ export function findMihomoBinary(explicit) {
     const stat = statOrNull(given)
     if (stat === null) throw new Error(`the mihomo path "${given}" does not exist`)
     const found = stat.isDirectory()
-      ? scanMihomo([given, path.join(given, 'bin'), path.join(given, 'resources')], mihomoNames())
+      ? scanMihomo([
+          given,
+          path.join(given, 'bin'),
+          path.join(given, 'resources'),
+          path.join(given, 'Contents', 'MacOS'),
+          path.join(given, 'Contents', 'Resources'),
+          path.join(given, 'Contents', 'Resources', 'sidecar'),
+        ], mihomoNames())
       : scanMihomo([path.dirname(given)], [path.basename(given)])
     if (found === null) throw new Error(`the mihomo path "${given}" holds no mihomo binary`)
     if (!found.executable) throw notExecutable(found.path)
@@ -516,16 +584,23 @@ export function findMihomoBinary(explicit) {
   }
   const found = scanMihomo(mihomoSearchRoots(), mihomoNames())
   if (found === null) {
-    throw new Error('no mihomo binary found - set its path in the egress settings (Clash Verge installs one, or get it from MetaCubeX/mihomo)')
+    const hint = process.platform === 'darwin'
+      ? 'run "brew install mihomo", install Clash Verge / Mihomo Party, or switch to Single Proxy mode (e.g. 127.0.0.1:7897)'
+      : 'set its path in the egress settings (Clash Verge installs one, or get it from MetaCubeX/mihomo)'
+    throw new Error(`no mihomo binary found - ${hint}`)
   }
   if (!found.executable) throw notExecutable(found.path)
   return found.path
 }
 
 function mihomoNames() {
-  return process.platform === 'win32'
-    ? ['mihomo.exe', 'verge-mihomo.exe', 'verge-mihomo-alpha.exe', 'clash-meta.exe', 'clash.exe']
-    : ['mihomo', 'clash-meta', 'clash']
+  if (process.platform === 'win32') {
+    return ['mihomo.exe', 'verge-mihomo.exe', 'verge-mihomo-alpha.exe', 'clash-meta.exe', 'clash.exe']
+  }
+  if (process.platform === 'darwin') {
+    return ['mihomo', 'verge-mihomo', 'verge-mihomo-alpha', 'mihomo-alpha', 'clash-meta', 'ClashMeta', 'clash']
+  }
+  return ['mihomo', 'clash-meta', 'clash']
 }
 
 function mihomoSearchRoots() {
@@ -549,7 +624,26 @@ function mihomoSearchRoots() {
   if (home !== '') roots.push(path.join(home, '.local', 'bin'), path.join(home, 'bin'))
   const prefix = String(process.env.PREFIX ?? '').trim()
   if (prefix !== '' && path.isAbsolute(prefix)) roots.push(path.join(prefix, 'bin'))
-  roots.push('/usr/local/bin', '/usr/bin', '/opt/homebrew/bin')
+  roots.push('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin')
+  if (process.platform === 'darwin') {
+    const appBases = ['/Applications', ...(home !== '' ? [path.join(home, 'Applications')] : [])]
+    const bundleSubpaths = [
+      ['Clash Verge.app', 'Contents', 'MacOS'],
+      ['Clash Verge.app', 'Contents', 'Resources'],
+      ['Mihomo Party.app', 'Contents', 'Resources', 'sidecar'],
+      ['Sparkle.app', 'Contents', 'Resources', 'sidecar'],
+      ['FlClash.app', 'Contents', 'MacOS'],
+      ['FlClash.app', 'Contents', 'Resources'],
+      ['ClashX Meta.app', 'Contents', 'Resources'],
+      ['ClashX Meta.app', 'Contents', 'MacOS'],
+    ]
+    for (const base of appBases) {
+      for (const sub of bundleSubpaths) roots.push(path.join(base, ...sub))
+    }
+    if (home !== '') {
+      roots.push(path.join(home, 'Library', 'Application Support', 'io.github.clash-verge-rev.clash-verge-rev'))
+    }
+  }
   return roots
 }
 

@@ -1,3 +1,5 @@
+import { CAPY_PROVIDER } from '../capy/provider.js'
+import { DEEPSEEK_WEB_PROVIDER } from '../deepseek-web/provider.js'
 import { DEVECO_PROVIDER } from '../deveco/provider.js'
 import { createModelSync } from '../model-sync.js'
 
@@ -10,6 +12,8 @@ export function createModelRefreshController({
   routes,
   getChannelPackModule,
   getDeveco,
+  getCapy,
+  getDeepSeekWeb,
   connectionRpcCall,
   emitTopology,
   isDisposed,
@@ -18,8 +22,14 @@ export function createModelRefreshController({
     listProviders: async scope => {
       const pack = getChannelPackModule()
       const packProviders = typeof pack?.refreshableProviders === 'function' ? pack.refreshableProviders() : []
-      const deveco = getDeveco()
-      const own = deveco !== null ? [DEVECO_PROVIDER] : []
+      const deveco = getDeveco?.() ?? null
+      const capy = getCapy?.() ?? null
+      const dsWeb = getDeepSeekWeb?.() ?? null
+      const own = [
+        ...(deveco !== null ? [DEVECO_PROVIDER] : []),
+        ...(capy !== null ? [CAPY_PROVIDER] : []),
+        ...(dsWeb !== null ? [DEEPSEEK_WEB_PROVIDER] : []),
+      ]
       const all = [...new Set([...routes(), ...packProviders, ...own])]
       if (scope !== 'logged-in') return all
       const pool = ctx.get?.('accountPool')
@@ -29,6 +39,14 @@ export function createModelRefreshController({
       for (const id of all) {
         if (id === DEVECO_PROVIDER) {
           try { if (deveco !== null && deveco.status().signedIn === true) live.push(id) } catch { /* 单通道读不出来就跳过 */ }
+          continue
+        }
+        if (id === CAPY_PROVIDER) {
+          try { if (capy !== null && capy.status().signedIn === true && capy.status().proxy?.qualified === true) live.push(id) } catch { /* skip */ }
+          continue
+        }
+        if (id === DEEPSEEK_WEB_PROVIDER) {
+          try { if (dsWeb !== null && dsWeb.status().signedIn === true) live.push(id) } catch { /* skip */ }
           continue
         }
         try { if (await probe(id)) live.push(id) } catch { /* 单个渠道读不出来就跳过它 */ }
@@ -69,9 +87,23 @@ export function createModelRefreshController({
         settings.update({ lastModelRefreshAt: Date.now() })
         logger.info?.(`get-it-for-free: 已刷新 ${refreshed.length} 个渠道的模型目录（${reason}）`)
         for (const provider of refreshed) void (async () => { await ctx.llm?.listModels?.(provider) })().catch(() => {})
-        const deveco = getDeveco()
+        const deveco = getDeveco?.() ?? null
         if (deveco !== null && (subset === undefined || subset.includes(DEVECO_PROVIDER))) {
-          if (!loggedInOnly || deveco.status().signedIn === true) void deveco.refreshCatalog({ force: true }).catch(() => {})
+          if (!loggedInOnly || deveco.status().signedIn === true) {
+            void deveco.refreshCatalog({ force: true }).catch(err => logger.warn?.(`get-it-for-free: deveco 目录刷新失败：${err?.message ?? err}`))
+          }
+        }
+        const capy = getCapy?.() ?? null
+        if (capy !== null && (subset === undefined || subset.includes(CAPY_PROVIDER))) {
+          if (!loggedInOnly || (capy.status().signedIn === true && capy.status().proxy?.qualified === true)) {
+            void capy.refreshCatalog({ force: true }).catch(err => logger.warn?.(`get-it-for-free: capy 目录刷新失败：${err?.message ?? err}`))
+          }
+        }
+        const dsWeb = getDeepSeekWeb?.() ?? null
+        if (dsWeb !== null && (subset === undefined || subset.includes(DEEPSEEK_WEB_PROVIDER))) {
+          if (!loggedInOnly || dsWeb.status().signedIn === true) {
+            void dsWeb.refresh?.().catch(err => logger.warn?.(`get-it-for-free: deepseek-web 状态刷新失败：${err?.message ?? err}`))
+          }
         }
         return true
       } catch (error) {

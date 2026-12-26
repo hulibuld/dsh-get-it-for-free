@@ -21,6 +21,8 @@ const FIXED_CARDS = [
   { id: 'qwenwork', name: '千问办公', org: '阿里 · QwenWork', accent: '#615CED' },
   { id: 'meoo-web', name: '秒悟', org: '秒悟 · meoo.com', accent: '#12B886' },
   { id: 'deveco', name: 'DevEco Code', org: '华为 · CodeGenie 额度', accent: '#C7000B' },
+  { id: 'capy', name: 'Capy', org: 'Capy · 网页端广告免费模型', accent: '#6C5CE7' },
+  { id: 'deepseek-web', name: 'DeepSeek 网页版', org: 'DeepSeek · 网页登录通道', accent: '#4D6BFE' },
 ]
 const CHANNEL_CREDITS = {
 // 豆包不参与签到：上游把门设在请求签名/客户端上下文上（30 组参数实测恒回
@@ -73,6 +75,22 @@ const MEOOWEB_CHANNEL = {
   accent: '#12B886',
   login: 'window',
 }
+const CAPY_CHANNEL = {
+  id: 'capy',
+  name: 'Capy',
+  org: 'Capy · 网页端广告免费模型',
+  accent: '#6C5CE7',
+  login: 'window',
+  noteKey: 'chan.capy.note',
+}
+const DEEPSEEK_WEB_CHANNEL = {
+  id: 'deepseek-web',
+  name: 'DeepSeek 网页版',
+  org: 'DeepSeek · 网页登录通道',
+  accent: '#4D6BFE',
+  login: 'window',
+  noteKey: 'chan.deepseekweb.note',
+}
 
 // 打开设置页时主动探访一次模型目录：距上次自动刷新超过 30 分钟就先让宿主
 const AUTO_MODEL_REFRESH_MS = 30 * 60 * 1000
@@ -95,6 +113,8 @@ export {
   QWENWORK_CHANNEL,
   DEVECO_CHANNEL,
   MEOOWEB_CHANNEL,
+  CAPY_CHANNEL,
+  DEEPSEEK_WEB_CHANNEL,
   AUTO_MODEL_REFRESH_MS,
   AUTO_MODEL_REFRESH,
   sameChannelTransport,

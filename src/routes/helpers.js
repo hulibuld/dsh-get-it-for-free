@@ -1,6 +1,11 @@
 import { readJson } from '../app/helpers.js'
 
-const errorText = error => String(error?.message ?? error).slice(0, 300)
+const errorText = error => {
+  const msg = String(error?.message ?? error)
+  const cause = error?.cause?.cause?.message ?? error?.cause?.message ?? ''
+  const full = cause && (msg === 'fetch failed' || !msg.includes(cause)) ? `${msg} (${cause})` : msg
+  return full.slice(0, 300)
+}
 
 export async function runJson(send, fn, status = 500, formatError) {
   try {

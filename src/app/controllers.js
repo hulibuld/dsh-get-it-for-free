@@ -8,6 +8,7 @@ import { clearEacUser, readEacUser, writeEacUser } from '../eac-user.js'
 import { outletLabel, readOutletSelection, startEgressRelay } from '../egress.js'
 import { generateKey, rankLanAddresses, startForwardServer, startLanRelay } from '../forward.js'
 import { openExternal } from '../open-external.js'
+import { redactSecrets } from '../sdk/redact.js'
 import { resolveDataDir, resolveDshHome } from '../sdk/store.js'
 import { composeTimeoutSignal } from '../sdk/http-client.js'
 import { isLoopbackHost } from '../trust.js'
@@ -465,11 +466,17 @@ export async function readPackStateAccounts() {
   }
 }
 
+const MAX_PLUGIN_LOG_BYTES = 5 * 1024 * 1024
+
 export function appendPluginLog(filename, line) {
   try {
     const dir = resolveDataDir()
-    fs.mkdirSync(dir, { recursive: true })
-    fs.appendFileSync(path.join(dir, filename), `${new Date().toISOString()} | ${line}\n`)
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const file = path.join(dir, path.basename(String(filename ?? 'plugin.log')))
+    try {
+      if (fs.statSync(file).size > MAX_PLUGIN_LOG_BYTES) fs.truncateSync(file, 0)
+    } catch { /* file may not exist yet */ }
+    fs.appendFileSync(file, `${new Date().toISOString()} | ${redactSecrets(line)}\n`, { mode: 0o600 })
   } catch {
     /* 日志写不进去不影响主流程 */
   }

@@ -129,7 +129,9 @@ var FIXED_CARDS = [
   { id: "doubao", name: "豆包", org: "字节 · 网页版额度", accent: "#2C6BFF" },
   { id: "qwenwork", name: "千问办公", org: "阿里 · QwenWork", accent: "#615CED" },
   { id: "meoo-web", name: "秒悟", org: "秒悟 · meoo.com", accent: "#12B886" },
-  { id: "deveco", name: "DevEco Code", org: "华为 · CodeGenie 额度", accent: "#C7000B" }
+  { id: "deveco", name: "DevEco Code", org: "华为 · CodeGenie 额度", accent: "#C7000B" },
+  { id: "capy", name: "Capy", org: "Capy · 网页端广告免费模型", accent: "#6C5CE7" },
+  { id: "deepseek-web", name: "DeepSeek 网页版", org: "DeepSeek · 网页登录通道", accent: "#4D6BFE" }
 ];
 var CHANNEL_CREDITS = {
   // 豆包不参与签到：上游把门设在请求签名/客户端上下文上（30 组参数实测恒回
@@ -181,6 +183,22 @@ var MEOOWEB_CHANNEL = {
   org: "秒悟 · meoo.com",
   accent: "#12B886",
   login: "window"
+};
+var CAPY_CHANNEL = {
+  id: "capy",
+  name: "Capy",
+  org: "Capy · 网页端广告免费模型",
+  accent: "#6C5CE7",
+  login: "window",
+  noteKey: "chan.capy.note"
+};
+var DEEPSEEK_WEB_CHANNEL = {
+  id: "deepseek-web",
+  name: "DeepSeek 网页版",
+  org: "DeepSeek · 网页登录通道",
+  accent: "#4D6BFE",
+  login: "window",
+  noteKey: "chan.deepseekweb.note"
 };
 var AUTO_MODEL_REFRESH_MS = 30 * 60 * 1e3;
 var AUTO_MODEL_REFRESH = /* @__PURE__ */ new Map();
@@ -465,6 +483,46 @@ var DICT = {
     "chan.fold.models": "模型",
     "chan.doubao.note": "豆包只有「工作」Tab 下的「云电脑」能选模型（DeepSeek V4.1 Flash 等 9 个）；普通「对话」Tab 既不能选模型也没有思考。云电脑的思考在服务端发生但上游网页接口不下发思考块，所以这里看不到深度思考过程——是渠道限制，不是插件把内容丢了。",
     "chan.deveco.note": "DevEco Code 是华为 CodeGenie 提供的模型通道（GLM-5.3、GLM-5.1、DeepSeek V4.1 Flash 等）。点「登录」会打开华为授权页，回跳后自动接上；账号需为中国区。这条通道没有余额或额度查询接口，所以不显示剩余额度。文本模型收到带图请求时，这一轮会临时改走视觉旁路模型。",
+    "chan.capy.note": "Capy 网页端广告零价模型通道（仅限 US/CA/GB/AU/NZ/IE 出口）。自动识别你本机代理 / TUN / 插件全局出口，无需在插件内重复配置节点。",
+    "chan.capy.outlet.ready": "六国出口就绪",
+    "chan.capy.outlet.needed": "需切六国代理",
+    "chan.capy.outlet.retest": "重新检测",
+    "chan.capy.outlet.collapse": "收起",
+    "chan.capy.outlet.ok": "出口核验通过",
+    "chan.capy.outlet.unqualified": "当前出口不在支持地区（US/CA/GB/AU/NZ/IE）",
+    "chan.capy.cookie.toggle": "备用 Cookie",
+    "chan.capy.cookie.placeholder": "备用：手动粘贴 __client Cookie",
+    "chan.capy.cookie.submit": "验证 Cookie",
+    "chan.deepseekweb.note": "DeepSeek 网页登录通道（快速 / 深度思考，独立浏览器自动捕获登录态；同时可在「搜索渠道」页作为免费登录态联网搜索源）。",
+    "chan.deepseekweb.manual.hint": "浏览器自动捕获不可用时可手动粘贴凭证",
+    "chan.deepseekweb.manual.toggle": "手动凭证",
+    "chan.deepseekweb.manual.tokenPlaceholder": "粘贴 localStorage.userToken（可选）",
+    "chan.deepseekweb.manual.cookiePlaceholder": "粘贴 Cookie（可选，与 Token 二选一或同填）",
+    "chan.deepseekweb.manual.submit": "保存凭证",
+    "chan.deepseekweb.manual.ok": "DeepSeek 网页凭证已保存",
+    "nav.label": "渠道分区导航",
+    "nav.models": "模型渠道",
+    "nav.search": "搜索渠道",
+    "search.title": "免费搜索渠道",
+    "search.sub": "仅保留真正免费（免 Key 或仅需登录账号）的搜索引擎，不接入任何需要 API Key 的引擎。",
+    "search.state.on": "内置搜索已启用",
+    "search.state.off": "内置搜索未启用",
+    "search.host.ok": "宿主 ctx.web 已就绪",
+    "search.host.missing": "宿主未暴露 ctx.web（待升级）",
+    "search.master.toggle": "启用内置免费搜索（不覆盖其他已选搜索源）",
+    "search.auth.none": "免登录 · 零 API Key",
+    "search.auth.account": "仅需登录账号 · 零 API Key",
+    "search.engine.on": "已启用",
+    "search.engine.off": "已停用",
+    "search.engine.cooling": "冷却中",
+    "search.engine.enable": "参与回退队列",
+    "search.engine.test": "测试搜索",
+    "search.moveUp": "上移",
+    "search.moveDown": "下移",
+    "search.test.empty": "未返回结果",
+    "search.searxng.placeholder": "填入自建或公共免 Key SearXNG 实例地址",
+    "search.searxng.save": "保存实例",
+    "search.searxng.invalidUrl": "SearXNG 地址必须以 http:// 或 https:// 开头",
     "chan.noAccount": "还没有账号——点「添加账号」开始登录。",
     "chan.enabled": "已启用",
     "chan.act.enable": "启用",
@@ -484,6 +542,7 @@ var DICT = {
     "chan.login.expired": "等待超时，请重新发起登录。",
     "chan.login.done": "已接入：{login}",
     "chan.login.failed": "登录未完成：{reason}",
+    "chan.login.windowDone": "已接入 {name}。",
     "chan.paste.done": "已接入秒悟。",
     "chan.acct.dead": "需要重新登录",
     "chan.auth.needsRelogin": "授权已失效，需重新登录",
@@ -492,6 +551,8 @@ var DICT = {
     "chan.test.ok": "连接正常（{ms} ms）",
     "chan.test.failed": "测试失败：{reason}",
     "chan.claim.result": "已领取 {count} 个账号，共 {credit} 积分。",
+    "chan.claim.already": "今日已领 {count} 个账号。",
+    "chan.claim.alreadyCredit": "今日已领 {count} 个账号，共 {credit} 积分。",
     "chan.claim.none": "今天没有可领取的积分。",
     "chan.claim.ineligible": "{count} 个账号无领取资格：{reason}",
     "chan.credit.ineligible": "无领取资格（官方政策收紧）",
@@ -632,6 +693,46 @@ var DICT = {
     "chan.fold.models": "Models",
     "chan.doubao.note": "In Doubao only the “云电脑” item under the 工作 tab lets you pick a model (DeepSeek V4.1 Flash and 8 more); the plain 对话 tab has neither model choice nor thinking. Even on 云电脑 the thinking happens server-side and the web endpoint never streams the thinking blocks, so deep-thinking text is not visible here — that is a channel limit, not content dropped by this plugin.",
     "chan.deveco.note": "DevEco Code is Huawei CodeGenie model access (GLM-5.3, GLM-5.1, DeepSeek V4.1 Flash and more). Press “Log in” to open Huawei authorization; the account must be registered in China. This channel has no balance or quota endpoint, so no remaining-credit figure is shown. Text-only models reroute a turn with images to a vision fallback model.",
+    "chan.capy.note": "Capy ad-supported zero-price web models (US/CA/GB/AU/NZ/IE egress only). Auto-detects your local proxy, TUN/VPN, or plugin global egress with zero setup.",
+    "chan.capy.outlet.ready": "Egress Ready",
+    "chan.capy.outlet.needed": "Switch to 6-Country Proxy",
+    "chan.capy.outlet.retest": "Detect Again",
+    "chan.capy.outlet.collapse": "Hide",
+    "chan.capy.outlet.ok": "Egress verified",
+    "chan.capy.outlet.unqualified": "Egress country not in US/CA/GB/AU/NZ/IE",
+    "chan.capy.cookie.toggle": "Cookie Fallback",
+    "chan.capy.cookie.placeholder": "Fallback: paste __client cookie",
+    "chan.capy.cookie.submit": "Verify Cookie",
+    "chan.deepseekweb.note": "DeepSeek Web login channel (Fast / Deep Thinking via independent browser CDP capture; also usable as a free account-only search source).",
+    "chan.deepseekweb.manual.hint": "Fallback if browser capture is unavailable",
+    "chan.deepseekweb.manual.toggle": "Manual Token",
+    "chan.deepseekweb.manual.tokenPlaceholder": "Paste localStorage.userToken (optional)",
+    "chan.deepseekweb.manual.cookiePlaceholder": "Paste Cookie (optional)",
+    "chan.deepseekweb.manual.submit": "Save Credentials",
+    "chan.deepseekweb.manual.ok": "DeepSeek Web credentials saved",
+    "nav.label": "Channel section navigation",
+    "nav.models": "Model Channels",
+    "nav.search": "Search Channels",
+    "search.title": "Free Search Channels",
+    "search.sub": "Strictly zero-API-key engines only (keyless web engines or account-login web search).",
+    "search.state.on": "Built-in Search On",
+    "search.state.off": "Built-in Search Off",
+    "search.host.ok": "Host ctx.web Ready",
+    "search.host.missing": "Host ctx.web Unavailable",
+    "search.master.toggle": "Enable built-in free search (non-preemptive)",
+    "search.auth.none": "No Login · Zero API Key",
+    "search.auth.account": "Account Login Only · Zero API Key",
+    "search.engine.on": "Enabled",
+    "search.engine.off": "Disabled",
+    "search.engine.cooling": "Cooling Down",
+    "search.engine.enable": "Enable in Fallback",
+    "search.engine.test": "Test Search",
+    "search.moveUp": "Up",
+    "search.moveDown": "Down",
+    "search.test.empty": "No results returned",
+    "search.searxng.placeholder": "Self-hosted or public keyless SearXNG base URL",
+    "search.searxng.save": "Save URL",
+    "search.searxng.invalidUrl": "SearXNG URL must start with http:// or https://",
     "chan.noAccount": "No account yet — press “Add account” to sign in.",
     "chan.enabled": "Enabled",
     "chan.act.enable": "Enable",
@@ -651,6 +752,7 @@ var DICT = {
     "chan.login.expired": "Timed out — please start the sign-in again.",
     "chan.login.done": "Connected: {login}",
     "chan.login.failed": "Sign-in did not complete: {reason}",
+    "chan.login.windowDone": "Connected: {name}.",
     "chan.paste.done": "Connected: 秒悟.",
     "chan.acct.dead": "Sign in again",
     "chan.auth.needsRelogin": "Authorization expired — sign in again",
@@ -659,6 +761,8 @@ var DICT = {
     "chan.test.ok": "Connection healthy ({ms} ms)",
     "chan.test.failed": "Test failed: {reason}",
     "chan.claim.result": "Claimed for {count} account(s), {credit} credits in total.",
+    "chan.claim.already": "{count} account(s) already claimed today.",
+    "chan.claim.alreadyCredit": "{count} account(s) already claimed today, {credit} credits in total.",
     "chan.claim.none": "Nothing to claim today.",
     "chan.claim.ineligible": "{count} account(s) not eligible: {reason}",
     "chan.credit.ineligible": "Not eligible (policy change)",
@@ -1428,6 +1532,10 @@ var emptyCreditRow = /* @__PURE__ */ __name((accountId) => ({
   accountId,
   status: { todayCheckedIn: false, todayCredit: 0, lastCheckinAt: 0, lastStatus: "" }
 }), "emptyCreditRow");
+var mapAccounts = /* @__PURE__ */ __name((rows, fallbackId, fallbackName) => {
+  if (rows.length > 0) return { accounts: rows };
+  return { accounts: [singleAccountRow(fallbackId, fallbackName)] };
+}, "mapAccounts");
 var normalizeModels = /* @__PURE__ */ __name((data) => {
   if (Array.isArray(data?.modelList)) {
     return data.modelList.filter((row) => row !== null && typeof row === "object" && typeof row.id === "string" && row.id !== "").map((row) => ({
@@ -1440,6 +1548,113 @@ var normalizeModels = /* @__PURE__ */ __name((data) => {
   const names = Array.isArray(data?.modelNames) ? data.modelNames : [];
   return names.filter((name2) => typeof name2 === "string" && name2 !== "").map((name2) => ({ id: name2, name: name2, disabled: false, dead: false }));
 }, "normalizeModels");
+var createStandardChannelRpc = /* @__PURE__ */ __name((prefix, { name: name2 = `${prefix.replace(/^\//, "")}-rest`, defaultAccountId, defaultAccountName, extraHandlers = {} } = {}) => {
+  const transport = { name: name2 };
+  const base = prefix.replace(/\/+$/, "");
+  const providerId = base.slice(1);
+  return wrapRpc(transport, async (method, payload, timeoutMs) => {
+    if (typeof extraHandlers[method] === "function") {
+      return extraHandlers[method](payload, timeoutMs);
+    }
+    const { body, modelId, disabled } = parsePayload(payload);
+    const readStatus = statusTimeout(timeoutMs);
+    const load = /* @__PURE__ */ __name((timeout = readStatus) => api(`${base}/status`, { timeout }), "load");
+    switch (method) {
+      case "status":
+        return load();
+      case "account.list":
+      case "accounts.list": {
+        const data = await load();
+        if (data?.signedIn !== true) return { accounts: [], activeAccountId: "" };
+        const rows = Array.isArray(data?.accounts) ? data.accounts : [];
+        const mapped = mapAccounts(rows, defaultAccountId ?? `${providerId}-default`, defaultAccountName ?? data?.accountName ?? providerId);
+        return {
+          accounts: mapped.accounts.map((row) => ({ ...row, online: true })),
+          activeAccountId: mapped.accounts[0]?.id ?? ""
+        };
+      }
+      case "model.list":
+      case "models.list": {
+        const data = await load();
+        if (data?.signedIn !== true) return { models: [], catalogFallback: false, lastFetchedAt: 0 };
+        return {
+          models: normalizeModels(data).map((row) => ({ ...row, isFree: true })),
+          catalogFallback: false,
+          lastFetchedAt: 0
+        };
+      }
+      case "model.refresh":
+      case "models.refresh":
+      case "refresh": {
+        const value = await callOrMissing(() => post(`${base}/refresh`, {}, 6e4), null);
+        return { refreshed: [providerId], value };
+      }
+      case "model.setDisabled":
+      case "models.toggle":
+        return post(`${base}/models/toggle`, { ids: [modelId], disabled }, 3e4);
+      case "model.setAllDisabled":
+      case "models.toggleAll": {
+        let ids = Array.isArray(body.ids) ? body.ids.filter((id) => typeof id === "string" && id !== "") : [];
+        if (ids.length === 0) {
+          const data = await load();
+          ids = normalizeModels(data).map((row) => row.id);
+        }
+        return post(`${base}/models/toggle`, { ids, disabled }, 6e4);
+      }
+      case "model.clearDead":
+      case "account.update":
+      case "account.use":
+        return { ok: true };
+      case "credits.status":
+      case "credits.balances":
+        return { accounts: [] };
+      case "degrade.test":
+        return { ok: true, unsupported: "degrade.test" };
+      case "apikey.status":
+        return { has: false, prefix: "", length: 0, path: "", unsupported: "apikey.status" };
+      case "dailyLogin.state":
+        return { supported: false, auto: false, last: null };
+      case "account.test":
+      case "account.refresh": {
+        try {
+          const value = await callOrMissing(() => post(`${base}/refresh`, {}, 6e4), { ok: true });
+          return { ok: value?.ok !== false, ms: 0, message: String(value?.error ?? "") };
+        } catch (error) {
+          return { ok: false, ms: 0, message: String(error?.message ?? error).slice(0, 120) };
+        }
+      }
+      case "account.delete":
+      case "logout":
+        return post(`${base}/logout`, {}, 25e3);
+      case "login.window": {
+        const reply = await post(`${base}/login`, body, timeoutMs && timeoutMs > 6e4 ? timeoutMs : 36e4);
+        return reply ?? { ok: false, error: "登录窗没有响应" };
+      }
+      case "account.create":
+      case "login": {
+        const reply = await post(`${base}/login`, body, 6e4);
+        return { accountId: `${providerId}-login`, loginUrl: validateLoginUrl(reply?.url), ...reply };
+      }
+      case "login.poll": {
+        const data = await load(2e4);
+        if (data?.loginPending === true) return { done: false };
+        if (data?.signedIn === true) {
+          const rows = Array.isArray(data?.accounts) ? data.accounts : [];
+          return { done: true, success: true, login: String(rows[0]?.nickname ?? defaultAccountName ?? providerId) };
+        }
+        return { done: true, success: false, error: String(data?.error ?? "") || "登录未完成" };
+      }
+      case "login.cancel":
+        try {
+          return await post(`${base}/login/cancel`, {}, 15e3);
+        } catch {
+          return { pending: false, cancelled: false };
+        }
+      default:
+        return { ok: true, unsupported: String(method) };
+    }
+  });
+}, "createStandardChannelRpc");
 
 // ui/channels/qwenwork-rpc.js
 var QWENWORK_TRANSPORT = { name: "qwenwork-rest" };
@@ -1969,6 +2184,207 @@ function createDevecoRpc() {
 }
 __name(createDevecoRpc, "createDevecoRpc");
 
+// ui/channels/capy-rpc.js
+function parseCapyStatus(data) {
+  const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+  const models = normalizeModels(data);
+  return countStatus(accounts, models, {
+    signedIn: data?.signedIn === true,
+    needsRelogin: data?.needsRelogin === true,
+    loginPending: data?.loginPending === true,
+    proxy: data?.proxy ?? { mode: "none", qualified: false },
+    error: typeof data?.error === "string" ? data.error : ""
+  });
+}
+__name(parseCapyStatus, "parseCapyStatus");
+function createCapyRpc() {
+  return createStandardChannelRpc("/capy", {
+    name: "capy-rest",
+    defaultAccountId: "capy-default",
+    defaultAccountName: "Capy",
+    extraHandlers: {
+      "login.cookie": /* @__PURE__ */ __name((payload) => post("/capy/login/cookie", { cookie: String(payload?.cookie ?? "") }, 3e4), "login.cookie"),
+      "proxy.test": /* @__PURE__ */ __name(() => post("/capy/proxy/test", {}, 3e4), "proxy.test")
+    }
+  });
+}
+__name(createCapyRpc, "createCapyRpc");
+
+// ui/channels/capy-outlet-panel.js
+function CapyOutletPanel({ status, rpc, onChanged, t }) {
+  const proxy = status?.proxy ?? { mode: "none", qualified: false };
+  const [showCookie, setShowCookie] = useState(false);
+  const [cookieInput, setCookieInput] = useState("");
+  const [busy, setBusy] = useState("");
+  const [note, setNote] = useState("");
+  const run = /* @__PURE__ */ __name(async (label, fn) => {
+    setBusy(label);
+    setNote("");
+    try {
+      const res = await fn();
+      setNote(res?.test?.reason || res?.proxy?.reason || res?.reason || (res?.qualified === false ? t("chan.capy.outlet.unqualified") : t("chan.capy.outlet.ok")));
+      onChanged?.();
+    } catch (error) {
+      setNote(String(error?.message ?? error));
+    } finally {
+      setBusy("");
+    }
+  }, "run");
+  const qualified = proxy.qualified === true;
+  const country = proxy.country || "";
+  const sourceLabel = proxy.label || "";
+  const statusHint = note || (!qualified && proxy.reason ? proxy.reason : "");
+  return h(
+    "div",
+    { className: "ofm_chanfold" },
+    h(
+      "div",
+      { className: "ofm_row", style: { justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 } },
+      h(
+        "div",
+        { className: "ofm_row", style: { gap: 6, alignItems: "center", flexWrap: "wrap" } },
+        h(
+          Pill,
+          { tone: qualified ? "ok" : "warn" },
+          qualified ? `${t("chan.capy.outlet.ready")} · ${country || "US"}` : country ? `${t("chan.capy.outlet.needed")} · ${country}` : t("chan.capy.outlet.needed")
+        ),
+        sourceLabel ? h("span", { className: "ofm_note" }, sourceLabel) : null
+      ),
+      h(
+        "div",
+        { className: "ofm_row", style: { gap: 6 } },
+        h("button", {
+          type: "button",
+          className: "ofm_btn ghost",
+          disabled: busy !== "" || !rpc,
+          onClick: /* @__PURE__ */ __name(() => void run("test", () => rpc("proxy.test")), "onClick")
+        }, busy === "test" ? "…" : t("chan.capy.outlet.retest")),
+        h("button", {
+          type: "button",
+          className: "ofm_btn ghost",
+          onClick: /* @__PURE__ */ __name(() => setShowCookie((v) => !v), "onClick")
+        }, showCookie ? t("chan.capy.outlet.collapse") : t("chan.capy.cookie.toggle"))
+      )
+    ),
+    statusHint ? h("p", { className: "ofm_note", role: "status", style: { marginTop: 6 } }, statusHint) : null,
+    showCookie ? h(
+      "div",
+      { className: "ofm_row", style: { gap: 6, marginTop: 8 } },
+      h("input", {
+        className: "ofm_input",
+        type: "password",
+        value: cookieInput,
+        placeholder: t("chan.capy.cookie.placeholder"),
+        onChange: /* @__PURE__ */ __name((e) => setCookieInput(e.target.value), "onChange")
+      }),
+      h("button", {
+        type: "button",
+        className: "ofm_btn ghost",
+        disabled: busy !== "" || !rpc || cookieInput.trim() === "",
+        onClick: /* @__PURE__ */ __name(() => void run("cookie", async () => {
+          const res = await rpc("login.cookie", { cookie: cookieInput.trim() });
+          setCookieInput("");
+          return res;
+        }), "onClick")
+      }, busy === "cookie" ? "…" : t("chan.capy.cookie.submit"))
+    ) : null
+  );
+}
+__name(CapyOutletPanel, "CapyOutletPanel");
+
+// ui/channels/deepseek-web-rpc.js
+function parseDeepSeekWebStatus(data) {
+  const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+  const models = normalizeModels(data);
+  return countStatus(accounts, models, {
+    signedIn: data?.signedIn === true,
+    needsRelogin: data?.needsRelogin === true,
+    loginPending: data?.loginPending === true,
+    error: typeof data?.error === "string" ? data.error : ""
+  });
+}
+__name(parseDeepSeekWebStatus, "parseDeepSeekWebStatus");
+function createDeepSeekWebRpc() {
+  return createStandardChannelRpc("/deepseek-web", {
+    name: "deepseek-web-rest",
+    defaultAccountId: "deepseek-web-default",
+    defaultAccountName: "DeepSeek 网页账号",
+    extraHandlers: {
+      "login.token": /* @__PURE__ */ __name((payload) => post("/deepseek-web/login/token", payload ?? {}, 3e4), "login.token")
+    }
+  });
+}
+__name(createDeepSeekWebRpc, "createDeepSeekWebRpc");
+
+// ui/channels/deepseek-web-token-panel.js
+function DeepSeekWebTokenPanel({ rpc, onChanged, t }) {
+  const [open, setOpen] = useState(false);
+  const [token, setToken] = useState("");
+  const [cookie, setCookie] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const submit = /* @__PURE__ */ __name(async () => {
+    if (!rpc || !token.trim() && !cookie.trim()) return;
+    setBusy(true);
+    setNote("");
+    try {
+      await rpc("login.token", { token: token.trim(), cookie: cookie.trim() });
+      setToken("");
+      setCookie("");
+      setNote(t("chan.deepseekweb.manual.ok"));
+      onChanged?.();
+    } catch (error) {
+      setNote(String(error?.message ?? error));
+    } finally {
+      setBusy(false);
+    }
+  }, "submit");
+  return h(
+    "div",
+    { className: "ofm_chanfold" },
+    h(
+      "div",
+      { className: "ofm_row", style: { justifyContent: "space-between", alignItems: "center" } },
+      h("span", { className: "ofm_note" }, t("chan.deepseekweb.manual.hint")),
+      h("button", {
+        type: "button",
+        className: "ofm_btn ghost",
+        onClick: /* @__PURE__ */ __name(() => setOpen((v) => !v), "onClick")
+      }, open ? t("chan.capy.outlet.collapse") : t("chan.deepseekweb.manual.toggle"))
+    ),
+    open ? h(
+      "div",
+      { style: { display: "grid", gap: 6, marginTop: 8 } },
+      h("input", {
+        className: "ofm_input",
+        type: "password",
+        value: token,
+        placeholder: t("chan.deepseekweb.manual.tokenPlaceholder"),
+        onChange: /* @__PURE__ */ __name((e) => setToken(e.target.value), "onChange")
+      }),
+      h("input", {
+        className: "ofm_input",
+        type: "password",
+        value: cookie,
+        placeholder: t("chan.deepseekweb.manual.cookiePlaceholder"),
+        onChange: /* @__PURE__ */ __name((e) => setCookie(e.target.value), "onChange")
+      }),
+      h(
+        "div",
+        { className: "ofm_row", style: { gap: 6 } },
+        h("button", {
+          type: "button",
+          className: "ofm_btn ghost",
+          disabled: busy || !rpc || !token.trim() && !cookie.trim(),
+          onClick: /* @__PURE__ */ __name(() => void submit(), "onClick")
+        }, busy ? "…" : t("chan.deepseekweb.manual.submit"))
+      ),
+      note ? h("p", { className: "ofm_note", role: "status" }, note) : null
+    ) : null
+  );
+}
+__name(DeepSeekWebTokenPanel, "DeepSeekWebTokenPanel");
+
 // ui/channels/channel-card.js
 function closeLoginPopup(popup) {
   try {
@@ -2010,7 +2426,7 @@ var DialogModal = /* @__PURE__ */ __name(({ label, body, foot }) => h(
 var Chevron = /* @__PURE__ */ __name(() => h("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" }, h("path", { d: "M3 1.5l6 4.5-6 4.5z" })), "Chevron");
 var btn = /* @__PURE__ */ __name((cls, props, label) => h("button", { type: "button", className: cls, ...props }, label), "btn");
 function ChannelCard(props) {
-  const { channel, status, rpc, t, onError, onChanged, onRemove, autoLogin = false, onAutoSettled } = props;
+  const { channel, status, rpc, t, onError, onChanged, onRemove, autoLogin = false, onAutoSettled, extraSection = null } = props;
   const [open, setOpen] = useState("accounts");
   const [apiKeyOpen, setApiKeyOpen] = useState(false);
   const [accounts, setAccounts] = useState(void 0);
@@ -2143,6 +2559,7 @@ function ChannelCard(props) {
   const [balanceLoading, setBalanceLoading] = useState(false);
   const balancePending = useRef(null);
   const balanceGeneration = useRef(0);
+  const creditGeneration = useRef(0);
   const claimPending = useRef(false);
   const creditCapability = CHANNEL_CREDITS[channel.id];
   const zcodeProvider = "bigmodel";
@@ -2206,11 +2623,20 @@ function ChannelCard(props) {
   }, [busy, rpc, loadModels, channel, t, flashNotice, onError]);
   const loadCredits = useCallback(async () => {
     if (!CHANNEL_CREDITS[channel.id]?.status) return;
+    const generation = ++creditGeneration.current;
     try {
       const value = await rpc("credits.status", { provider: channel.id });
-      setCredits(value?.accounts ?? []);
+      if (generation !== creditGeneration.current) return;
+      const rows = Array.isArray(value?.accounts) ? value.accounts : null;
+      if (rows === null) return;
+      setCredits((previous) => {
+        const known = new Map((previous ?? []).map((row) => [row.accountId, row.status]));
+        return rows.map((row) => {
+          const prior = known.get(row.accountId);
+          return row.status == null && prior != null ? { ...row, status: prior } : row;
+        });
+      });
     } catch {
-      setCredits([]);
     }
   }, [rpc, channel.id]);
   const loadBalances = useCallback((afterWrite = false) => {
@@ -2351,7 +2777,7 @@ function ChannelCard(props) {
       try {
         const value = await rpc("login.window", {}, 36e4);
         if (value?.ok === true) {
-          setNotice(t("chan.paste.done"));
+          setNotice(t("chan.login.windowDone").replace("{name}", channel.name));
           onChanged();
           await loadAccounts();
           void loadModels();
@@ -2552,8 +2978,14 @@ function ChannelCard(props) {
       const results = value?.results ?? [];
       const failed = results.filter((row) => row.outcome?.kind === "failed");
       const ineligible = results.filter((row) => row.outcome?.kind === "ineligible");
+      const already = results.filter((row) => row.outcome?.kind === "already-claimed");
+      const alreadyCredit = already.reduce((sum, row) => {
+        const amount = Number(row.outcome?.credit);
+        return sum + (Number.isFinite(amount) && amount > 0 ? amount : 0);
+      }, 0);
       const parts = [];
       if (claimed > 0) parts.push(t("chan.claim.result").replace("{count}", String(claimed)).replace("{credit}", String(credit)));
+      if (already.length > 0) parts.push(alreadyCredit > 0 ? t("chan.claim.alreadyCredit").replace("{count}", String(already.length)).replace("{credit}", String(alreadyCredit)) : t("chan.claim.already").replace("{count}", String(already.length)));
       if (failed.length > 0) parts.push(t("chan.claim.failed").replace("{reason}", failed.map((row) => row.outcome.message).join("；")));
       if (ineligible.length > 0) parts.push(t("chan.claim.ineligible").replace("{count}", String(ineligible.length)).replace("{reason}", ineligible[0]?.outcome?.message ?? ""));
       setNotice(parts.length > 0 ? parts.join("；") : t("chan.claim.none"));
@@ -2737,6 +3169,7 @@ function ChannelCard(props) {
       }, "onAuto")
     }) : null,
     typeof channel.noteKey === "string" ? h("p", { className: "ofm_note ofm_channote" }, t(channel.noteKey)) : null,
+    extraSection,
     notice !== "" ? h("p", { className: "ofm_note" }, notice) : null,
     balanceError !== "" ? h("p", { className: "ofm_balanceerror", role: "alert" }, t("chan.credits.failed").replace("{reason}", balanceError)) : balanceFailures > 0 ? h("p", { className: "ofm_balanceerror", role: "status" }, t("chan.credits.partial").replace("{count}", String(balanceFailures))) : null,
     open === "accounts" ? h(
@@ -2895,7 +3328,7 @@ function ChannelCard(props) {
       null,
       login.url === "" ? null : h("a", { className: "ofm_btn primary", href: login.url, target: "_blank", rel: "noreferrer noopener" }, t("chan.login.open")),
       btn("ofm_btn ghost", { onClick: /* @__PURE__ */ __name(() => {
-        if (channel.id === "deveco" && rpc) void Promise.resolve(rpc("login.cancel", {})).catch(() => {
+        if (["deveco", "capy", "deepseek-web"].includes(channel.id) && rpc) void Promise.resolve(rpc("login.cancel", {})).catch(() => {
         });
         setLogin(null);
       }, "onClick") }, t("chan.login.cancel"))
@@ -3458,15 +3891,25 @@ function ChannelsPage(props) {
   const qwenRpc = useMemo(() => createQwenWorkRpc(), []);
   const devecoRpc = useMemo(() => createDevecoRpc(), []);
   const meooWebRpc = useMemo(() => createMeooWebRpc(), []);
+  const capyRpc = useMemo(() => createCapyRpc(), []);
+  const deepseekWebRpc = useMemo(() => createDeepSeekWebRpc(), []);
   const [doubaoStatus, loadDoubao] = useChannelStatusLoader("/doubao/status", parseDoubaoStatus, emptyStatus());
   const [qwenStatus, loadQwen] = useChannelStatusLoader("/qwenwork/status", parseQwenStatus, emptyStatus());
   const [devecoStatus, loadDeveco] = useChannelStatusLoader("/deveco/status", parseDevecoStatus, emptyStatus());
   const [meooWebStatus, loadMeooWeb] = useChannelStatusLoader("/meooweb/status", parseMeooWebStatus, emptyStatus({ signedIn: false, error: "" }), true);
+  const [capyStatus, loadCapy] = useChannelStatusLoader("/capy/status", parseCapyStatus, emptyStatus({ signedIn: false, proxy: { mode: "none", qualified: false } }));
+  const [deepseekWebStatus, loadDeepSeekWeb] = useChannelStatusLoader("/deepseek-web/status", parseDeepSeekWebStatus, emptyStatus({ signedIn: false }));
   const [error, setError] = useState("");
-  const [hiddenChannels, setHiddenChannels] = useState(void 0);
-  const [riskAccepted, setRiskAccepted] = useState(void 0);
+  const hasPropSettings = summary?.settings !== void 0;
+  const [hiddenChannels, setHiddenChannels] = useState(() => hasPropSettings ? normalizeHiddenChannels(summary.settings.hiddenChannels) : void 0);
+  const [riskAccepted, setRiskAccepted] = useState(() => hasPropSettings ? summary.settings.riskAccepted === true : void 0);
   const [adding, setAdding] = useState(false);
   useEffect(() => {
+    if (summary?.settings !== void 0) {
+      setHiddenChannels(normalizeHiddenChannels(summary.settings.hiddenChannels));
+      setRiskAccepted(summary.settings.riskAccepted === true);
+      return void 0;
+    }
     let alive = true;
     api("/summary").then((data) => {
       if (!alive) return;
@@ -3480,7 +3923,7 @@ function ChannelsPage(props) {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [summary?.settings]);
   const hidden = hiddenChannels ?? [];
   const hasAccount = /* @__PURE__ */ __name((row) => (statuses?.[row.id]?.accounts?.enabled ?? 0) > 0, "hasAccount");
   const visibleProviders = CHANNEL_PROVIDERS.filter((row) => !hidden.includes(row.id)).sort((a, b) => Number(hasAccount(b)) - Number(hasAccount(a)));
@@ -3572,11 +4015,13 @@ function ChannelsPage(props) {
     void loadQwen();
     void loadMeooWeb();
     void loadDeveco();
+    void loadCapy();
+    void loadDeepSeekWeb();
     try {
       window.dispatchEvent(new CustomEvent("ofm:channels"));
     } catch {
     }
-  }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb, loadDeveco]);
+  }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb, loadDeveco, loadCapy, loadDeepSeekWeb]);
   const onError = useCallback((channel, err) => {
     showToast({ title: t("chan.error").replace("{reason}", String(err?.message ?? err)).slice(0, 120), body: channel.name, tone: "warn" });
   }, [t]);
@@ -3660,6 +4105,12 @@ function ChannelsPage(props) {
       hidden.includes("qwenwork") ? null : renderCard(QWENWORK_CHANNEL, qwenStatus, qwenRpc),
       hidden.includes("meoo-web") ? null : renderCard(MEOOWEB_CHANNEL, meooWebStatus, meooWebRpc),
       hidden.includes("deveco") ? null : renderCard(DEVECO_CHANNEL, devecoStatus, devecoRpc),
+      hidden.includes("capy") ? null : renderCard(CAPY_CHANNEL, capyStatus, capyRpc, {
+        extraSection: h(CapyOutletPanel, { status: capyStatus, rpc: capyRpc, onChanged, t })
+      }),
+      hidden.includes("deepseek-web") ? null : renderCard(DEEPSEEK_WEB_CHANNEL, deepseekWebStatus, deepseekWebRpc, {
+        extraSection: h(DeepSeekWebTokenPanel, { rpc: deepseekWebRpc, onChanged, t })
+      }),
       pendingChannel === null ? null : renderCard(pendingChannel, statuses?.[pendingChannel.id], available ? rpc : null, {
         key: `pending-${pendingChannel.id}`,
         autoLogin: true,
@@ -3706,7 +4157,231 @@ function ChannelsPage(props) {
 }
 __name(ChannelsPage, "ChannelsPage");
 
+// ui/panels/search-channels-page.js
+function isValidHttpUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return true;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+__name(isValidHttpUrl, "isValidHttpUrl");
+function SearchChannelsPage({ t }) {
+  const aliveRef = useRef(true);
+  const [status, setStatus] = useState(null);
+  const [searxngUrl, setSearxngUrl] = useState("");
+  const [busy, setBusy] = useState("");
+  const [testNotes, setTestNotes] = useState({});
+  const [error, setError] = useState("");
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  const load = useCallback(async () => {
+    try {
+      const data = await api("/search/status");
+      if (!aliveRef.current) return;
+      setStatus(data);
+      setSearxngUrl(String(data?.searxngUrl ?? ""));
+      setError("");
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setError(String(err?.message ?? err));
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const savePatch = /* @__PURE__ */ __name(async (patch) => {
+    setBusy("save");
+    setError("");
+    try {
+      const res = await post("/search/config", patch, 2e4);
+      if (!aliveRef.current) return;
+      if (res?.status) setStatus(res.status);
+      else await load();
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setError(String(err?.message ?? err));
+    } finally {
+      if (aliveRef.current) setBusy("");
+    }
+  }, "savePatch");
+  const toggleEngine = /* @__PURE__ */ __name((engineId) => {
+    const engines2 = Array.isArray(status?.engines) ? status.engines : [];
+    const disabled = new Set(engines2.filter((e) => !e.enabled).map((e) => e.id));
+    if (disabled.has(engineId)) disabled.delete(engineId);
+    else disabled.add(engineId);
+    void savePatch({ disabledEngines: [...disabled] });
+  }, "toggleEngine");
+  const moveEngine = /* @__PURE__ */ __name((orderedIds, idx, delta) => {
+    const target = idx + delta;
+    if (target < 0 || target >= orderedIds.length) return;
+    const next = [...orderedIds];
+    const [moved] = next.splice(idx, 1);
+    next.splice(target, 0, moved);
+    void savePatch({ order: next });
+  }, "moveEngine");
+  const saveSearxng = /* @__PURE__ */ __name(() => {
+    if (!isValidHttpUrl(searxngUrl)) {
+      setError(t("search.searxng.invalidUrl"));
+      return;
+    }
+    void savePatch({ searxngUrl: searxngUrl.trim() });
+  }, "saveSearxng");
+  const testEngine = /* @__PURE__ */ __name(async (engineId) => {
+    setBusy(`test:${engineId}`);
+    try {
+      const res = await post("/search/test", { engine: engineId, query: "DeepSeek" }, 25e3);
+      if (!aliveRef.current) return;
+      setTestNotes((prev) => ({
+        ...prev,
+        [engineId]: res?.ok ? `${res.count} 条结果 · ${res.elapsedMs}ms` : t("search.test.empty")
+      }));
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setTestNotes((prev) => ({ ...prev, [engineId]: String(err?.message ?? err) }));
+    } finally {
+      if (aliveRef.current) setBusy("");
+    }
+  }, "testEngine");
+  const rawEngines = Array.isArray(status?.engines) ? status.engines : [];
+  const byId = new Map(rawEngines.map((e) => [e.id, e]));
+  const orderList = Array.isArray(status?.order) && status.order.length > 0 ? [...status.order.filter((id) => byId.has(id)), ...rawEngines.map((e) => e.id).filter((id) => !status.order.includes(id))] : rawEngines.map((e) => e.id);
+  const engines = orderList.map((id) => byId.get(id)).filter(Boolean);
+  return h(
+    "div",
+    { className: "ofm_page" },
+    h(
+      "header",
+      { className: "ofm_hero ofm_glass" },
+      h(
+        "div",
+        { className: "ofm_pagehead" },
+        h(
+          "div",
+          { className: "ofm_pagetitle" },
+          h("h2", null, t("search.title")),
+          h("p", { className: "ofm_pagesub" }, t("search.sub"))
+        ),
+        h(
+          "div",
+          { className: "ofm_pills" },
+          h(
+            Pill,
+            { strong: true, tone: status?.enabled ? "ok" : "" },
+            status?.enabled ? t("search.state.on") : t("search.state.off")
+          ),
+          h(
+            Pill,
+            { tone: status?.hostSupported ? "ok" : "warn" },
+            status?.hostSupported ? t("search.host.ok") : t("search.host.missing")
+          )
+        )
+      ),
+      status ? h(
+        "div",
+        { className: "ofm_row" },
+        h(Switch, {
+          checked: status.enabled === true,
+          label: t("search.master.toggle"),
+          onChange: /* @__PURE__ */ __name(() => void savePatch({ enabled: status.enabled !== true }), "onChange")
+        })
+      ) : null
+    ),
+    error ? h("div", { className: "ofm_callout ofm_error" }, error) : null,
+    h(
+      "div",
+      { className: "ofm_chanwrap" },
+      engines.map((eng, idx) => h(
+        "article",
+        {
+          key: eng.id,
+          className: `ofm_chan ofm_glass${eng.enabled ? "" : " off"}`
+        },
+        h(
+          "div",
+          { className: "ofm_chanhead" },
+          h(
+            "span",
+            { className: "ofm_chanid" },
+            h("b", null, `${idx + 1}. ${eng.name}`),
+            h("span", null, eng.auth === "account" ? t("search.auth.account") : t("search.auth.none"))
+          ),
+          h(
+            "span",
+            { className: "ofm_chanstate" },
+            h("span", { className: `ofm_dot ${eng.enabled && eng.configured && !eng.cooling ? "ok" : eng.cooling ? "err" : ""}` }),
+            eng.cooling ? t("search.engine.cooling") : eng.enabled ? t("search.engine.on") : t("search.engine.off")
+          )
+        ),
+        eng.id === "searxng" ? h(
+          "div",
+          { className: "ofm_row", style: { gap: 6, marginTop: 8 } },
+          h("input", {
+            className: "ofm_input",
+            type: "text",
+            value: searxngUrl,
+            placeholder: t("search.searxng.placeholder"),
+            onChange: /* @__PURE__ */ __name((e) => setSearxngUrl(e.target.value), "onChange")
+          }),
+          h("button", {
+            type: "button",
+            className: "ofm_btn ghost",
+            disabled: busy !== "",
+            onClick: saveSearxng
+          }, t("search.searxng.save"))
+        ) : null,
+        h(
+          "div",
+          { className: "ofm_chanacts", style: { marginTop: 8, flexWrap: "wrap", gap: 6 } },
+          h(Switch, {
+            checked: eng.enabled === true,
+            label: t("search.engine.enable"),
+            onChange: /* @__PURE__ */ __name(() => toggleEngine(eng.id), "onChange")
+          }),
+          h("button", {
+            type: "button",
+            className: "ofm_btn ghost",
+            disabled: busy !== "" || idx === 0,
+            onClick: /* @__PURE__ */ __name(() => moveEngine(orderList, idx, -1), "onClick")
+          }, t("search.moveUp")),
+          h("button", {
+            type: "button",
+            className: "ofm_btn ghost",
+            disabled: busy !== "" || idx === engines.length - 1,
+            onClick: /* @__PURE__ */ __name(() => moveEngine(orderList, idx, 1), "onClick")
+          }, t("search.moveDown")),
+          h("button", {
+            type: "button",
+            className: "ofm_btn ghost",
+            disabled: busy !== "" || !eng.configured,
+            onClick: /* @__PURE__ */ __name(() => void testEngine(eng.id), "onClick")
+          }, busy === `test:${eng.id}` ? "…" : t("search.engine.test"))
+        ),
+        testNotes[eng.id] ? h("p", { className: "ofm_note" }, testNotes[eng.id]) : null,
+        eng.lastError ? h("p", { className: "ofm_note" }, eng.lastError) : null
+      ))
+    )
+  );
+}
+__name(SearchChannelsPage, "SearchChannelsPage");
+
 // ui/panels/settings-page.js
+function readInitialTab() {
+  try {
+    const saved = window.localStorage?.getItem("ofm.activeTab");
+    return saved === "search" ? "search" : "models";
+  } catch {
+    return "models";
+  }
+}
+__name(readInitialTab, "readInitialTab");
 function SettingsPage(props) {
   const tagged = props.locale === void 0 ? props.t : Object.assign((x) => props.t(x), { locale: props.locale });
   const t = tagged;
@@ -3731,11 +4406,42 @@ function SettingsPage(props) {
 __name(SettingsPage, "SettingsPage");
 function Shell(props) {
   const { t, summary, ctx } = props;
+  const [tab, setTab] = useState(readInitialTab);
+  const selectTab = /* @__PURE__ */ __name((next) => {
+    setTab(next);
+    try {
+      window.localStorage?.setItem("ofm.activeTab", next);
+    } catch {
+    }
+  }, "selectTab");
   return h(
     "div",
     { className: "ofm_root ofm_shell" },
     h("div", { className: "ofm_aurora", "aria-hidden": "true" }, h("i"), h("i"), h("i")),
-    h(ChannelsPage, { t, ctx, summary })
+    h(
+      "nav",
+      {
+        className: "ofm_glass ofm_row",
+        role: "tablist",
+        "aria-label": t("nav.label"),
+        style: { padding: "8px 12px", borderRadius: 12, marginBottom: 12, gap: 8 }
+      },
+      h("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": tab === "models" ? "true" : "false",
+        className: `ofm_btn ${tab === "models" ? "primary" : "ghost"}`,
+        onClick: /* @__PURE__ */ __name(() => selectTab("models"), "onClick")
+      }, t("nav.models")),
+      h("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": tab === "search" ? "true" : "false",
+        className: `ofm_btn ${tab === "search" ? "primary" : "ghost"}`,
+        onClick: /* @__PURE__ */ __name(() => selectTab("search"), "onClick")
+      }, t("nav.search"))
+    ),
+    tab === "search" ? h(SearchChannelsPage, { t, ctx }) : h(ChannelsPage, { t, ctx, summary })
   );
 }
 __name(Shell, "Shell");

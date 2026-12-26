@@ -1,5 +1,8 @@
 import { createCliLane, ANTIGRAVITY_ROUTE, CLI_ROUTE } from '../cli-lane.js'
+import { createCapy, CAPY_DISPLAY_NAME, CAPY_PROVIDER } from '../capy/provider.js'
+import { createDeepSeekWeb, DEEPSEEK_WEB_DISPLAY_NAME, DEEPSEEK_WEB_PROVIDER } from '../deepseek-web/provider.js'
 import { createDeveco, DEVECO_PROVIDER } from '../deveco/provider.js'
+import { createBuiltinSearch } from '../search/index.js'
 import { DOUBAO_PROVIDER, createDoubaoAdapter } from '../doubao/adapter.js'
 import { createDoubao } from '../doubao/index.js'
 import { createMeooWeb, MEEO_WEB_PROVIDER } from '../meoo-web/provider.js'
@@ -219,6 +222,96 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
     logger.warn?.(`get-it-for-free: 豆包模型未注册（${error?.message ?? error}）`)
   }
 
+  let capy = null
+  let capyAdapterError = ''
+  let capyBridge = {
+    status: () => ({ provider: CAPY_PROVIDER, signedIn: false, accounts: [], models: [], proxy: { mode: 'none', qualified: false }, error: 'Capy 通道初始化失败' }),
+    login: async () => ({ ok: false, error: 'Capy 通道初始化失败，请重启 DSH 查看日志' }),
+    cancelLogin: async () => ({ pending: false, cancelled: false }),
+    loginWithCookie: async () => ({ ok: false }),
+    logout: () => ({ ok: false }),
+    refreshCatalog: async () => ({ ok: false, models: [] }),
+    setModelsDisabled: () => ({ disabledModels: [] }),
+    testProxy: async () => ({ ok: false, qualified: false }),
+  }
+  try {
+    capy = createCapy({ logger, onTopology: emitTopology })
+    ctx.effect(() => () => { void capy.dispose() }, 'get-it-for-free: capy channel')
+    try {
+      ctx.llm.registerAdapter([CAPY_PROVIDER], capy.adapter)
+      ctx.llm.registerConfigurableProviders?.([
+        { provider: CAPY_PROVIDER, displayName: CAPY_DISPLAY_NAME, settingsNs: 'capy', settingsPath: [], declared: true },
+      ])
+    } catch (adapterErr) {
+      capyAdapterError = `Capy 模型适配器注册失败（${adapterErr?.message ?? adapterErr}）`
+      logger.warn?.(`get-it-for-free: ${capyAdapterError}`)
+    }
+    capyBridge = {
+      status: () => {
+        const st = capy.status()
+        return capyAdapterError && !st.error ? { ...st, error: capyAdapterError } : st
+      },
+      login: () => capy.login(),
+      cancelLogin: () => capy.cancelLogin(),
+      loginWithCookie: cookie => capy.loginWithCookie(cookie),
+      logout: () => capy.logout(),
+      refreshCatalog: options => capy.refreshCatalog(options),
+      setModelsDisabled: body => capy.setModelsDisabled(body),
+      testProxy: () => capy.testProxy(),
+    }
+  } catch (error) {
+    const msg = `Capy 通道初始化失败（${error?.message ?? error}）`
+    logger.warn?.(`get-it-for-free: ${msg}`)
+    capyBridge.status = () => ({ provider: CAPY_PROVIDER, signedIn: false, accounts: [], models: [], proxy: { mode: 'none', qualified: false }, error: msg })
+    capyBridge.login = async () => ({ ok: false, error: msg })
+  }
+
+  let deepseekWeb = null
+  let deepseekAdapterError = ''
+  let deepseekWebBridge = {
+    status: () => ({ provider: DEEPSEEK_WEB_PROVIDER, signedIn: false, accounts: [], models: [], error: 'DeepSeek 网页通道初始化失败' }),
+    login: async () => ({ ok: false, error: 'DeepSeek 网页通道初始化失败，请重启 DSH 查看日志' }),
+    cancelLogin: async () => ({ pending: false, cancelled: false }),
+    loginWithToken: async () => ({ ok: false }),
+    logout: () => ({ ok: false }),
+    setModelsDisabled: () => ({ disabledModels: [] }),
+  }
+  try {
+    deepseekWeb = createDeepSeekWeb({ onTopology: emitTopology })
+    ctx.effect(() => () => { void deepseekWeb.dispose() }, 'get-it-for-free: deepseek-web channel')
+    try {
+      ctx.llm.registerAdapter([DEEPSEEK_WEB_PROVIDER], deepseekWeb.adapter)
+      ctx.llm.registerConfigurableProviders?.([
+        { provider: DEEPSEEK_WEB_PROVIDER, displayName: DEEPSEEK_WEB_DISPLAY_NAME, settingsNs: 'deepseek-web', settingsPath: [], declared: true },
+      ])
+    } catch (adapterErr) {
+      const detail = String(adapterErr?.message ?? adapterErr)
+      deepseekAdapterError = /already|duplicate|exist|registered/i.test(detail)
+        ? `DeepSeek 网页模型通道已被其他插件占用（如 dsh-deepseek-web-login）：${detail}；本插件登录与免费网页搜索仍可独立使用`
+        : `DeepSeek 网页模型适配器注册失败（${detail}）`
+      logger.warn?.(`get-it-for-free: ${deepseekAdapterError}`)
+    }
+    deepseekWebBridge = {
+      status: () => {
+        const st = deepseekWeb.status()
+        return deepseekAdapterError && !st.error ? { ...st, error: deepseekAdapterError } : st
+      },
+      login: () => deepseekWeb.login(),
+      cancelLogin: () => deepseekWeb.cancelLogin(),
+      loginWithToken: body => deepseekWeb.loginWithToken(body),
+      logout: () => deepseekWeb.logout(),
+      setModelsDisabled: body => deepseekWeb.setModelsDisabled(body),
+    }
+  } catch (error) {
+    const msg = `DeepSeek 网页通道初始化失败（${error?.message ?? error}）`
+    logger.warn?.(`get-it-for-free: ${msg}`)
+    deepseekWebBridge.status = () => ({ provider: DEEPSEEK_WEB_PROVIDER, signedIn: false, accounts: [], models: [], error: msg })
+    deepseekWebBridge.login = async () => ({ ok: false, error: msg })
+  }
+
+  const search = createBuiltinSearch({ ctx, getDeepSeekWeb: () => deepseekWeb, logger })
+  ctx.effect(() => () => { search.dispose() }, 'get-it-for-free: builtin search')
+
   return {
     mimo: mimoBridge,
     qwenwork: qwenworkBridge,
@@ -226,6 +319,11 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
     cliLane,
     deveco: devecoBridge,
     getDeveco: () => deveco,
+    capy: capyBridge,
+    getCapy: () => capy,
+    deepseekWeb: deepseekWebBridge,
+    getDeepSeekWeb: () => deepseekWeb,
+    search,
     doubao,
     refreshCliLane: async () => {
       for (const route of [CLI_ROUTE, ANTIGRAVITY_ROUTE]) {

@@ -84,7 +84,7 @@ export function decodeAuthExpiry(refreshToken, now = Date.now()) {
   const expMs = exp * 1000
   return {
     authExpiresAt: new Date(expMs).toISOString(),
-    authDaysLeft: Math.max(0, Math.floor((expMs - now) / DAY_MS)),
+    authDaysLeft: Math.max(0, Math.ceil((expMs - now) / DAY_MS)),
   }
 }
 

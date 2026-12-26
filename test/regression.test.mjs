@@ -16,6 +16,7 @@ const PROBES = [
   't78_codearts_refresh_race.mjs',
   't79_deveco_session_affinity.mjs',
   't80_pack_live_credentials.mjs',
+  't81_trae_checkin_credit.mjs',
 ]
 
 for (const probe of PROBES) {

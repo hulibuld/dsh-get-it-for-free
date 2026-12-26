@@ -67,6 +67,10 @@ export function findSystemBrowser({
   return ''
 }
 
+export function isBrowserAlive(child) {
+  return child !== null && child !== undefined && child.exitCode === null && child.signalCode === null
+}
+
 export function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
@@ -101,14 +105,34 @@ export function connectCdp(url, timeoutMs = 10_000) {
     const socket = new WebSocket(url)
     const pending = new Map()
     let counter = 0
+    let opened = false
+    let closed = false
+
+    const rejectAll = reason => {
+      for (const [id, row] of pending.entries()) {
+        pending.delete(id)
+        clearTimeout(row.failTimer)
+        row.fail(reason)
+      }
+    }
+
     const timer = setTimeout(() => {
+      closed = true
       try { socket.close() } catch { /* socket already closed */ }
       reject(new Error('连不上调试端口'))
     }, timeoutMs)
+
     socket.addEventListener('open', () => {
+      opened = true
       clearTimeout(timer)
       resolve({
+        isClosed() {
+          return closed || socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED
+        },
         send(method, params) {
+          if (closed || socket.readyState !== WebSocket.OPEN) {
+            return Promise.reject(new Error('CDP 连接已断开'))
+          }
           counter += 1
           const id = counter
           return new Promise((done, fail) => {
@@ -117,10 +141,19 @@ export function connectCdp(url, timeoutMs = 10_000) {
               fail(new Error(`${method} 超时`))
             }, timeoutMs)
             pending.set(id, { done, fail, failTimer })
-            socket.send(JSON.stringify({ id, method, params }))
+            try {
+              socket.send(JSON.stringify({ id, method, params }))
+            } catch (err) {
+              pending.delete(id)
+              clearTimeout(failTimer)
+              fail(err instanceof Error ? err : new Error(String(err)))
+            }
           })
         },
         close() {
+          if (closed) return
+          closed = true
+          rejectAll(new Error('CDP 连接已关闭'))
           try { socket.close() } catch { /* socket already closed */ }
         },
       })
@@ -139,9 +172,19 @@ export function connectCdp(url, timeoutMs = 10_000) {
       if (payload.error) row.fail(new Error(payload.error.message ?? 'CDP 调用失败'))
       else row.done(payload.result ?? {})
     })
-    socket.addEventListener('error', () => {
+    socket.addEventListener('close', () => {
+      closed = true
       clearTimeout(timer)
-      reject(new Error('调试端口拒绝连接'))
+      const err = new Error('CDP 连接已断开')
+      if (!opened) reject(err)
+      rejectAll(err)
+    })
+    socket.addEventListener('error', () => {
+      closed = true
+      clearTimeout(timer)
+      const err = new Error('调试端口拒绝连接')
+      if (!opened) reject(err)
+      rejectAll(err)
     })
   })
 }
@@ -150,16 +193,21 @@ function normalizeDomain(value) {
   return String(value ?? '').trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '')
 }
 
+/**
+ * Match cookies for `targetDomain`, supporting both RFC 6265 parent-domain cookies
+ * (e.g. `.deepseek.com` for `chat.deepseek.com`) and subdomain cookies when a root
+ * domain (e.g. `doubao.com`) is queried.
+ */
 function domainMatches(cookieDomain, targetDomain) {
   const target = normalizeDomain(targetDomain)
   if (target === '') return false
   const host = normalizeDomain(cookieDomain)
   if (host === '') return false
-  return host === target || host.endsWith(`.${target}`)
+  return host === target || target.endsWith(`.${host}`) || host.endsWith(`.${target}`)
 }
 
 /**
- * Build a Cookie header string for cookies matching `domain` (exact or subdomain).
+ * Build a Cookie header string for cookies matching `domain` (exact, parent, or subdomain).
  * Skips entries with empty names, applies optional `skipName` filter, and deduplicates
  * by cookie name (keeping the latest value) by default.
  */
@@ -190,8 +238,7 @@ export function cookieHeaderFor(cookies, domain, { skipName = null, dedupe = tru
 async function awaitExit(child, timeoutMs) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (child === null || child === undefined) return true
-    if (child.exitCode !== null || child.signalCode !== null) return true
+    if (!isBrowserAlive(child)) return true
     await sleep(100)
   }
   return false
@@ -202,8 +249,7 @@ async function awaitExit(child, timeoutMs) {
  * and wait for exit so profile directories are safe to move or delete.
  */
 export async function closeBrowser(child, { termTimeoutMs = 5_000, killTimeoutMs = 2_000 } = {}) {
-  if (child === null || child === undefined) return true
-  if (child.exitCode !== null || child.signalCode !== null) return true
+  if (!isBrowserAlive(child)) return true
   try { child.kill('SIGTERM') } catch { /* process already gone */ }
   if (await awaitExit(child, termTimeoutMs)) return true
   try { child.kill('SIGKILL') } catch { /* process already gone */ }
@@ -221,7 +267,7 @@ export async function readDevtoolsPort(profileDir, child, {
   const file = path.join(profileDir, 'DevToolsActivePort')
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (child !== null && child !== undefined && child.exitCode !== null) {
+    if (child !== null && child !== undefined && !isBrowserAlive(child)) {
       throw new Error(exitMessage)
     }
     try {
@@ -234,8 +280,18 @@ export async function readDevtoolsPort(profileDir, child, {
 }
 
 /**
+ * List open page targets on the local CDP port.
+ */
+export async function listPageTargets(port) {
+  const rows = await readJson(`http://127.0.0.1:${port}/json/list`)
+  if (!Array.isArray(rows)) return null
+  return rows.filter(row => row?.type === 'page' && typeof row.webSocketDebuggerUrl === 'string' && row.webSocketDebuggerUrl !== '')
+}
+
+/**
  * Poll `/json/list` on the local CDP port until a page target exposes a WebSocket URL.
- * When `pattern` is provided, pages matching it are preferred over other page targets.
+ * When `pattern` is provided, waits for a matching page and only falls back to any open
+ * page in the final 3 seconds before timeout (avoiding hijacking `about:blank` on boot).
  */
 export async function waitForPage(port, child, {
   timeoutMs = 15_000,
@@ -244,17 +300,20 @@ export async function waitForPage(port, child, {
   timeoutMessage = '浏览器起来了，但没有可操作的页面',
 } = {}) {
   const deadline = Date.now() + timeoutMs
+  const fallbackAt = deadline - Math.min(3_000, Math.floor(timeoutMs / 4))
   while (Date.now() < deadline) {
-    if (child !== null && child !== undefined && child.exitCode !== null) {
+    if (child !== null && child !== undefined && !isBrowserAlive(child)) {
       throw new Error(exitMessage)
     }
-    const rows = await readJson(`http://127.0.0.1:${port}/json/list`)
-    if (Array.isArray(rows)) {
-      const hasWs = row => row?.type === 'page' && typeof row.webSocketDebuggerUrl === 'string' && row.webSocketDebuggerUrl !== ''
-      const page = pattern !== null
-        ? (rows.find(row => hasWs(row) && pattern.test(String(row.url ?? ''))) ?? rows.find(hasWs))
-        : rows.find(hasWs)
-      if (page !== undefined) return page.webSocketDebuggerUrl
+    const pages = await listPageTargets(port)
+    if (Array.isArray(pages) && pages.length > 0) {
+      if (pattern !== null) {
+        const matched = pages.find(row => pattern.test(String(row.url ?? '')))
+        if (matched !== undefined) return matched.webSocketDebuggerUrl
+        if (Date.now() >= fallbackAt) return pages[0].webSocketDebuggerUrl
+      } else {
+        return pages[0].webSocketDebuggerUrl
+      }
     }
     await sleep(300)
   }
@@ -263,15 +322,21 @@ export async function waitForPage(port, child, {
 
 /**
  * Read all browser cookies via CDP. When `preferStorage` is true, tries
- * `Storage.getCookies` first and falls back to `Network.getAllCookies`.
+ * `Storage.getCookies` first and falls back to `Network.getAllCookies` only if
+ * the connection is still open.
  */
 export async function readAllCookies(client, { preferStorage = true } = {}) {
+  if (client?.isClosed?.()) throw new Error('CDP 连接已断开')
   if (preferStorage) {
     try {
       const result = await client.send('Storage.getCookies', {})
       if (Array.isArray(result?.cookies)) return result.cookies
-    } catch { /* fall back to Network domain */ }
+    } catch (err) {
+      if (client?.isClosed?.()) throw err
+      /* fall back to Network domain */
+    }
   }
+  if (client?.isClosed?.()) throw new Error('CDP 连接已断开')
   const result = await client.send('Network.getAllCookies', {})
   return Array.isArray(result?.cookies) ? result.cookies : []
 }

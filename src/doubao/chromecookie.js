@@ -2,7 +2,7 @@
 
 import { execFile } from 'node:child_process'
 import { createDecipheriv, pbkdf2Sync } from 'node:crypto'
-import { copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { access, copyFile, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -58,10 +58,25 @@ const BROWSERS = [
   { id: 'doubao-work', darwin: ['Library/Application Support/DoubaoWork', 'DoubaoWork Browser Safe Storage'], linux: ['.config/DoubaoWork', 'DoubaoWork Browser Safe Storage'], doubaoOnly: true },
 ]
 
+// 这个 profile 里到底有没有 cookie 库。没有库就没有可解的东西，
+// 不能为了它去读钥匙串——那样每扫一次就弹一次授权框。
+async function hasCookies(dir) {
+  for (const relative of ['Cookies', path.join('Network', 'Cookies')]) {
+    try {
+      await access(path.join(dir, relative))
+      return true
+    } catch { /* 换下一个位置 */ }
+  }
+  return false
+}
+
 async function profileDirs(root) {
   const out = []
   const names = ['Default', ...Array.from({ length: 20 }, (_, index) => `Profile ${index + 1}`)]
-  for (const name of names) out.push(path.join(root, name))
+  for (const name of names) {
+    const dir = path.join(root, name)
+    if (await hasCookies(dir)) out.push(dir)
+  }
   return out
 }
 
@@ -136,7 +151,7 @@ export async function browserCookieSnapshot({
   const wanted = typeof preferredProfile === 'string' ? preferredProfile : ''
   if (wanted !== '') {
     const owner = roots.find(row => wanted.startsWith(row.root + path.sep))
-    if (owner) {
+    if (owner && await hasCookies(wanted)) {
       const key = await deriveKey(owner.service)
       const hit = key === null ? null : await readOne(owner.id, wanted, key)
       if (hit !== null && (preferSessionId === '' || hit.jar.get(sessionCookie) === preferSessionId)) found.push(hit)
@@ -144,10 +159,12 @@ export async function browserCookieSnapshot({
   }
   if (found.length === 0) {
     for (const row of roots) {
+      const profiles = (await profileDirs(row.root)).filter(profile => profile !== wanted)
+      // 这个浏览器在这台机器上没有可读的 cookie 库，就别碰它的钥匙串。
+      if (profiles.length === 0) continue
       const key = await deriveKey(row.service)
       if (key === null) continue
-      for (const profile of await profileDirs(row.root)) {
-        if (profile === wanted) continue
+      for (const profile of profiles) {
         const hit = await readOne(row.id, profile, key)
         if (hit !== null) found.push(hit)
       }

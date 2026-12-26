@@ -8,6 +8,8 @@ import {
   QWENWORK_CHANNEL,
   DEVECO_CHANNEL,
   MEOOWEB_CHANNEL,
+  CAPY_CHANNEL,
+  DEEPSEEK_WEB_CHANNEL,
   channelTransport,
   sameChannelTransport,
 } from '../channels/registry.js'
@@ -15,6 +17,10 @@ import { createDoubaoRpc } from '../channels/doubao-rpc.js'
 import { createQwenWorkRpc, qwenworkModelsOf } from '../channels/qwenwork-rpc.js'
 import { createDevecoRpc } from '../channels/deveco-rpc.js'
 import { createMeooWebRpc } from '../channels/meoo-web-rpc.js'
+import { createCapyRpc, parseCapyStatus } from '../channels/capy-rpc.js'
+import { CapyOutletPanel } from '../channels/capy-outlet-panel.js'
+import { createDeepSeekWebRpc, parseDeepSeekWebStatus } from '../channels/deepseek-web-rpc.js'
+import { DeepSeekWebTokenPanel } from '../channels/deepseek-web-token-panel.js'
 import { countStatus, emptyStatus } from '../channels/http-rpc-helpers.js'
 import { ChannelCard } from '../channels/channel-card.js'
 import { GatewayCard } from './gateway-card.js'
@@ -95,15 +101,25 @@ function ChannelsPage(props) {
   const qwenRpc = useMemo(() => createQwenWorkRpc(), [])
   const devecoRpc = useMemo(() => createDevecoRpc(), [])
   const meooWebRpc = useMemo(() => createMeooWebRpc(), [])
+  const capyRpc = useMemo(() => createCapyRpc(), [])
+  const deepseekWebRpc = useMemo(() => createDeepSeekWebRpc(), [])
   const [doubaoStatus, loadDoubao] = useChannelStatusLoader('/doubao/status', parseDoubaoStatus, emptyStatus())
   const [qwenStatus, loadQwen] = useChannelStatusLoader('/qwenwork/status', parseQwenStatus, emptyStatus())
   const [devecoStatus, loadDeveco] = useChannelStatusLoader('/deveco/status', parseDevecoStatus, emptyStatus())
   const [meooWebStatus, loadMeooWeb] = useChannelStatusLoader('/meooweb/status', parseMeooWebStatus, emptyStatus({ signedIn: false, error: '' }), true)
+  const [capyStatus, loadCapy] = useChannelStatusLoader('/capy/status', parseCapyStatus, emptyStatus({ signedIn: false, proxy: { mode: 'none', qualified: false } }))
+  const [deepseekWebStatus, loadDeepSeekWeb] = useChannelStatusLoader('/deepseek-web/status', parseDeepSeekWebStatus, emptyStatus({ signedIn: false }))
   const [error, setError] = useState('')
-  const [hiddenChannels, setHiddenChannels] = useState(undefined)
-  const [riskAccepted, setRiskAccepted] = useState(undefined)
+  const hasPropSettings = summary?.settings !== undefined
+  const [hiddenChannels, setHiddenChannels] = useState(() => (hasPropSettings ? normalizeHiddenChannels(summary.settings.hiddenChannels) : undefined))
+  const [riskAccepted, setRiskAccepted] = useState(() => (hasPropSettings ? summary.settings.riskAccepted === true : undefined))
   const [adding, setAdding] = useState(false)
   useEffect(() => {
+    if (summary?.settings !== undefined) {
+      setHiddenChannels(normalizeHiddenChannels(summary.settings.hiddenChannels))
+      setRiskAccepted(summary.settings.riskAccepted === true)
+      return undefined
+    }
     let alive = true
     api('/summary')
       .then(data => {
@@ -117,7 +133,7 @@ function ChannelsPage(props) {
         setRiskAccepted(true)
       })
     return () => { alive = false }
-  }, [])
+  }, [summary?.settings])
   const hidden = hiddenChannels ?? []
   const hasAccount = row => (statuses?.[row.id]?.accounts?.enabled ?? 0) > 0
   const visibleProviders = CHANNEL_PROVIDERS
@@ -196,9 +212,9 @@ function ChannelsPage(props) {
     return () => clearInterval(timer)
   }, [available, loadStatus])
   const onChanged = useCallback(() => {
-    void loadStatus(); void loadDoubao(); void loadQwen(); void loadMeooWeb(); void loadDeveco()
+    void loadStatus(); void loadDoubao(); void loadQwen(); void loadMeooWeb(); void loadDeveco(); void loadCapy(); void loadDeepSeekWeb()
     try { window.dispatchEvent(new CustomEvent('ofm:channels')) } catch { /* no window */ }
-  }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb, loadDeveco])
+  }, [loadStatus, loadDoubao, loadQwen, loadMeooWeb, loadDeveco, loadCapy, loadDeepSeekWeb])
   const onError = useCallback((channel, err) => {
     showToast({ title: t('chan.error').replace('{reason}', String(err?.message ?? err)).slice(0, 120), body: channel.name, tone: 'warn' })
   }, [t])
@@ -244,6 +260,12 @@ function ChannelsPage(props) {
       hidden.includes('qwenwork') ? null : renderCard(QWENWORK_CHANNEL, qwenStatus, qwenRpc),
       hidden.includes('meoo-web') ? null : renderCard(MEOOWEB_CHANNEL, meooWebStatus, meooWebRpc),
       hidden.includes('deveco') ? null : renderCard(DEVECO_CHANNEL, devecoStatus, devecoRpc),
+      hidden.includes('capy') ? null : renderCard(CAPY_CHANNEL, capyStatus, capyRpc, {
+        extraSection: h(CapyOutletPanel, { status: capyStatus, rpc: capyRpc, onChanged, t }),
+      }),
+      hidden.includes('deepseek-web') ? null : renderCard(DEEPSEEK_WEB_CHANNEL, deepseekWebStatus, deepseekWebRpc, {
+        extraSection: h(DeepSeekWebTokenPanel, { rpc: deepseekWebRpc, onChanged, t }),
+      }),
       pendingChannel === null ? null : renderCard(pendingChannel, statuses?.[pendingChannel.id], available ? rpc : null, {
         key: `pending-${pendingChannel.id}`, autoLogin: true, onAutoSettled: closePendingLogin,
       }),

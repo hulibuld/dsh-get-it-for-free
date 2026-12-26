@@ -6,6 +6,7 @@ import { budgetLadder } from '../effort.js'
 import { outletLabel } from '../egress.js'
 import { OPTIMIZATIONS } from '../local-optimize.js'
 import { modelAvailability } from '../model-test.js'
+import { redactSecrets } from '../sdk/redact.js'
 import { resolveDshHome, resolveDataDir } from '../sdk/store.js'
 import { isModelHidden, publicModelVisibility } from '../store.js'
 import { saverConfig } from '../token-saver/index.js'
@@ -120,26 +121,32 @@ export function imageResolver(ctx, logger) {
   }
 }
 
+const MAX_LOG_BYTES = 5 * 1024 * 1024
+
 export function noteRpcBridge(method, durationMs, reply, error) {
   try {
     const dir = resolveDataDir()
-    fs.mkdirSync(dir, { recursive: true })
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const file = path.join(dir, 'rpc.log')
+    try {
+      if (fs.statSync(file).size > MAX_LOG_BYTES) fs.truncateSync(file, 0)
+    } catch { /* file may not exist yet */ }
     const shape = value => {
       if (value === undefined) return 'undefined'
       if (value === null) return 'null'
       if (typeof value !== 'object') return typeof value
       const keys = Object.keys(value).slice(0, 8).join(',')
       const ok = value.ok === undefined ? '' : ` ok=${String(value.ok)}`
-      const err = value.error === undefined ? '' : ` error=${JSON.stringify(value.error).slice(0, 200)}`
+      const err = value.error === undefined ? '' : ` error=${redactSecrets(JSON.stringify(value.error)).slice(0, 200)}`
       return `{${keys}}${ok}${err}`
     }
     const line = [
       new Date().toISOString(),
       method,
       `${durationMs}ms`,
-      error === undefined ? `reply=${shape(reply)}` : `threw=${String(error?.stack ?? error).slice(0, 600)}`,
+      error === undefined ? `reply=${shape(reply)}` : `threw=${redactSecrets(String(error?.stack ?? error)).slice(0, 600)}`,
     ].join(' | ')
-    fs.appendFileSync(path.join(dir, 'rpc.log'), line + '\n')
+    fs.appendFileSync(file, line + '\n', { mode: 0o600 })
   } catch {
   }
 }

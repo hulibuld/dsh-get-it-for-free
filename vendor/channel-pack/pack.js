@@ -27717,12 +27717,14 @@ async function fetchTraeCheckinStatus(credential, _product, fetcher = sanitizing
   const body = result.body;
   const code = readClaimCode(body);
   if (code !== 0) return null;
+  const checkedIn = body.checked_in === true;
+  const dailyCredit = readNumber9(body, "credits") || 0;
   return {
     active: body.enable === true,
-    todayCheckedIn: body.checked_in === true,
+    todayCheckedIn: checkedIn,
     streakDays: readNumber9(body, "streak_days") || 0,
-    dailyCredit: readNumber9(body, "credits") || 0,
-    todayCredit: 0,
+    dailyCredit,
+    todayCredit: checkedIn ? dailyCredit : 0,
     isStreakDay: false,
     totalCredits: readNumber9(body, "total_credits") || 0,
     checkinDates: [],
@@ -27731,7 +27733,37 @@ async function fetchTraeCheckinStatus(credential, _product, fetcher = sanitizing
     endTime: ""
   };
 }
-async function claimTraeDailyCheckin(credential, product, fetcher = sanitizingFetch, generation = 0, onRotate, userId, retryCount = 3) {
+var TRAE_CHECKIN_STATUS_CACHE_TTL_MS = 5 * 60 * 1e3;
+var traeCheckinStatusCache = /* @__PURE__ */ new Map();
+function traeCheckinDay(nowMs = Date.now()) {
+  return new Date(nowMs + 8 * 36e5).toISOString().slice(0, 10);
+}
+function readCachedTraeCheckinStatus(credential, options = {}) {
+  const uid = typeof credential?.uid === "string" ? credential.uid : "";
+  if (uid === "") return null;
+  const cached = traeCheckinStatusCache.get(uid);
+  if (cached === void 0) return null;
+  const nowMs = typeof options.now === "number" ? options.now : Date.now();
+  if (cached.day !== traeCheckinDay(nowMs)) return null;
+  if (options.allowStale !== true && nowMs - cached.at >= TRAE_CHECKIN_STATUS_CACHE_TTL_MS) return null;
+  return cached.status;
+}
+function rememberTraeCheckinStatus(credential, status, nowMs = Date.now()) {
+  const uid = typeof credential?.uid === "string" ? credential.uid : "";
+  if (uid === "" || status === null || typeof status !== "object") return;
+  traeCheckinStatusCache.set(uid, { status, at: nowMs, day: traeCheckinDay(nowMs) });
+}
+async function fetchTraeCheckinStatusForDisplay(credential, product, fetcher = sanitizingFetch, generation = 0) {
+  const cached = readCachedTraeCheckinStatus(credential);
+  if (cached !== null) return cached;
+  const status = await fetchTraeCheckinStatus(credential, product, fetcher, generation);
+  if (status !== null) {
+    rememberTraeCheckinStatus(credential, status);
+    return status;
+  }
+  return readCachedTraeCheckinStatus(credential, { allowStale: true });
+}
+async function claimTraeDailyCheckin(credential, product, fetcher = sanitizingFetch, generation = 0, onRotate, userId, retryCount = 3, rotateBudget = 4) {
   const uid = userId ?? credential.uid;
   const doClaim = async () => {
     let lastError = { ok: false, httpStatus: 0, message: "", code: 0 };
@@ -27758,15 +27790,15 @@ async function claimTraeDailyCheckin(credential, product, fetcher = sanitizingFe
   const body = response.body;
   const code = readClaimCode(body);
   if (code === 9074) {
-    // 9074：同一设备号当天被拒后基本不再放行。换下一个派生设备号（同账号、同一天确定性）
-    // 再试一次；只有第一次（generation 0）触发换号，避免无界重试。
-    if (typeof onRotate === "function" && generation === 0) {
+    // 9074：当前设备号被拒后继续换下一代派生设备号；从任意 generation 都能继续换，
+    // 不把账号卡死在已失效的旧代。每轮最多换 rotateBudget 次，避免无界重试。
+    if (typeof onRotate === "function" && rotateBudget > 0) {
+      const nextGeneration = Math.max(0, Math.trunc(Number(generation) || 0)) + 1;
       try {
-        await onRotate(1);
+        await onRotate(nextGeneration);
       } catch {
       }
-      const retried = await claimTraeDailyCheckin(credential, product, fetcher, 1, void 0, userId, Math.min(retryCount, 1));
-      if (retried.kind === "claimed") return retried;
+      return await claimTraeDailyCheckin(credential, product, fetcher, nextGeneration, onRotate, userId, Math.min(retryCount, 1), rotateBudget - 1);
     }
     return {
       kind: "failed",
@@ -27778,10 +27810,15 @@ async function claimTraeDailyCheckin(credential, product, fetcher = sanitizingFe
   }
   const msg = readString7(body, "message") || readString7(body, "msg") || "";
   if (code === 0) {
-    const status = await fetchTraeCheckinStatus(credential, product, fetcher);
+    let status = await fetchTraeCheckinStatus(credential, product, fetcher, generation);
+    if (status === null) status = readCachedTraeCheckinStatus(credential, { allowStale: true });
+    if (status !== null) {
+      status = { ...status, todayCheckedIn: true, todayCredit: statusClaimCreditOf(status) };
+      rememberTraeCheckinStatus(credential, status);
+    }
     return {
       kind: "claimed",
-      credit: status?.dailyCredit ?? 0,
+      credit: statusClaimCreditOf(status),
       streakDays: status?.streakDays ?? 0,
       isStreakDay: false
     };
@@ -29958,6 +29995,14 @@ function computeClaimSummary(outcomes) {
   }
   return summary;
 }
+function statusClaimCreditOf(status) {
+  if (status === null || typeof status !== "object") return 0;
+  for (const key of ["todayCredit", "dailyCredit", "credit", "amount"]) {
+    const value = status[key];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  }
+  return 0;
+}
 async function collectCreditsStatus(accounts, product, deps) {
   const fetcher = deps.fetcher ?? sanitizingFetch;
   const fetchStatus = deps.fetchStatus ?? (async (credential, product2) => fetchCheckinStatus(
@@ -30016,7 +30061,12 @@ async function collectClaimResults(accounts, product, deps) {
           } else if (status !== null && !status.active) {
             outcome = { kind: "inactive", message: "\u7B7E\u5230\u6D3B\u52A8\u672A\u5F00\u542F" };
           } else if (status !== null && status.todayCheckedIn) {
-            outcome = { kind: "already-claimed", message: "\u4ECA\u5929\u5DF2\u7B7E\u5230" };
+            const credit = statusClaimCreditOf(status);
+            outcome = {
+              kind: "already-claimed",
+              message: "\u4ECA\u5929\u5DF2\u7B7E\u5230",
+              ...credit > 0 ? { credit, unit: "credit" } : {}
+            };
           } else {
             outcome = await claim(credential, product, entry);
           }
@@ -31426,7 +31476,7 @@ async function handleMethod(method, payload, signal) {
           const traeValue = await collectCreditsStatus(traeStatusAccounts, void 0, {
             resolve: (ref) => liveCredentials(ctx).resolve(ref),
             fetchStatus: async (credential, _product, entry) => {
-              const status = await fetchTraeCheckinStatus(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? ""));
+              const status = await fetchTraeCheckinStatusForDisplay(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? ""));
               return status === null ? null : { ...status, todayCredit: status.todayCheckedIn ? status.dailyCredit : 0 };
             },
             warn: (msg) => ctx.logger?.warn?.(msg)
@@ -31543,7 +31593,11 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === TRAE.id) {
           const value2 = await collectClaimResults(accounts, void 0, {
             resolve: (ref) => liveCredentials(ctx).resolve(ref),
-            fetchStatus: (credential, _product, entry) => fetchTraeCheckinStatus(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? "")),
+            fetchStatus: async (credential, _product, entry) => {
+              const status = await fetchTraeCheckinStatus(credential, TRAE, fetch, pool.traeCheckinDeviceGenerationFor(entry?.id ?? ""));
+              if (status !== null) rememberTraeCheckinStatus(credential, status);
+              return status;
+            },
             claim: (credential, _product, entry) => claimTraeDailyCheckin(
               credential,
               TRAE,
