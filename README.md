@@ -21,6 +21,8 @@ pnpm add dsh-get-it-for-free
 
 3.8.3 这一版修了几处会中断会话的毛病：CodeArts 续期加了跨进程锁，豆包只列对话类模型，热重载后取凭据改从最新的插件实例取，DevEco Code 每个会话固定 Chat-Id。
 
+3.9.0 加了三条免费车道：Capy 网页端广告免费模型、DeepSeek 网页版登录通道，以及内置免费搜索（DuckDuckGo / Bing / SearXNG，可回退到 DeepSeek 网页版联网搜索）。设置页顶部把「模型渠道」和「搜索渠道」拆成两页。
+
 ## 支持的渠道
 
 | 渠道 | 登录方式 | 备注 |
@@ -41,6 +43,8 @@ pnpm add dsh-get-it-for-free
 | 千问办公（QwenWork） | 设备码 / 浏览器授权（PKCE） | 支持多账号池、远端模型目录（拉取失败保留缓存）、思考强度档位（`low`/`medium`/`high`，映射到输出上限）、单模型开关、降智测试与账号测试；无每日签到接口 |
 | 秒悟（meoo-web） | 浏览器窗口抓取 / 粘贴 Cookie | 支持多账号池与每日登录积分领取（含自动领选项）；可选配置 `meoo_ak_` 控制面 API Key（未配置时全部走网页通道，配置后部分模型走开放平台 Agent API） |
 | DevEco Code（华为 CodeGenie） | 浏览器授权（本机回环回调） | 需中国区账号；模型目录由云端下发，含 GLM / DeepSeek；上游不提供余额查询，卡片不显示剩余额度；同一会话固定 Chat-Id |
+| Capy | 浏览器窗口抓取（走当前出口）/ 粘贴 Cookie | 只列网页端零价广告模型；发请求前核验本机出口为美 / 加 / 英 / 澳 / 新 / 爱尔兰，不合格时提示切节点重测 |
+| DeepSeek 网页版 | 浏览器窗口抓取（自动捕获登录态） | 网页登录免费通道，快速（V3）/ 深度思考（R1）两档；同一登录态可兼作免费联网搜索源 |
 | CodeBuddy CLI（可选） | 本机已登录的 `codebuddy` CLI | 调用本机命令行进程，与 HTTP 通道并存；未安装时隐藏 |
 | Antigravity CLI（可选） | 本机已登录的 `agy` CLI | 调用本机命令行进程，与 `CodeBuddy CLI` 共用 `src/cli-lane.js`；未安装时隐藏 |
 
@@ -120,6 +124,26 @@ Qoder 报「领取未成功，status=BLOCKED」不一定是真失败。它有时
 
 同一个 DSH 会话在上游算同一个会话：插件按会话 id 固定一组 `Session-Id` / `Chat-Id`（拿不到会话 id 时退到首条用户消息），落盘在 `~/.dsh/get-it-for-free/deveco-sessions.json`，热重载和重启后继续沿用，每轮只换任务 id。以前每轮都随机生成 Chat-Id，上游把它算成新会话，工具调用轮数一多就撞上 `UserSessionLimitExceeded`（`New session request rate exceeded…`，HTTP 200 的包体里 `error.code` 是 `"403"`）。现在这个失败归为限流（`RATE_LIMIT`），附中文说明与原文，不再显示成 `code UNKNOWN`。
 
+## Capy
+
+Capy 走网页端的广告免费模型：只有标 `ads`、`auth=capy`、`byok=false`、`route` 未锁、且 input/output/cacheRead 三项全为 0 的模型才进选择器，不硬编码模型 id。
+
+这条通道对出口地区敏感，所以发请求前先核验本机出口：依次试插件全局出口、系统代理（macOS / Windows 的系统设置与 `HTTP_PROXY` 一类环境变量）、直连 / TUN，以及 1080、7890 这类常见本机代理端口，对每个候选实际请求 Cloudflare trace、ipinfo、ip-api 核对真实国家，只有落在美 / 加 / 英 / 澳 / 新 / 爱尔兰（US/CA/GB/AU/NZ/IE）才放行。不合格时卡片上直接写当前出口是哪国，让你把本机代理切到六国节点后点「重新检测」。代理只加在 Capy 自己的请求和它的登录浏览器桥上，不改系统代理设置，也不动其他渠道和会话的流量。
+
+登录复用 `src/sdk/cdp-capture.js`：点「登录」开一个走当前出口的独立浏览器窗口，登录完成后自动抓 Clerk 域下的 `__client` Cookie 并关窗，也支持手动粘贴 Cookie 兜底。推理用 jam 线程增量轮询、流式吐字，工具调用走受约束的文本协议并严格校验；结束后尽力清理本次线程。
+
+## DeepSeek 网页版
+
+DeepSeek 网页版走 `chat.deepseek.com` 的登录态，复用 `src/sdk/cdp-capture.js` 开独立浏览器自动抓 token 与 Cookie。模型分两档：`deepseek-chat`（网页快速，V3，128K 上下文 / 8K 输出）与 `deepseek-reasoner`（网页深度思考，R1，128K / 16K）。
+
+请求侧自己解网页端的 PoW 挑战、解析网页 SSE（把正文块和「深度思考」块分开），工具调用同样走受约束的文本协议并严格校验。登录态只在本机，存在 `~/.dsh/get-it-for-free/` 下，权限 0600。
+
+## 免费搜索渠道
+
+设置页顶部把「模型渠道」和「搜索渠道」拆成两页。「搜索渠道」页管内置的免费搜索：DuckDuckGo HTML、Bing 网页、SearXNG（可填自建或公共实例，零 API Key），以及 DeepSeek 网页版登录态作为可选的低优先联网搜索源（默认关闭）。单个引擎遇到 429 或解析为空会冷却并平滑回退到下一个，结果按 URL 归一化去重，命中做 5 分钟缓存。
+
+这套搜索只在宿主暴露 `ctx.web.registerSearchProvider` 时才会注册成 provider，而且只在你于这一页主动打开开关后才生效，不抢占你已经选中的其他搜索源；宿主没有这个接口时，页面会标明未接入。设置存在 `~/.dsh/get-it-for-free/search-settings.json`。
+
 ## CodeBuddy CLI
 
 可选的第二条路。不自己拼 HTTP 请求，改成调用你自己装好、自己登录的 `codebuddy` CLI，发出去的流量和普通 CLI 用户一样。每轮要启一次进程、正文整段落地，所以它和 HTTP 通道并存，在选择器里单独一组。没装 CLI 时这组不出现。
@@ -146,17 +170,20 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 
 | 路径 | 职责 |
 | --- | --- |
-| `index.js` | 纯装配入口（428 行）：挂载插件服务、可选通道、定时任务与 API 路由 |
-| `src/sdk/` | 公共底座（4 个模块）：`store.js`（原子落盘与路径解析）、`sse.js`（SSE 帧解析）、`http-client.js`（超时与 JSON/HTTP 请求）、`cdp-capture.js`（浏览器定位、CDP 连接、Cookie 提取与进程关闭，供 `src/doubao/login.js` 与 `src/meoo-web/login.js` 复用） |
-| `src/routes/` | 按领域拆分的 11 个路由模块：`index.js`、`helpers.js`、`settings.js`、`channels.js`、`models.js`、`doubao.js`、`deveco.js`、`qwenwork.js`、`meoo-web.js`、`gateway.js`、`token-saver.js` |
+| `index.js` | 纯装配入口（433 行）：挂载插件服务、可选通道、定时任务与 API 路由 |
+| `src/sdk/` | 公共底座（5 个模块）：`store.js`（原子落盘与路径解析）、`sse.js`（SSE 帧解析）、`http-client.js`（超时与 JSON/HTTP 请求）、`cdp-capture.js`（浏览器定位、CDP 连接、Cookie 提取与进程关闭，供 `src/doubao/login.js`、`src/meoo-web/login.js`、`src/capy/login.js`、`src/deepseek-web/login.js` 复用）、`redact.js`（日志与错误脱敏） |
+| `src/routes/` | 按领域拆分的 14 个路由模块：`index.js`、`helpers.js`、`settings.js`、`channels.js`、`models.js`、`doubao.js`、`deveco.js`、`capy.js`、`deepseek-web.js`、`search.js`、`qwenwork.js`、`meoo-web.js`、`gateway.js`、`token-saver.js` |
+| `src/capy/` | Capy 渠道：出口核验与代理选择（`proxy.js`）、登录（`login.js`）、会话换票（`session.js`）、零价模型目录（`catalog.js`）、线程推理与工具协议（`turn.js`）、DSH 适配器（`provider.js`） |
+| `src/deepseek-web/` | DeepSeek 网页版渠道：登录捕获、PoW 求解（`pow.js`）、网页 SSE 解析（`stream.js`）、会话与工具协议、DSH 适配器 |
+| `src/search/` | 内置免费搜索：`engines/`（ddg / bing / searxng / deepseek-web）、`router.js`（优先级、冷却、去重、缓存）、`index.js`（按 `get-it-for-free-search` 注册 provider） |
 | `src/app/` | 装配辅助（7 个模块）：通道挂载（`channels.js`）、控制器（`controllers.js`）、模型刷新（`model-refresh.js`）、轮询清理（`sweeps.js`）、辅助函数（`helpers.js`、`meoo-helpers.js`、`constants.js`） |
 | `src/token-saver/` | 短上下文压缩与省 Token 模块（完整保留） |
 | `src/local-optimize.js` | 本机转发前置省配额优化（保留） |
 | `src/forward.js` | 本机 OpenAI / Anthropic 兼容转发端口（默认 `127.0.0.1:18899`）与局域网中继 |
-| `src/egress.js` | 出口代理路由（订阅/客户端代理） |
-| `ui/` | 21 个前端组件源码（约 3,500 行，按 `channels/`、`panels/` 及公共模块拆分；4 个通道 RPC 的公共逻辑收在 `ui/channels/http-rpc-helpers.js`） |
+| `src/egress.js` | 出口代理路由（订阅 / 客户端代理）；另导出 `openTunnel`、`createProxyDispatcher`、`spawnManagedMihomo`、`freePort` 等原语供其他渠道复用 |
+| `ui/` | 26 个前端组件源码（按 `channels/`、`panels/` 及公共模块拆分；各通道 RPC 的公共逻辑收在 `ui/channels/http-rpc-helpers.js` 的 `createStandardChannelRpc`） |
 | `scripts/build-client.mjs` | 通过 `esbuild` 将 `ui/index.js` 打包为根目录 `client.js`（保持零前端运行依赖） |
-| `test/` | 离线单元测试（`node:test`）与 `test/probes/` 下 10 个回归探针（不打进发布包） |
+| `test/` | 离线单元测试（`node:test`）与 `test/probes/` 下 13 个回归探针（不打进发布包） |
 | `eslint.config.mjs` | ESLint 静态检查配置（覆盖 `index.js`、`src/`、`ui/`、`scripts/*.mjs`、`test/**/*.mjs`） |
 | `.github/workflows/ci.yml` | CI 工作流（依次执行 `lint`、`test` 与语法检查） |
 | `docs/维护规范.md` | 长期维护规范（`pack.js` 冻结原则、新渠道接入规范、提交前校验流程） |
@@ -169,7 +196,7 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 - **拉取或覆盖源码后**：先执行 `npm install` 安装依赖。若覆盖到 DSH 宿主 profile 中运行，需确保对应依赖（尤其是 `jose`、`undici`）已在目标环境中安装。
 - **构建前端产物**：修改 `ui/` 源码后执行 `npm run build:client`，重新生成根目录 `client.js`（提交前须保持与 `ui/` 同步）。
 - **静态检查**：执行 `npm run lint`（`eslint .`），检查未声明变量、重复键、不可达代码与未使用变量。
-- **离线测试**：执行 `npm test`（`node --test test/*.test.mjs`），运行离线单元测试（包含 `cdp-capture`、`qwenwork-stream`、`store-and-sync`）与 10 个离线回归探针。
+- **离线测试**：执行 `npm test`（`node --test test/*.test.mjs`），运行离线单元测试（包含 `cdp-capture`、`qwenwork-stream`、`store-and-sync`、`capy`、`deepseek-web`、`search`）与 13 个离线回归探针。
 - **自检验证**：执行 `npm run selftest`，检查入口语法、宿主半身导入、`apply()` 试跑，以及在隔离 `vm` 中加载 `client.js`、执行 `apply()`、递归渲染设置页到全部渠道卡并执行 `useEffect`/清理函数的挂载冒烟测试。
 
 ## 配置
@@ -193,4 +220,4 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 
 ## 许可
 
-MIT。
+MIT + NO CLAUDE（MITNC-1.0），全文见仓库根目录 `LICENSE`。
