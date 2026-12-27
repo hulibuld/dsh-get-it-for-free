@@ -565,7 +565,16 @@ async function* runQwenWorkChatStream(body, opts = {}) {
       return { keepGoing: false, chunks: out };
     }
     if (frame.rawUsage !== undefined) {
-      usage = parseRawUsage(frame.rawUsage);
+      const parsed = parseRawUsage(frame.rawUsage);
+      if (parsed !== null) {
+        const isZero =
+          parsed.prompt_tokens === 0 &&
+          parsed.completion_tokens === 0 &&
+          parsed.total_tokens === 0;
+        if (usage === null || !isZero) {
+          usage = parsed;
+        }
+      }
     }
     if (frame.delta !== undefined && Object.keys(frame.delta).length > 0) {
       if (typeof frame.delta.content === 'string' && frame.delta.content !== '') {
@@ -607,7 +616,19 @@ async function* runQwenWorkChatStream(body, opts = {}) {
       );
       if (usage !== null) usageEmitted = true;
       finished = true;
-      return { keepGoing: usage === null, chunks: out };
+      return { keepGoing: usage === null && reason !== 'network_error', chunks: out };
+    }
+    if (finished && usage !== null && !usageEmitted) {
+      out.push({
+        id: chunkId,
+        object: 'chat.completion.chunk',
+        created,
+        model: modelKey,
+        choices: [],
+        usage,
+      });
+      usageEmitted = true;
+      return { keepGoing: false, chunks: out };
     }
     return { keepGoing: true, chunks: out };
   };

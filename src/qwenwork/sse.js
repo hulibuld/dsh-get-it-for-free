@@ -44,21 +44,35 @@ export function parseQwenWorkFrame(payload) {
   const modelName = pickModelName(outer);
   let inner = outer.body;
   if (typeof inner === 'string') {
-    let text = inner;
-    if (looksEncoded(text)) {
-      try {
-        text = decodeBody(text).trim();
-      } catch {
-        return { kind: 'skip' };
+    let bodyText = inner.trim();
+    if (bodyText === '') {
+      inner = null;
+    } else {
+      if (looksEncoded(bodyText)) {
+        try {
+          bodyText = decodeBody(bodyText).trim();
+        } catch {
+          bodyText = '';
+        }
+      }
+      if (bodyText === '') {
+        inner = null;
+      } else {
+        try {
+          inner = JSON.parse(bodyText);
+        } catch {
+          inner = null;
+        }
       }
     }
-    try {
-      inner = JSON.parse(text);
-    } catch {
+  }
+  if (inner === null || typeof inner !== 'object') {
+    if (Array.isArray(outer.choices) || outer.raw_usage !== undefined || outer.usage !== undefined) {
+      inner = outer;
+    } else {
       return { kind: 'skip' };
     }
   }
-  if (inner === null || typeof inner !== 'object') return { kind: 'skip' };
   if (inner.code !== undefined && inner.code !== null && inner.message !== undefined) {
     return {
       kind: 'error',
@@ -69,8 +83,20 @@ export function parseQwenWorkFrame(payload) {
       },
     };
   }
+  const parsedUsage = pickBestUsage([inner.raw_usage, inner.usage, outer.raw_usage, outer.usage]);
   const choice = Array.isArray(inner.choices) ? inner.choices[0] : undefined;
-  if (choice === undefined || choice === null) return { kind: 'skip' };
+  if (choice === undefined || choice === null) {
+    if (parsedUsage !== null) {
+      return {
+        kind: 'chunk',
+        delta: {},
+        finishReason: null,
+        modelName,
+        rawUsage: parsedUsage,
+      };
+    }
+    return { kind: 'skip' };
+  }
   const rawDelta = choice.delta ?? {};
   const delta = {};
   if (typeof rawDelta.content === 'string' && rawDelta.content !== '') delta.content = rawDelta.content;
@@ -85,19 +111,49 @@ export function parseQwenWorkFrame(payload) {
     delta,
     finishReason: typeof choice.finish_reason === 'string' ? choice.finish_reason : null,
     modelName,
-    ...(inner.raw_usage === undefined ? {} : { rawUsage: inner.raw_usage }),
+    ...(parsedUsage === null ? {} : { rawUsage: parsedUsage }),
   };
+}
+
+function isZeroUsage(usage) {
+  return usage.prompt_tokens === 0 && usage.completion_tokens === 0 && usage.total_tokens === 0;
+}
+
+function pickBestUsage(candidates) {
+  let fallback = null;
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    const parsed = parseRawUsage(candidate);
+    if (parsed === null) continue;
+    if (!isZeroUsage(parsed)) return parsed;
+    if (fallback === null) fallback = parsed;
+  }
+  return fallback;
 }
 
 // **为什么必须转发**：DSH 依据 OpenAI `usage` 显示 token 统计；
 export function parseRawUsage(rawUsage) {
-  if (rawUsage === null || typeof rawUsage !== 'object') return null;
-  const data = /** @type {any} */ (rawUsage).data ?? rawUsage;
-  const prompt = toCount(data?.prompt_tokens);
-  const completion = toCount(data?.completion_tokens);
+  let source = rawUsage;
+  if (typeof source === 'string') {
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return null;
+    }
+  }
+  if (source === null || typeof source !== 'object') return null;
+  const data = source.data !== null && typeof source.data === 'object' ? source.data : source;
+  const prompt = toCount(data?.prompt_tokens ?? data?.input_tokens);
+  const completion = toCount(data?.completion_tokens ?? data?.output_tokens);
   const total = toCount(data?.total_tokens);
   if (prompt === null && completion === null && total === null) return null;
-  const cached = toCount(data?.prompt_tokens_details?.cached_tokens);
+  const cached = toCount(data?.prompt_tokens_details?.cached_tokens ?? data?.input_tokens_details?.cached_tokens);
+  const reasoning =
+    toCount(data?.completion_tokens_details?.reasoning_tokens) ??
+    toCount(data?.output_tokens_details?.reasoning_tokens) ??
+    toCount(data?.reasoning_tokens) ??
+    toCount(source?.completion_tokens_details?.reasoning_tokens) ??
+    toCount(source?.reasoning_tokens);
   const usage = {
     prompt_tokens: prompt ?? 0,
     completion_tokens: completion ?? 0,
@@ -105,6 +161,9 @@ export function parseRawUsage(rawUsage) {
   };
   if (cached !== null && cached > 0) {
     usage.prompt_tokens_details = { cached_tokens: cached };
+  }
+  if (reasoning !== null && reasoning > 0) {
+    usage.completion_tokens_details = { reasoning_tokens: reasoning };
   }
   return usage;
 }

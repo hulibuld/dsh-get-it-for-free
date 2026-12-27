@@ -4463,18 +4463,49 @@ var PICKER_TWIN_SUFFIX = " + 自动识图";
 var PICKER_PROVIDER_LABELS = { "raccoon-vision": "Raccoon" };
 var pickerStateCache = /* @__PURE__ */ new WeakMap();
 var pickerDirectoryCache = /* @__PURE__ */ new WeakMap();
+function buildTwinModelIds(state) {
+  const byGroup = /* @__PURE__ */ new Map();
+  if (state === null || typeof state !== "object" || !Array.isArray(state.groups)) return byGroup;
+  for (const group of state.groups) {
+    if (group === null || typeof group !== "object" || typeof group.id !== "string") continue;
+    if (!Array.isArray(group.models) || group.models.length === 0) continue;
+    const ids = /* @__PURE__ */ new Set();
+    for (const model of group.models) {
+      if (model !== null && typeof model === "object" && typeof model.id === "string" && model.id !== "") {
+        ids.add(model.id);
+      }
+    }
+    if (ids.size > 0) byGroup.set(group.id, ids);
+  }
+  return byGroup;
+}
+__name(buildTwinModelIds, "buildTwinModelIds");
+function hasTwinModel(state, twinId, modelId) {
+  if (typeof twinId !== "string" || twinId === "") return false;
+  if (typeof modelId !== "string" || modelId === "") return false;
+  const ids = buildTwinModelIds(state).get(twinId);
+  return ids !== void 0 && ids.has(modelId);
+}
+__name(hasTwinModel, "hasTwinModel");
+function readDirectorySnapshot(directory) {
+  if (directory === null || typeof directory !== "object") return void 0;
+  try {
+    if (typeof directory.getSnapshot === "function") return directory.getSnapshot();
+    if (directory.store !== null && typeof directory.store === "object" && typeof directory.store.getSnapshot === "function") {
+      return directory.store.getSnapshot();
+    }
+  } catch {
+  }
+  return void 0;
+}
+__name(readDirectorySnapshot, "readDirectorySnapshot");
 function projectPickerState(state) {
   if (state === null || typeof state !== "object" || !Array.isArray(state.groups)) return state;
   const cached = pickerStateCache.get(state);
   if (cached !== void 0) return cached;
   let changed = false;
   const groups = [];
-  const twinPresent = /* @__PURE__ */ new Set();
-  for (const group of state.groups) {
-    if (group === null || typeof group !== "object" || typeof group.id !== "string") continue;
-    if (!Array.isArray(group.models) || group.models.length === 0) continue;
-    twinPresent.add(group.id);
-  }
+  const twinModelIds = buildTwinModelIds(state);
   for (const group of state.groups) {
     if (group === null || typeof group !== "object" || typeof group.id !== "string") {
       groups.push(group);
@@ -4482,9 +4513,18 @@ function projectPickerState(state) {
     }
     if (PICKER_HIDDEN_PROVIDERS.has(group.id)) {
       const mergedInto = PICKER_TWIN_OF[group.id];
-      if (mergedInto !== void 0 && twinPresent.has(mergedInto)) {
-        changed = true;
-        continue;
+      const coveredIds = mergedInto === void 0 ? void 0 : twinModelIds.get(mergedInto);
+      if (coveredIds !== void 0 && coveredIds.size > 0 && Array.isArray(group.models)) {
+        const remaining = group.models.filter((model) => !(model !== null && typeof model === "object" && typeof model.id === "string" && coveredIds.has(model.id)));
+        if (remaining.length === 0) {
+          changed = true;
+          continue;
+        }
+        if (remaining.length < group.models.length) {
+          changed = true;
+          groups.push({ ...group, models: remaining });
+          continue;
+        }
       }
       groups.push(group);
       continue;
@@ -4501,8 +4541,7 @@ function projectPickerState(state) {
   let current = state.current;
   if (current !== null && typeof current === "object" && typeof current.provider === "string" && PICKER_HIDDEN_PROVIDERS.has(current.provider)) {
     const twin = PICKER_TWIN_OF[current.provider];
-    const twinGroup = twin === void 0 ? void 0 : state.groups.find((group) => group !== null && typeof group === "object" && group.id === twin && Array.isArray(group.models) && group.models.some((model) => model !== null && typeof model === "object" && model.id === current.model));
-    if (twin !== void 0 && twinGroup !== void 0) {
+    if (twin !== void 0 && hasTwinModel(state, twin, current.model)) {
       current = { ...current, provider: twin };
       changed = true;
     }
@@ -4512,11 +4551,12 @@ function projectPickerState(state) {
   return projected;
 }
 __name(projectPickerState, "projectPickerState");
-function projectPickerSelection(selection) {
+function projectPickerSelection(selection, state) {
   if (selection === null || typeof selection !== "object" || typeof selection.provider !== "string") return selection;
   if (!PICKER_HIDDEN_PROVIDERS.has(selection.provider)) return selection;
   const twin = PICKER_TWIN_OF[selection.provider];
-  return twin === void 0 ? selection : { ...selection, provider: twin };
+  if (twin === void 0 || !hasTwinModel(state, twin, selection.model)) return selection;
+  return { ...selection, provider: twin };
 }
 __name(projectPickerSelection, "projectPickerSelection");
 function projectPickerDirectory(directory) {
@@ -4524,17 +4564,25 @@ function projectPickerDirectory(directory) {
   const cached = pickerDirectoryCache.get(directory);
   if (cached !== void 0) return cached;
   const facade = Object.create(directory);
-  facade.getSnapshot = () => projectPickerState(directory.getSnapshot());
-  facade.subscribe = (listener) => directory.subscribe(listener);
-  facade.load = () => Promise.resolve(directory.load()).then((state) => projectPickerState(state));
-  facade.select = (selection) => directory.select(projectPickerSelection(selection));
+  if (typeof directory.getSnapshot === "function") {
+    facade.getSnapshot = () => projectPickerState(directory.getSnapshot());
+  }
+  if (typeof directory.subscribe === "function") {
+    facade.subscribe = (listener) => directory.subscribe(listener);
+  }
+  if (typeof directory.load === "function") {
+    facade.load = () => Promise.resolve(directory.load()).then((state) => projectPickerState(state));
+  }
+  if (typeof directory.select === "function") {
+    facade.select = (selection) => directory.select(projectPickerSelection(selection, readDirectorySnapshot(directory)));
+  }
   if (directory.store !== null && typeof directory.store === "object") {
     const store = directory.store;
     facade.store = {
-      getSnapshot: /* @__PURE__ */ __name(() => projectPickerState(store.getSnapshot()), "getSnapshot"),
-      subscribe: /* @__PURE__ */ __name((listener) => store.subscribe(listener), "subscribe"),
-      set: /* @__PURE__ */ __name((value) => store.set(value), "set"),
-      update: /* @__PURE__ */ __name((updater) => store.update(updater), "update")
+      ...typeof store.getSnapshot === "function" ? { getSnapshot: /* @__PURE__ */ __name(() => projectPickerState(store.getSnapshot()), "getSnapshot") } : {},
+      ...typeof store.subscribe === "function" ? { subscribe: /* @__PURE__ */ __name((listener) => store.subscribe(listener), "subscribe") } : {},
+      ...typeof store.set === "function" ? { set: /* @__PURE__ */ __name((value) => store.set(value), "set") } : {},
+      ...typeof store.update === "function" ? { update: /* @__PURE__ */ __name((updater) => store.update(updater), "update") } : {}
     };
   }
   pickerDirectoryCache.set(directory, facade);

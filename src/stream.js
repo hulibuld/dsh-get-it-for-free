@@ -147,10 +147,11 @@ export function mapUsage(usage) {
   if (!usage || typeof usage !== 'object') return undefined
   const prompt = number(usage.prompt_tokens ?? usage.input_tokens)
   const completion = number(usage.completion_tokens ?? usage.output_tokens)
+  const total = number(usage.total_tokens)
   const cached = number(usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens) ?? 0
   const cacheWrite = number(usage.prompt_tokens_details?.cache_write_tokens)
   const reasoning = number(usage.completion_tokens_details?.reasoning_tokens ?? usage.output_tokens_details?.reasoning_tokens)
-  if (prompt === undefined && completion === undefined) return undefined
+  if (prompt === undefined && completion === undefined && total === undefined) return undefined
   const out = {
     inputTokens: Math.max(0, (prompt ?? 0) - cached),
     outputTokens: completion ?? 0,
@@ -158,7 +159,8 @@ export function mapUsage(usage) {
   if (cached > 0) out.cacheReadTokens = cached
   if (cacheWrite > 0) out.cacheWriteTokens = cacheWrite
   if (reasoning > 0) out.reasoningTokens = reasoning
-  out.totalTokens = (prompt ?? 0) + (completion ?? 0)
+  const summed = (prompt ?? 0) + (completion ?? 0)
+  out.totalTokens = summed > 0 ? summed : (total ?? 0)
   return out
 }
 

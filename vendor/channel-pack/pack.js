@@ -2204,15 +2204,18 @@ function windowsProxyFor(target, config) {
 var ChannelNetworkError = class extends Error {
   name = "ChannelNetworkError";
 };
+function collectErrorCodes(error, codes, depth = 0) {
+  if (depth >= 5 || !error || typeof error !== "object") return;
+  if (typeof error.code === "string" && /^[A-Z][A-Z0-9_]{1,80}$/.test(error.code)) codes.add(error.code);
+  if (Array.isArray(error.errors)) {
+    for (const sub of error.errors) collectErrorCodes(sub, codes, depth + 1);
+  }
+  if (error.cause) collectErrorCodes(error.cause, codes, depth + 1);
+}
 function networkFailure(error, route) {
   if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) return error;
   const codes = /* @__PURE__ */ new Set();
-  let current = error;
-  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth++) {
-    const record = current;
-    if (typeof record.code === "string" && /^[A-Z][A-Z0-9_]{1,80}$/.test(record.code)) codes.add(record.code);
-    current = record.cause;
-  }
+  collectErrorCodes(error, codes, 0);
   return new ChannelNetworkError(`\u6E20\u9053\u7F51\u7EDC\u8BF7\u6C42\u5931\u8D25\uFF08${route}${codes.size ? `\uFF1B${[...codes].join("\u3001")}` : ""}\uFF09\uFF1A\u8BF7\u68C0\u67E5\u4EE3\u7406\u8FDE\u901A\u6027\u540E\u91CD\u8BD5`, { cause: error });
 }
 const sanitizingFetch = (input, init) => {
@@ -30980,7 +30983,10 @@ async function handleMethod(method, payload, signal) {
           } catch (error) {
             void pool.removeAccount(id).catch(() => {
             });
-            const reason = error instanceof Error ? error.message : String(error);
+            const baseReason = error instanceof Error ? error.message : String(error);
+            const extraCodes = /* @__PURE__ */ new Set();
+            collectErrorCodes(error, extraCodes, 0);
+            const reason = extraCodes.size > 0 && ![...extraCodes].some((c) => baseReason.includes(c)) ? `${baseReason}\uFF08${[...extraCodes].join("\u3001")}\uFF09` : baseReason;
             throw new Error(`\u65E0\u6CD5\u542F\u52A8 MiniMax \u767B\u5F55\uFF08\u8BBE\u5907\u7801\u7533\u8BF7\u5931\u8D25\uFF09\uFF1A${reason}`);
           }
           minimaxStarted.result.then(async (credential) => {
@@ -31527,7 +31533,7 @@ async function handleMethod(method, payload, signal) {
             void 0,
             {
               resolve: (ref) => liveCredentials(ctx).resolve(ref),
-              fetchStatus: (credential) => fetchMinimaxSigninStatus(credential),
+              fetchStatus: (credential) => fetchMinimaxSigninStatus(credential, network.fetch),
               warn: (msg) => ctx.logger?.warn?.(msg)
             }
           );
@@ -31675,8 +31681,8 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === MINIMAX.id) {
           const value2 = await collectClaimResults(accounts, void 0, {
             resolve: (ref) => liveCredentials(ctx).resolve(ref),
-            fetchStatus: (credential) => fetchMinimaxSigninStatus(credential),
-            claim: (credential) => claimMinimaxDailyCheckin(credential),
+            fetchStatus: (credential) => fetchMinimaxSigninStatus(credential, network.fetch),
+            claim: (credential) => claimMinimaxDailyCheckin(credential, network.fetch),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
           return { ok: true, value: value2 };
@@ -31848,7 +31854,7 @@ async function handleMethod(method, payload, signal) {
         if (req.provider === MINIMAX.id) {
           const values2 = await collectCreditBalances(accounts, void 0, {
             resolve: (ref) => liveCredentials(ctx).resolve(ref),
-            fetchBalance: (credential) => fetchMinimaxCreditBalance(credential),
+            fetchBalance: (credential) => fetchMinimaxCreditBalance(credential, network.fetch),
             warn: (msg) => ctx.logger?.warn?.(msg)
           });
           return { ok: true, value: { accounts: values2 } };
@@ -35124,17 +35130,28 @@ async function pollMinimaxDeviceToken(auth, options = {}) {
   const product = options.product ?? MINIMAX;
   const deadline = now() + auth.expiresInSec * 1e3;
   let intervalMs = auth.intervalSec * 1e3;
+  let networkErrors = 0;
   while (now() < deadline) {
     options.signal?.throwIfAborted();
-    const response = await fetcher(`${product.accountHost}${MINIMAX_TOKEN_PATH}`, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: buildMinimaxPollBody(auth, product),
-      signal: options.signal ?? AbortSignal.timeout(MINIMAX_OAUTH_TIMEOUT_MS)
-    });
+    let response;
+    try {
+      response = await fetcher(`${product.accountHost}${MINIMAX_TOKEN_PATH}`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: buildMinimaxPollBody(auth, product),
+        signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(MINIMAX_OAUTH_TIMEOUT_MS)]) : AbortSignal.timeout(MINIMAX_OAUTH_TIMEOUT_MS)
+      });
+      networkErrors = 0;
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      networkErrors += 1;
+      if (networkErrors >= 5 || now() + intervalMs >= deadline) throw error;
+      await sleep5(intervalMs);
+      continue;
+    }
     const body = await response.json().catch(() => void 0);
     const record = typeof body === "object" && body !== null && !Array.isArray(body) ? body : {};
     const status = nonEmptyString3(record.status);
@@ -35928,7 +35945,8 @@ var MinimaxAdapter = class extends LlmAdapter11 {
       requiresAdaptiveThinking,
       ...images === void 0 ? {} : { images }
     });
-    const response = await sanitizingFetch(`${this.product.apiHost}${MINIMAX_INFER_PATH}`, {
+    const fetcher = this.options?.fetchImpl ?? sanitizingFetch;
+    const response = await fetcher(`${this.product.apiHost}${MINIMAX_INFER_PATH}`, {
       method: "POST",
       headers: minimaxInferHeaders(credential),
       body: JSON.stringify(payload),
@@ -37882,8 +37900,9 @@ function apply(ctx, config = {}) {
     accountPool: pool,
     product: RACCOON
   });
-  const minimax = new MinimaxAuth(ctx);
+  const minimax = new MinimaxAuth(ctx, { fetchImpl: network.fetch });
   const minimaxAdapter = registerMinimaxLlm(ctx, {
+    fetchImpl: network.fetch,
     credentialRef: credentialRef16(MINIMAX.defaultCredentialRef),
     resolveCredential: async (modelId) => {
       const available2 = await pool.getAvailableAccount(MINIMAX.id, modelId ?? "");
