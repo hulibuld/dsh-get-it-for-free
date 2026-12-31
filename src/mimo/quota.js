@@ -17,11 +17,11 @@ export function parseQuota(value) {
   const percent = data.percent
   if (typeof percent !== 'number' || !Number.isFinite(percent)) return undefined
   const quota = { percent: Math.min(100, Math.max(0, percent)) }
-  if (typeof data.resetAt === 'number' && Number.isFinite(data.resetAt)) {
+  if (typeof data.resetAt === 'number' && Number.isFinite(data.resetAt) && data.resetAt > 0) {
     quota.resetAt = data.resetAt
   }
-  if (typeof data.resetDate === 'string' && data.resetDate.length > 0) {
-    quota.resetDate = data.resetDate
+  if (typeof data.resetDate === 'string' && data.resetDate.trim().length > 0) {
+    quota.resetDate = data.resetDate.trim()
   }
   return quota
 }
@@ -68,7 +68,8 @@ export class MiMoQuotaReader {
     const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
     try {
       await session.ensureSession()
-      const response = await session.request(`${MIMO_SERVER}/api/user/usage`, {
+      const baseUrl = session.serverUrl ?? MIMO_SERVER
+      const response = await session.request(`${baseUrl}/api/user/usage`, {
         headers: { Accept: 'application/json' },
         signal: combined,
       })

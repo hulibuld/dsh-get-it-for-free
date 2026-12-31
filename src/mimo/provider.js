@@ -19,6 +19,30 @@ import { toChatMessages } from '../messages.js'
 export { MIMO_DISPLAY_NAME, MIMO_PROVIDER }
 
 const DEFAULT_MAX_TOKENS = 65536
+const MIMO_429_DEFAULT_COOLDOWN_MS = 60_000
+const MIMO_429_MIN_COOLDOWN_MS = 15_000
+const MIMO_429_MAX_COOLDOWN_MS = 15 * 60_000
+const MIMO_429_QUOTA_COOLDOWN_MS = 10 * 60_000
+
+function parseRetryAfterMs(headerValue, detailText) {
+  if (typeof headerValue === 'string' && headerValue.trim().length > 0) {
+    const trimmed = headerValue.trim()
+    const seconds = Number(trimmed)
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(MIMO_429_MAX_COOLDOWN_MS, Math.max(MIMO_429_MIN_COOLDOWN_MS, Math.round(seconds * 1000)))
+    }
+    const at = Date.parse(trimmed)
+    if (Number.isFinite(at) && at > Date.now()) {
+      return Math.min(MIMO_429_MAX_COOLDOWN_MS, Math.max(MIMO_429_MIN_COOLDOWN_MS, at - Date.now()))
+    }
+  }
+  if (typeof detailText === 'string' && detailText.length > 0) {
+    if (/quota|exhaust|limit\s*exceeded|余额不足|额度已用尽/i.test(detailText)) {
+      return MIMO_429_QUOTA_COOLDOWN_MS
+    }
+  }
+  return MIMO_429_DEFAULT_COOLDOWN_MS
+}
 
 function toModelRows(provider, models) {
   return models.map(entry => ({
@@ -30,14 +54,27 @@ function toModelRows(provider, models) {
   }))
 }
 
-export function createMiMo({ logger = console, onTopology = () => {} } = {}) {
+export function createMiMo({ logger = console, onTopology = () => {}, region, serverUrl } = {}) {
   const store = new MiMoCredentialStore({})
   const catalog = new MiMoCatalog()
-  let session = new MiMoSession({})
+  let session = new MiMoSession({ region, serverUrl })
   let identity
   let rosterFor
   let disposed = false
+  const cooldownUntil = new Map()
   const quota = new MiMoQuotaReader({ getSession: () => session })
+  function cooldownKey(modelId) {
+    return `${identity ?? 'anon'}:${modelId ?? '*'}`
+  }
+  function activeCooldownMs(modelId) {
+    const until = cooldownUntil.get(cooldownKey(modelId)) ?? 0
+    const remaining = until - Date.now()
+    if (remaining <= 0) {
+      if (until > 0) cooldownUntil.delete(cooldownKey(modelId))
+      return 0
+    }
+    return remaining
+  }
   async function adopt() {
     if (disposed) return undefined
     const status = await store.status()
@@ -45,23 +82,30 @@ export function createMiMo({ logger = console, onTopology = () => {} } = {}) {
       if (identity !== undefined) {
         identity = undefined
         rosterFor = undefined
-        session = new MiMoSession({})
+        cooldownUntil.clear()
+        session = new MiMoSession({ region, serverUrl })
         quota.invalidate()
         onTopology()
       }
       return undefined
     }
     const next = store.identityOf(status.credential)
+    const sessionOpts = {
+      jar: MiMoCredentialStore.jarFor(status.credential),
+      region: status.credential.region ?? region,
+      serverUrl: status.credential.serverUrl ?? serverUrl,
+    }
     if (next !== identity) {
       identity = next
       rosterFor = undefined
-      session = new MiMoSession({ jar: MiMoCredentialStore.jarFor(status.credential) })
+      cooldownUntil.clear()
+      session = new MiMoSession(sessionOpts)
       quota.invalidate()
       onTopology()
       return status.credential
     }
     if (!session.hasPassport()) {
-      session = new MiMoSession({ jar: MiMoCredentialStore.jarFor(status.credential) })
+      session = new MiMoSession(sessionOpts)
       quota.invalidate()
     }
     return status.credential
@@ -87,6 +131,15 @@ export function createMiMo({ logger = console, onTopology = () => {} } = {}) {
     if (credential === undefined) {
       throw new Error('MiMo 尚未登录：请先登录小米 MiMo 桌面端，或把 passToken 写进 ~/.dsh/.mimo-connect-auth.json')
     }
+    const remainingCooldownMs = activeCooldownMs(modelId)
+    if (remainingCooldownMs > 0) {
+      const waitSec = Math.ceil(remainingCooldownMs / 1000)
+      const err = new Error(`MiMo 触发限流冷却（${modelId}），请约 ${waitSec} 秒后重试`)
+      err.status = 429
+      err.code = 'RATE_LIMIT'
+      err.retryAfterMs = remainingCooldownMs
+      throw err
+    }
     await session.ensureSession()
     await refreshRoster(options?.signal)
     const budget = Number.isSafeInteger(options?.maxTokens) && options.maxTokens > 0 ? options.maxTokens : DEFAULT_MAX_TOKENS
@@ -102,6 +155,19 @@ export function createMiMo({ logger = console, onTopology = () => {} } = {}) {
       try {
         detail = (await response.text()).slice(0, 400)
       } catch { /* body already gone */ }
+      if (response.status === 429) {
+        const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'), detail)
+        cooldownUntil.set(cooldownKey(modelId), Date.now() + retryAfterMs)
+        quota.invalidate()
+        const waitSec = Math.ceil(retryAfterMs / 1000)
+        const err = new Error(
+          `MiMo 触发限流（HTTP 429，冷却 ${waitSec} 秒）${detail === '' ? '' : ` · ${detail}`}`,
+        )
+        err.status = 429
+        err.code = 'RATE_LIMIT'
+        err.retryAfterMs = retryAfterMs
+        throw err
+      }
       throw new Error(`MiMo 拒绝了这个请求：HTTP ${response.status}${detail === '' ? '' : ` · ${detail}`}`)
     }
     const channel = createChannel()
@@ -133,7 +199,7 @@ export function createMiMo({ logger = console, onTopology = () => {} } = {}) {
       return toModelRows(provider, catalog.current())
     },
     async resolveModel(provider, model) {
-      const entry = describeModel(model)
+      const entry = catalog.find(model) ?? describeModel(model)
       return {
         provider,
         id: entry.id,
@@ -167,6 +233,8 @@ export function createMiMo({ logger = console, onTopology = () => {} } = {}) {
     return {
       signedIn: true,
       provider: MIMO_PROVIDER,
+      region: session.region,
+      serverUrl: session.serverUrl,
       source: credential.source === 'desktop' ? 'desktop' : 'plugin',
       models: catalog.current().map(entry => ({ id: entry.id, name: displayNameOf(entry) })),
       rosterSource: catalog.source(),
@@ -179,6 +247,7 @@ export function createMiMo({ logger = console, onTopology = () => {} } = {}) {
     quota,
     dispose() {
       disposed = true
+      cooldownUntil.clear()
     },
   }
 }

@@ -2,6 +2,8 @@
 
 import { writeFileAtomicSync, writeJsonAtomicSync } from '../sdk/store.js';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { QwenAuthError, ErrorCode } from './errors.js';
 import { decryptV10, encryptV10, isTokenExpired, loadCredentials } from './credentials.js';
 
@@ -150,6 +152,60 @@ function readDecryptedRaw(file, masterKey) {
   return decryptV10(fs.readFileSync(file), masterKey);
 }
 
+const REFRESH_LOCK_STALE_MS = 30_000;
+const REFRESH_LOCK_WAIT_MS = 12_000;
+
+function lockFilePath(key) {
+  const safe = String(key || 'default').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64);
+  return path.join(os.tmpdir(), `dsh-qwenwork-refresh-${safe}.lock`);
+}
+
+function tryAcquireFileLock(lockPath) {
+  try {
+    const fd = fs.openSync(lockPath, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    fs.closeSync(fd);
+    return true;
+  } catch (err) {
+    if (err?.code !== 'EEXIST') return false;
+    try {
+      const stat = fs.statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > REFRESH_LOCK_STALE_MS) {
+        fs.unlinkSync(lockPath);
+        const fd = fs.openSync(lockPath, 'wx', 0o600);
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+        fs.closeSync(fd);
+        return true;
+      }
+    } catch {
+    }
+    return false;
+  }
+}
+
+export async function withRefreshLock(lockKey, fn) {
+  const lockPath = lockFilePath(lockKey);
+  const deadline = Date.now() + REFRESH_LOCK_WAIT_MS;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    if (tryAcquireFileLock(lockPath)) {
+      acquired = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+      }
+    }
+  }
+}
+
 export async function getValidToken(opts = {}) {
   const creds = opts.credentials ?? loadCredentials({ appDataDir: opts.appDataDir });
   const now = opts.now ?? Date.now();
@@ -163,28 +219,37 @@ export async function getValidToken(opts = {}) {
       `登录已过期（expiresAt=${creds.expiresAt?.toISOString() ?? 'unknown'}）且凭据中没有 refresh token。`,
     );
   }
-  const refreshed = await requestTokenRefresh(creds.refreshToken, {
-    baseUrl: opts.baseUrl,
-    fetchImpl: opts.fetchImpl,
-    timeoutMs: opts.timeoutMs,
-  });
-  let warning;
-// 回写轮换后的 refresh token（默认开启；失败只警告不阻断本次调用）
-  if (opts.persist !== false && creds.sourceFile) {
-    const res = persistRefreshedCredentials(creds, creds.masterKey, refreshed, { dryRun: opts.dryRun });
-    if (!res.written && !opts.dryRun) {
-      warning = `续期成功但未能回写凭据文件（${res.reason}）；请重新打开 QwenWorkCN 以同步登录态。`;
+  const lockKey = creds.sourceFile ?? creds.user?.uid ?? 'local';
+  return withRefreshLock(lockKey, async () => {
+    if (opts.forceRefresh !== true && opts.credentials === undefined) {
+      const reloaded = loadCredentials({ appDataDir: opts.appDataDir });
+      if (!isTokenExpired(reloaded, opts.skewMs ?? 60_000, Date.now())) {
+        return { token: reloaded.token, credentials: reloaded, refreshed: false };
+      }
     }
-  }
-  const next = {
-    ...creds,
-    token: refreshed.token,
-    refreshToken: refreshed.refreshToken ?? creds.refreshToken,
-    expiresAt: refreshed.expiresAt ?? creds.expiresAt,
-    sourceFile: creds.sourceFile,
-  };
-  if (typeof opts.onRefresh === 'function') {
-    opts.onRefresh(next, refreshed);
-  }
-  return { token: next.token, credentials: next, refreshed: true, warning };
+    const refreshed = await requestTokenRefresh(creds.refreshToken, {
+      baseUrl: opts.baseUrl,
+      fetchImpl: opts.fetchImpl,
+      timeoutMs: opts.timeoutMs,
+    });
+    let warning;
+// 回写轮换后的 refresh token（默认开启；失败只警告不阻断本次调用）
+    if (opts.persist !== false && creds.sourceFile) {
+      const res = persistRefreshedCredentials(creds, creds.masterKey, refreshed, { dryRun: opts.dryRun });
+      if (!res.written && !opts.dryRun) {
+        warning = `续期成功但未能回写凭据文件（${res.reason}）；请重新打开 QwenWorkCN 以同步登录态。`;
+      }
+    }
+    const next = {
+      ...creds,
+      token: refreshed.token,
+      refreshToken: refreshed.refreshToken ?? creds.refreshToken,
+      expiresAt: refreshed.expiresAt ?? creds.expiresAt,
+      sourceFile: creds.sourceFile,
+    };
+    if (typeof opts.onRefresh === 'function') {
+      opts.onRefresh(next, refreshed);
+    }
+    return { token: next.token, credentials: next, refreshed: true, warning };
+  });
 }

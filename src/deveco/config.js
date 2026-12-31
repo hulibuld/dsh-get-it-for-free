@@ -43,34 +43,14 @@ export const LOGIN_TIMEOUT_MS = 10 * 60 * 1000
 // 刷新失败后的冷却：连续 401 会把账号打成风控，失败一次就先停手。
 export const REFRESH_COOLDOWN_MS = 30_000
 
-// 目录拉取失败时用这张表：宁可少几个模型，也不要让选择器空着。
+// 目录拉取失败时用这张表（GLM-5.1 / GLM-5.3 / DeepSeek-V4.1-Flash-1017 均已下线）。
 export const FALLBACK_MODELS = Object.freeze([
   {
-    id: 'GLM-5.3',
-    name: 'GLM-5.3（DevEco）',
-    contextWindow: 170_000,
-    maxTokens: 32_000,
-    vision: false,
-    reasoning: true,
-    efforts: ['low', 'high', 'max'],
-    defaultEffort: 'high',
-  },
-  {
-    id: 'GLM-5.1',
-    name: 'GLM-5.1（DevEco）',
-    contextWindow: 170_000,
-    maxTokens: 32_000,
-    vision: false,
-    reasoning: true,
-    efforts: ['low', 'high', 'max'],
-    defaultEffort: 'high',
-  },
-  {
-    id: 'DeepSeek-V4.1-Flash-1017',
-    name: 'DeepSeek V4.1 Flash（DevEco）',
-    contextWindow: 1_048_576,
-    maxTokens: 32_000,
-    vision: false,
+    id: 'DeepSeek-V4.1-Flash-1214',
+    name: 'DeepSeek-V4.1-Flash-1214（DevEco）',
+    contextWindow: 1_000_000,
+    maxTokens: 131_072,
+    vision: true,
     reasoning: true,
     efforts: ['low', 'high', 'max'],
     defaultEffort: 'high',
@@ -134,7 +114,7 @@ export const REGION_MESSAGE = 'DevEco Code 只在陆地区域提供服务：这�
 
 export const REGION_ACCOUNT_MESSAGE = 'DevEco Code 只支持中国区账号：当前登录的账号不是中国区。'
 
-export const OVER_LIMIT_HINT = 'DevEco 把这次请求判为超长。GLM 系列在这条通道上按 170,000 上下文 / 32,000 输出算，把历史压短再试。'
+export const OVER_LIMIT_HINT = 'DevEco 把这次请求判为超长（OverLimitRequestBody / context_length_exceeded）。当前主力模型 DeepSeek-V4.1-Flash-1214 上限为 1,000,000 上下文 / 131,072 输出，请精简历史后再试。'
 
 const OVER_LIMIT_PATTERNS = [/OverLimitRequestBody/i, /prompt length/i, /maximum input length/i, /context length/i, /too many tokens/i]
 

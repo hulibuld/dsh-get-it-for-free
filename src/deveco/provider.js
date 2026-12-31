@@ -43,6 +43,8 @@ const CATALOG_TTL_MS = 60 * 60 * 1000
 const DEFAULT_MAX_TOKENS = 32_000
 const STREAM_IDLE_TIMEOUT_MS = 120_000
 const EXIT_QUEUE_GRACE_MS = 3_000
+const QUEUE_WAIT_RETRY_MS = 5_000
+const QUEUE_WAIT_MAX_ATTEMPTS = 12
 
 const EFFORT_MENU = ['low', 'high', 'max']
 
@@ -72,13 +74,31 @@ function pinnedIds(options, env) {
   const key = conversationKey(options?.sessionId ?? options?.conversationId, options?.messages)
   const map = readConversationMap(env)
   const known = map.get(key)
-  if (known !== undefined && known.chatId !== '') {
-    return { sessionId: affinityOf(key) || known.sessionId, chatId: known.chatId, taskId: randomId(32), key }
+  const sid = (affinityOf(key) || (typeof known?.sessionId === 'string' ? known.sessionId : '') || randomId(32)).slice(0, 32)
+  if (known !== undefined && typeof known.chatId === 'string' && known.chatId !== '') {
+    return { sessionId: sid, chatId: known.chatId.slice(0, 32), taskId: randomId(32), key }
   }
   const chatId = randomId(32)
-  map.set(key, { chatId, sessionId: affinityOf(key), at: Date.now() })
+  map.set(key, { chatId, sessionId: sid, at: Date.now() })
   rememberConversation(map, key, map.get(key), env)
-  return { sessionId: affinityOf(key), chatId, taskId: randomId(32), key }
+  return { sessionId: sid, chatId, taskId: randomId(32), key }
+}
+
+function classifyDevecoError(rawText, status = 200) {
+  const text = String(rawText ?? '')
+  if (/OverLimitRequestBody/i.test(text)) {
+    return new UpstreamError(`DevEco Code 请求超长（context_length_exceeded）：${OVER_LIMIT_HINT}`, CODE.client, { status: 400, type: 'context_length_exceeded' })
+  }
+  if (/InvalidModel/i.test(text)) {
+    return new UpstreamError(`DevEco Code 模型不存在或已下线（model_not_found）：${text.slice(0, 200)}`, CODE.client, { status: 400, type: 'model_not_found' })
+  }
+  if (/QueueCapacityExceeded/i.test(text)) {
+    return new UpstreamError(`DevEco Code 队列已满（rate_limit_exceeded）：${text.slice(0, 200)}`, CODE.quota, { status: 429, type: 'rate_limit_exceeded', queueRetryable: true })
+  }
+  if (/CreditExhausted|insufficient_credit/i.test(text)) {
+    return new UpstreamError(`DevEco Code 额度已用尽（insufficient_credit）：${text.slice(0, 200)}`, CODE.exhausted, { status: 402, type: 'insufficient_credit' })
+  }
+  return null
 }
 
 // 把已经归类的上游失败翻成宿主认的 finish 事件；直接抛 Error 会被宿主显示成
@@ -303,36 +323,65 @@ export function createDeveco({ logger = console, onTopology = () => {}, env = pr
             signal: controller.signal,
           })
         }
-        let response = await send(token)
-        if (response.status === 401) {
-          const fresh = await session.refresh()
-          if (fresh !== null) {
-            token = fresh
-            response = await send(fresh)
+        for (let queueAttempt = 0; queueAttempt <= QUEUE_WAIT_MAX_ATTEMPTS; queueAttempt += 1) {
+          if (signal?.aborted === true) { channel.push(undefined); return }
+          let response = await send(token)
+          if (response.status === 401) {
+            const fresh = await session.refresh()
+            if (fresh !== null) {
+              token = fresh
+              response = await send(fresh)
+            }
           }
-        }
-        if (!response.ok) {
-          const detail = await errorDetail(response)
-          const failure = classifyFailure(response.status, { error: { message: detail, code: String(response.status), type: '' } })
-          if (!(failure.type === 'UserSessionLimitExceeded' || /new session request rate exceeded/i.test(detail))) {
-            failure.message = `DevEco Code 返回 HTTP ${response.status}：${detail}`
+          if (!response.ok) {
+            const detail = await errorDetail(response)
+            const specific = classifyDevecoError(detail, response.status)
+            if (specific?.queueRetryable === true && queueAttempt < QUEUE_WAIT_MAX_ATTEMPTS) {
+              // 保持同一组 Session-Id / Chat-Id / x-deveco-task，不调 exitQueue，5 秒后透明重试
+              await sleep(QUEUE_WAIT_RETRY_MS)
+              continue
+            }
+            const failure = specific ?? classifyFailure(response.status, { error: { message: detail, code: String(response.status), type: '' } })
+            if (!specific && !(failure.type === 'UserSessionLimitExceeded' || /new session request rate exceeded/i.test(detail))) {
+              failure.message = `DevEco Code 返回 HTTP ${response.status}：${detail}`
+            }
+            channel.push(failure)
+            return
           }
-          channel.push(failure)
+          if (response.body === null) {
+            channel.push(new Error('DevEco Code 返回了空响应体'))
+            return
+          }
+          let seen = 0
+          let sseError = null
+          await readSse(response.body, payload => {
+            if (seen === 0) {
+              const classified = classifyDevecoError(payload, 200)
+              if (classified !== null) {
+                sseError = classified
+                return
+              }
+            }
+            seen += 1
+            channel.push(payload)
+          }, controller.signal)
+          if (sseError !== null) {
+            if (sseError.queueRetryable === true && seen === 0 && queueAttempt < QUEUE_WAIT_MAX_ATTEMPTS) {
+              await sleep(QUEUE_WAIT_RETRY_MS)
+              continue
+            }
+            channel.push(sseError)
+            return
+          }
+          if (seen === 0) {
+            // 上游回了 200 却一个事件都没有：多半是前置网关（WAF/限流页）把正文吃掉了。
+            // 静默收尾会让宿主显示「模型什么都没说」，看不出是通道出了问题。
+            channel.push(new Error('DevEco Code 返回 200 但流里没有任何事件：多半是前面的网关截了响应，稍后重试'))
+            return
+          }
+          channel.push(undefined)
           return
         }
-        if (response.body === null) {
-          channel.push(new Error('DevEco Code 返回了空响应体'))
-          return
-        }
-        let seen = 0
-        await readSse(response.body, payload => { seen += 1; channel.push(payload) }, controller.signal)
-        if (seen === 0) {
-          // 上游回了 200 却一个事件都没有：多半是前置网关（WAF/限流页）把正文吃掉了。
-          // 静默收尾会让宿主显示「模型什么都没说」，看不出是通道出了问题。
-          channel.push(new Error('DevEco Code 返回 200 但流里没有任何事件：多半是前面的网关截了响应，稍后重试'))
-          return
-        }
-        channel.push(undefined)
       } catch (error) {
         if (signal?.aborted === true) channel.push(undefined)
         else if (error?.name === 'AbortError') channel.push(new Error('DevEco Code 上游超过 120 秒没有新数据，已断开'))

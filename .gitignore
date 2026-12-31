@@ -42,3 +42,7 @@ vendor/channel-pack/*.bak-*
 
 # 源码备份（过程文件）：不进仓库
 src/**/*.bak-*
+
+# 本地归档的过程文档与 npm 打包产物：不进仓库
+docs/archive/
+*.tgz

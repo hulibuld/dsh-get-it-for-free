@@ -35,11 +35,6 @@ const ANY_METHOD_ROUTES = {
     fn: ({ deps }) => deps.cliLane.selfTest({}),
     formatError: error => ({ ok: false, code: 'CLI_SELFTEST_FAILED', message: errorText(error) }),
   },
-  '/antigravity/status': { fn: ({ url, deps }) => deps.cliLane.antigravityStatus({ force: url.searchParams.get('refresh') === '1' }) },
-  '/antigravity/self-test': {
-    fn: ({ deps }) => deps.cliLane.antigravitySelfTest({}),
-    formatError: error => ({ ok: false, code: 'CLI_SELFTEST_FAILED', message: errorText(error) }),
-  },
   '/mimo/status': { fn: ({ url, deps }) => deps.mimo.status({ force: url.searchParams.get('refresh') === '1' }) },
 }
 

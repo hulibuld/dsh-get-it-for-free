@@ -22,7 +22,6 @@ const READ_ONLY_ROUTES = new Set([
   '/doubao/status',
   '/doubao/login',
   '/cli-lane/status',
-  '/antigravity/status',
   '/mimo/status',
   '/deveco/status',
   '/capy/status',

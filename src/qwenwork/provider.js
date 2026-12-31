@@ -8,7 +8,7 @@ import {
   publicAccount,
   writeStore,
 } from './account-store.js'
-import { getValidToken, requestTokenRefresh } from './auth.js'
+import { getValidToken, requestTokenRefresh, withRefreshLock } from './auth.js'
 import { createQwenWorkChatClient } from './chat-shim.js'
 import { createCatalogStore } from './catalog.js'
 import { resolveGatewayEndpoint, relaxTlsForVpc } from './endpoint.js'
@@ -82,22 +82,38 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     logger,
   })
 
-// 服务端的 refresh_token 是单代际轮换的：换到新的就必须立刻落盘，否则下一次
+  const refreshInflight = new Map()
+// 服务端的 refresh_token 是单代际轮换的：换到新的就必须立刻落盘，并加跨进程锁防并发竞争。
   async function refreshAccount(account) {
     const refreshToken = typeof account?.refreshToken === 'string' ? account.refreshToken : ''
     if (refreshToken === '') return account
-    try {
-      const refreshed = await requestTokenRefresh(refreshToken)
-      const next = applyRefreshed(readState(), account.id, refreshed)
-      if (next.account !== null) {
-        writeStore(next.store)
-        return next.account
+    const existingRun = refreshInflight.get(account.id)
+    if (existingRun !== undefined) return existingRun
+    const run = withRefreshLock(`account-${account.id}`, async () => {
+      const latest = readState().accounts.find(row => row.id === account.id)
+      if (latest && latest.token !== account.token && isAccountExpired(latest) !== true) {
+        return latest
       }
-    } catch (error) {
-      lastError = error?.message ?? String(error)
-      logger.warn?.(`get-it-for-free: 千问办公账号续期失败（${account.nickname}）：${lastError}`)
+      const rt = typeof latest?.refreshToken === 'string' && latest.refreshToken !== '' ? latest.refreshToken : refreshToken
+      try {
+        const refreshed = await requestTokenRefresh(rt)
+        const next = applyRefreshed(readState(), account.id, refreshed)
+        if (next.account !== null) {
+          writeStore(next.store)
+          return next.account
+        }
+      } catch (error) {
+        lastError = error?.message ?? String(error)
+        logger.warn?.(`get-it-for-free: 千问办公账号续期失败（${account.nickname}）：${lastError}`)
+      }
+      return latest ?? account
+    })
+    refreshInflight.set(account.id, run)
+    try {
+      return await run
+    } finally {
+      if (refreshInflight.get(account.id) === run) refreshInflight.delete(account.id)
     }
-    return account
   }
   function findAccount(accountId) {
     const store = readState()
@@ -336,6 +352,8 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
     return Math.max(1024, Math.trunc(bounded))
   }
 
+  const MAX_IMAGE_COUNT = 32
+  const MAX_IMAGE_TOTAL_BYTES = 6 * 1024 * 1024
 // 字节只能异步取（宿主的 attachments 服务）。不先读成表就只能传 `undefined`
   async function readImageDataUrls(messages) {
     const urls = new Map()
@@ -352,15 +370,31 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
       }
     }
     for (const message of messages ?? []) walk(message?.content)
+    if (refs.size > MAX_IMAGE_COUNT) {
+      throw Object.assign(
+        new Error(`千问办公：单次请求图片数量（${refs.size}）超过上限 ${MAX_IMAGE_COUNT} 张，请先卸载/精简历史图片。`),
+        { code: 'IMAGE_OFFLOAD_REQUIRED', status: 413 },
+      )
+    }
+    let totalBytes = 0
     for (const [id, ref] of refs) {
       try {
         const image = await readImage(ref)
         if (image?.data !== undefined && image.data !== null) {
+          const buf = Buffer.from(image.data)
+          totalBytes += buf.byteLength
+          if (totalBytes > MAX_IMAGE_TOTAL_BYTES) {
+            throw Object.assign(
+              new Error(`千问办公：单次请求图片总大小超过 6MB 上限（当前 ${(totalBytes / 1024 / 1024).toFixed(2)}MB），请压缩或移除部分图片。`),
+              { code: 'IMAGE_OFFLOAD_REQUIRED', status: 413 },
+            )
+          }
           const mediaType = typeof image.mediaType === 'string' && image.mediaType !== '' ? image.mediaType : 'image/png'
-          urls.set(id, `data:${mediaType};base64,${Buffer.from(image.data).toString('base64')}`)
+          urls.set(id, `data:${mediaType};base64,${buf.toString('base64')}`)
         }
       } catch (error) {
-// 读不出来就让这一张图缺席，不能把整轮打掉：`toChatMessages` 会记
+        if (error?.code === 'IMAGE_OFFLOAD_REQUIRED') throw error
+// 读不出来就让这一张图缺席，不能把整轮打掉：`toChatMessages` 会回退为占位文本
         logger.warn?.(`get-it-for-free: 千问办公读图失败（${id}）：${error instanceof Error ? error.message : String(error)}`)
       }
     }
@@ -440,7 +474,7 @@ export function createQwenWork({ logger = console, onTopology = () => {}, readIm
       return Object.freeze({
         mode: 'normal',
         maxRetries: 2,
-        retryableCodes: Object.freeze(['EMPTY_RESPONSE', 'SERVER', 'TIMEOUT', 'TRANSPORT']),
+        retryableCodes: Object.freeze(['EMPTY_RESPONSE', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'MODEL_POOL_BUSY', 'QUEUED', 'RATE_LIMIT']),
         initialDelayMs: 700,
         maxDelayMs: 8000,
         jitterRatio: 0.2,

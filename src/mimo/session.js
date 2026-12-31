@@ -1,12 +1,19 @@
 import { CookieJar, domainMatches } from './cookie-jar.js'
 
-export const MIMO_SERVER = 'https://mimo-server-cn.xiaomimimo.com'
+export const MIMO_REGION_SERVERS = Object.freeze({
+  cn: 'https://mimo-server-cn.xiaomimimo.com',
+  sgp: 'https://mimo-server-sgp.xiaomimimo.com',
+  ams: 'https://mimo-server-ams.xiaomimimo.com',
+  ru: 'https://mimo-server-ru.xiaomimimo.com',
+})
+
+export const MIMO_DEFAULT_REGION = 'cn'
+
+export const MIMO_SERVER = MIMO_REGION_SERVERS[MIMO_DEFAULT_REGION]
 
 export const XIAOMI_ACCOUNT = 'https://account.xiaomi.com'
 
 export const MIMO_USER_AGENT = 'MiClaw/1.0'
-
-const SERVER_HOST = new URL(MIMO_SERVER).hostname
 
 const PASSPORT_HOST = new URL(XIAOMI_ACCOUNT).hostname
 
@@ -18,25 +25,74 @@ const MINT_TIMEOUT_MS = 15_000
 
 const ALLOWED_REDIRECT_PROTOCOLS = new Set(['http:', 'https:'])
 
+export function normalizeMiMoRegion(region) {
+  if (typeof region !== 'string') return undefined
+  const key = region.trim().toLowerCase()
+  return Object.prototype.hasOwnProperty.call(MIMO_REGION_SERVERS, key) ? key : undefined
+}
+
+export function resolveMiMoServer({ region, serverUrl, env = process.env } = {}) {
+  const rawUrl = typeof serverUrl === 'string' && serverUrl.trim().length > 0
+    ? serverUrl.trim()
+    : typeof env?.MIMO_SERVER_URL === 'string' && env.MIMO_SERVER_URL.trim().length > 0
+      ? env.MIMO_SERVER_URL.trim()
+      : undefined
+  if (rawUrl !== undefined) {
+    try {
+      const parsed = new URL(rawUrl)
+      if (ALLOWED_REDIRECT_PROTOCOLS.has(parsed.protocol)) {
+        const clean = parsed.origin
+        const matched = Object.entries(MIMO_REGION_SERVERS).find(([, url]) => url === clean)
+        return { serverUrl: clean, region: matched?.[0] ?? 'custom' }
+      }
+    } catch { /* fall through to region resolution */ }
+  }
+  const resolvedRegion =
+    normalizeMiMoRegion(region) ??
+    normalizeMiMoRegion(env?.MIMO_REGION) ??
+    MIMO_DEFAULT_REGION
+  return { serverUrl: MIMO_REGION_SERVERS[resolvedRegion], region: resolvedRegion }
+}
+
 export class MiMoSession {
   #jar
   #fetchImpl
+  #serverUrl
+  #serverHost
+  #region
   #mintedAtMs
   #minting
   constructor(options = {}) {
     this.#jar = options.jar ?? new CookieJar()
     this.#fetchImpl = options.fetch ?? globalThis.fetch
+    const resolved = resolveMiMoServer({
+      region: options.region,
+      serverUrl: options.serverUrl,
+      env: options.env,
+    })
+    this.#serverUrl = resolved.serverUrl
+    this.#serverHost = new URL(this.#serverUrl).hostname
+    this.#region = resolved.region
     this.#mintedAtMs = undefined
     this.#minting = undefined
   }
   get jar() {
     return this.#jar
   }
+  get serverUrl() {
+    return this.#serverUrl
+  }
+  get serverHost() {
+    return this.#serverHost
+  }
+  get region() {
+    return this.#region
+  }
   #cookieForServer(name) {
     let best
     let bestLen = -1
     for (const domain of this.#jar.domains()) {
-      if (!domainMatches(domain, SERVER_HOST)) continue
+      if (!domainMatches(domain, this.#serverHost)) continue
       const value = this.#jar.get(domain, name)
       if (value === undefined) continue
       if (domain.length > bestLen) {
@@ -82,14 +138,14 @@ export class MiMoSession {
   }
   #clearServiceToken() {
     for (const domain of this.#jar.domains()) {
-      if (domainMatches(domain, SERVER_HOST)) this.#jar.set(domain, 'serviceToken', '')
+      if (domainMatches(domain, this.#serverHost)) this.#jar.set(domain, 'serviceToken', '')
     }
     this.#mintedAtMs = undefined
   }
   async #mint() {
     this.#clearServiceToken()
     const deadline = Date.now() + MINT_TIMEOUT_MS
-    let url = `${MIMO_SERVER}/api/user/xiaomi/me`
+    let url = `${this.#serverUrl}/api/user/xiaomi/me`
     let lastStatus = 0
     for (let hop = 0; hop < MAX_HOPS; hop++) {
       const remaining = deadline - Date.now()
@@ -143,7 +199,7 @@ export class MiMoSession {
   async chatStream(body, signal) {
     const send = async () => {
       await this.ensureSession()
-      return this.request(`${MIMO_SERVER}/api/route/chat/completions`, {
+      return this.request(`${this.#serverUrl}/api/route/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -166,6 +222,8 @@ export class MiMoSession {
   describe() {
     const token = this.serviceToken()
     return {
+      region: this.#region,
+      serverUrl: this.#serverUrl,
       hasServiceToken: token !== undefined && token.length > 0,
       tokenAgeMs: this.#mintedAtMs === undefined ? undefined : Date.now() - this.#mintedAtMs,
       cookies: this.#jar.describe(),

@@ -29,7 +29,7 @@ test('createChannelFetch surfaces AggregateError codes instead of bare fetch fai
   }
 })
 
-test('pack.js wires MinimaxAuth, MinimaxAdapter, and MiniMax credits to network.fetch (#9)', () => {
+test('pack.js wires MinimaxAuth, MinimaxAdapter, and MiniMax checkin/balance to network.fetch (#9)', () => {
   const source = fs.readFileSync(new URL('../vendor/channel-pack/pack.js', import.meta.url), 'utf8')
   assert.match(source, /new MinimaxAuth\(ctx,\s*\{\s*fetchImpl:\s*network\.fetch\s*\}\)/)
   assert.match(source, /registerMinimaxLlm\(ctx,\s*\{\s*fetchImpl:\s*network\.fetch,/)

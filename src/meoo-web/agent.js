@@ -1,5 +1,6 @@
 // **云服务**之后才签发（实测 `cloud/environment` 返回 `enabled:false`）。用户
 
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { readJsonSync, resolveDataPath, writeJsonAtomicSync } from '../sdk/store.js'
 import { readSseFrames } from '../sdk/sse.js'
@@ -8,7 +9,8 @@ export const AGENT_BASE = 'https://meoo.com/open/v1'
 
 export const CLI_HEADERS = Object.freeze({
   'x-meoo-client': 'cli',
-  'x-meoo-cli-version': '0.5.6',
+  'x-meoo-cli-version': '0.5.9',
+  'OneDay-App-Id': 'meoo-cli',
 })
 
 const TERMINAL_EVENTS = new Set(['run.completed', 'run.failed', 'run.canceled', 'run.interrupted', 'run.superseded'])
@@ -53,12 +55,13 @@ export function createAgentClient(options = {}) {
   const base = String(options.origin ?? 'https://meoo.com').replace(/\/+$/, '') + '/open/v1'
   const headers = (extra = {}) => ({
     ...CLI_HEADERS,
+    'x-meoo-request-id': `cli_req_${randomUUID()}`,
     authorization: `Bearer ${apiKey}`,
     accept: 'application/json',
     ...extra,
   })
 
-// 官方业务错误也会走 200，必须先看 `success === false`。
+// 官方业务错误也会走 200，必须先看 `success === false`；200 非 JSON（如 HTML WAF）不能静默返回 undefined。
   async function json(url, init = {}) {
     const response = await doFetch(url, init)
     const text = await response.text()
@@ -67,6 +70,11 @@ export function createAgentClient(options = {}) {
     if (response.ok !== true) {
       const detail = payload?.detail ?? payload?.error?.message ?? payload?.message ?? text.slice(0, 200)
       throw new Error(`秒悟开放平台 HTTP ${response.status}：${detail}`)
+    }
+    if (payload === undefined) {
+      const ct = String(response.headers?.get?.('content-type') ?? 'unknown')
+      const trace = response.headers?.get?.('x-meoo-trace-id') ?? response.headers?.get?.('eagleeye-traceid') ?? ''
+      throw new Error(`秒悟开放平台返回非 JSON 响应（HTTP ${response.status}，content-type=${ct}${trace ? `，trace=${trace}` : ''}）`)
     }
     if (payload?.success === false) {
       throw new Error(`秒悟开放平台：${payload.errCode ?? ''} ${payload.message ?? '请求失败'}`)
@@ -77,6 +85,9 @@ export function createAgentClient(options = {}) {
     hasKey: apiKey.startsWith('meoo_ak_'),
     project(projectId) {
       return json(`${base}/projects/${encodeURIComponent(projectId)}`, { headers: headers() })
+    },
+    globalCapabilities() {
+      return json(`${base}/agent/capabilities`, { headers: headers() })
     },
     capabilities(projectId) {
       return json(`${base}/projects/${encodeURIComponent(projectId)}/agent/capabilities`, { headers: headers() })

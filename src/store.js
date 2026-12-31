@@ -103,6 +103,7 @@ export const RETIRED_SETTINGS = [
   'feedUrl',
   'feedPollMinutes',
   'announcementsAcked',
+  'antigravityEnabled',
 ]
 
 export function migrateSettings(settings) {
@@ -120,7 +121,6 @@ export const SETTINGS_INITIAL = {
   hiddenModelIds: [],
   hideEacModels: false,
   cliLaneEnabled: true,
-  antigravityEnabled: true,
   hiddenChannels: [],
   lastModelRefreshAt: 0,
   probeIntervalMinutes: 15,

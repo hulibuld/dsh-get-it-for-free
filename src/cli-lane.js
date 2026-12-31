@@ -1,6 +1,6 @@
 import { sanitizeOutboundBody } from './http.js'
 import { createLineSplitter } from './sdk/sse.js'
-import { answerSchema, SYSTEM_PROMPT_TEXT, vendorOf } from './cli-vendors.js'
+import { answerSchema, vendorOf } from './cli-vendors.js'
 // is still being written. We tail the stdout file every 120 ms and turn
 
 import { spawn } from 'node:child_process'
@@ -11,9 +11,6 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 export const CLI_ROUTE = 'codebuddy-cli'
-
-/** 反重力通道的路由名。两家共用同一套机制，只是参数不同。 */
-export const ANTIGRAVITY_ROUTE = 'antigravity-cli'
 
 /** 起进程时追加的环境变量，来自厂商表。 */
 function envOf(vendor) { return vendor.env ?? {} }
@@ -110,7 +107,6 @@ export function cliCandidates(env = process.env, bins = ['codebuddy', 'cbc']) {
     fixed.push('/opt/homebrew/bin/' + bin)
     fixed.push('/usr/local/bin/' + bin)
     fixed.push(path.join(home, '.npm-global', 'bin', bin))
-    // 官方安装脚本把 agy 放在这里
     fixed.push(path.join(home, 'bin', bin))
   }
   return [...new Set([...fixed, ...fromPath])]
@@ -512,21 +508,6 @@ function briefReason(text) {
 function diagnoseFailure(text, vendor = vendorOf(CLI_ROUTE)) {
   const clean = String(text ?? '').replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, '')
   const L = vendor.name
-  // 反重力把上游状态当正文发回来（"⚠ API error ... RESOURCE_EXHAUSTED"），
-  // 这些前缀必须先认出来，否则会被当成正常回答交给宿主。
-  if (vendor.id === 'antigravity-cli') {
-    const soft = [
-      [/Verification Required|Verify your account to continue/iu, `${L}：这个 Google 账号需要在浏览器里完成验证`, 'CLI_AUTH', false],
-      [/do not have a valid license|\(#3501\)/iu, `${L}：这个账号没有 Antigravity 授权`, 'CLI_FORBIDDEN', false],
-      [/service has been disabled in this account|violation of terms of service|account has been (?:disabled|suspended)/iu,
-        `${L}：这个 Google 账号已被停用`, 'CLI_FORBIDDEN', false],
-      [/individual quota reached|upgrade your subscription/iu, `${L}：这个账号的额度用完了，等重置或换号`, 'CLI_QUOTA', false],
-      [/RESOURCE_EXHAUSTED|resource has been exhausted|quota/iu, `${L}：上游额度受限（RESOURCE_EXHAUSTED）`, 'CLI_QUOTA', true],
-      [/API error \(attempt \d+\)|Agent execution terminated/iu, `${L}：上游返回错误（过一会儿再试）`, 'CLI_UPSTREAM', true],
-      [/The prompt could not be submitted|sensitive words|Prohibited Use policy/iu, `${L}：提示被上游内容过滤拦下了`, 'CLI_BLOCKED', false],
-    ]
-    for (const [pattern, message, code, retryable] of soft) if (pattern.test(clean)) return { message, code, retryable }
-  }
   const rules = [
     [/^\s*(?:Error:\s*)?401\b[^\r\n]*(?:authentication|unauthorized|sign in|login)/imu,
       `${L} 登录已失效，请在终端里重新登录这个 CLI`, 'CLI_AUTH', false],
@@ -720,9 +701,7 @@ function buildPrompt(options, tools, vendor = vendorOf(CLI_ROUTE)) {
     responseSchema: answerSchema(),
   })
   const fitting = fitEnvelope(envelope)
-  const preamble = vendor.id === 'antigravity-cli' ? [SYSTEM_PROMPT_TEXT, ''] : []
   return [
-    ...preamble,
     '处理下面的请求：用 StructuredOutput 提交恰好一个对象，形如 {"text":"回复内容","toolCalls":[]}。',
     '需要客户端执行工具时，把 {"name":"工具名","arguments":{…}} 放进 toolCalls；不需要就留空数组。',
     '不要在普通文字里输出协议 JSON，也不要提交第二个版本。',
@@ -774,8 +753,6 @@ async function driveTurn(options, {
     })
     const splitter = createLineSplitter(line => parser.record(line))
     const args = vendor.args({ base, effort, maxTurns, mode, prompt })
-    // 反重力把提示放在 -p 参数里，所以 stdin 不再重复喂一遍。
-    const usesStdin = vendor.id === 'codebuddy-cli'
     try {
       lastRun = await runProcess(cliPath, args, {
         vendor,
@@ -783,7 +760,7 @@ async function driveTurn(options, {
           ...envOf(vendor),
           ...token === '' ? {} : { CODEBUDDY_AUTH_TOKEN: token },
         },
-        input: usesStdin ? prompt : '',
+        input: prompt,
         timeoutMs,
         signal: options.signal,
         onStdoutText: text => { splitter.push(text) },

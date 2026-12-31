@@ -144,10 +144,12 @@ for (let i = 0; i < 50; i++) {
 // ── ③ TRAE：真实适配器发请求时 X-Device-Id 已是合规数字号 ──────────────────────
 async function runTrae(credential) {
   let sentHeaders
-  const sse = 'event:output\ndata:{"response":"ok"}\n\nevent:done\ndata:{"finish_reason":"stop"}\n\n'
+  const legacySse = 'event:output\ndata:{"response":"ok"}\n\nevent:done\ndata:{"finish_reason":"stop"}\n\n'
+  const v5Sse = 'event: output_text_delta\ndata: {"delta":"ok"}\n\nevent: request_completion\ndata: {"status":"completed"}\n\n'
   const adapter = new TraeAdapter({
-    fetchImpl: async (_url, init) => {
+    fetchImpl: async (url, init) => {
       sentHeaders = init.headers
+      const sse = String(url).includes('/api/agent/v5/generate') ? v5Sse : legacySse
       return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse)); c.close() } }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
     },
     resolveCredential: async () => credential,

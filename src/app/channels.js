@@ -1,4 +1,5 @@
-import { createCliLane, ANTIGRAVITY_ROUTE, CLI_ROUTE } from '../cli-lane.js'
+import { createCliLane, CLI_ROUTE } from '../cli-lane.js'
+import { wrapAdapterStripPurge } from '../purge-strip.js'
 import { createCapy, CAPY_DISPLAY_NAME, CAPY_PROVIDER } from '../capy/provider.js'
 import { createDeepSeekWeb, DEEPSEEK_WEB_DISPLAY_NAME, DEEPSEEK_WEB_PROVIDER } from '../deepseek-web/provider.js'
 import { createDeveco, DEVECO_PROVIDER } from '../deveco/provider.js'
@@ -26,7 +27,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
   }
   try {
     const mimo = createMiMo({ logger, onTopology: emitTopology })
-    ctx.llm.registerAdapter([MIMO_PROVIDER], mimo.adapter)
+    ctx.llm.registerAdapter([MIMO_PROVIDER], wrapAdapterStripPurge(mimo.adapter))
     ctx.effect(() => () => { mimo.dispose() }, 'get-it-for-free: mimo channel')
     mimoBridge = { status: patch => mimo.status(patch ?? {}) }
   } catch (error) {
@@ -46,15 +47,16 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
     test: async () => ({ ok: false, ms: 0, message: '千问办公通道未挂载' }),
   }
   try {
-    const qwenAttachments = ctx.get?.('attachments')
-    const readQwenImage = typeof qwenAttachments?.readImage === 'function'
+    const readQwenImage = typeof ctx.get === 'function'
       ? async attachment => {
-          const stored = await qwenAttachments.readImage(attachment)
-          return { data: stored.data, mediaType: stored.ref?.mediaType }
+          const svc = ctx.get?.('attachments')
+          if (typeof svc?.readImage !== 'function') return undefined
+          const stored = await svc.readImage(attachment)
+          return stored ? { data: stored.data, mediaType: stored.ref?.mediaType } : undefined
         }
       : undefined
     const qwenwork = createQwenWork({ logger, onTopology: emitTopology, readImage: readQwenImage })
-    ctx.llm.registerAdapter([QWENWORK_PROVIDER], qwenwork.adapter)
+    ctx.llm.registerAdapter([QWENWORK_PROVIDER], wrapAdapterStripPurge(qwenwork.adapter))
     ctx.llm.registerConfigurableProviders?.([
       { provider: QWENWORK_PROVIDER, displayName: '千问办公', settingsNs: 'qwenwork', settingsPath: [], declared: true },
     ])
@@ -83,7 +85,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
   let meooWebBridge = createMeooWebBridgeFallback()
   try {
     const meooWeb = createMeooWeb({ logger, onTopology: emitTopology })
-    ctx.llm.registerAdapter([MEEO_WEB_PROVIDER], meooWeb.adapter)
+    ctx.llm.registerAdapter([MEEO_WEB_PROVIDER], wrapAdapterStripPurge(meooWeb.adapter))
     ctx.llm.registerConfigurableProviders?.([{
       provider: MEEO_WEB_PROVIDER,
       displayName: '秒悟 · 网页版',
@@ -123,13 +125,10 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
 
   const LANES = [
     { route: CLI_ROUTE, loadAccounts: loadCliAccounts, flag: 'cliLaneEnabled' },
-    { route: ANTIGRAVITY_ROUTE, loadAccounts: async () => [], flag: 'antigravityEnabled' },
   ]
   let cliLane = {
     status: async () => ({ provider: CLI_ROUTE, installed: false, path: '', version: '', accounts: [], models: [] }),
     selfTest: async () => ({ ok: false, code: 'CLI_NOT_FOUND', message: 'CodeBuddy CLI 通道没有挂载', durationMs: 0 }),
-    antigravityStatus: async () => ({ provider: ANTIGRAVITY_ROUTE, installed: false, path: '', version: '', accounts: [], models: [] }),
-    antigravitySelfTest: async () => ({ ok: false, code: 'CLI_NOT_FOUND', message: 'Antigravity CLI 通道没有挂载', durationMs: 0 }),
   }
   const mounted = {}
   for (const entry of LANES) {
@@ -140,7 +139,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
         loadAccounts: entry.loadAccounts,
         enabled: () => settings.get()[entry.flag] !== false,
       })
-      ctx.llm.registerAdapter([entry.route], lane.adapter)
+      ctx.llm.registerAdapter([entry.route], wrapAdapterStripPurge(lane.adapter))
       ctx.effect(() => () => { lane.dispose() }, `get-it-for-free: ${entry.route} lane`)
       mounted[entry.route] = lane
     } catch (error) {
@@ -153,13 +152,6 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
       ...cliLane,
       status: patch => mounted[CLI_ROUTE].status(patch ?? {}),
       selfTest: patch => mounted[CLI_ROUTE].selfTest(patch ?? {}),
-    }
-  }
-  if (mounted[ANTIGRAVITY_ROUTE] !== undefined) {
-    cliLane = {
-      ...cliLane,
-      antigravityStatus: patch => mounted[ANTIGRAVITY_ROUTE].status(patch ?? {}),
-      antigravitySelfTest: patch => mounted[ANTIGRAVITY_ROUTE].selfTest(patch ?? {}),
     }
   }
 
@@ -175,7 +167,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
   let deveco = null
   try {
     deveco = createDeveco({ logger, onTopology: emitTopology })
-    ctx.llm.registerAdapter([DEVECO_PROVIDER], deveco.adapter)
+    ctx.llm.registerAdapter([DEVECO_PROVIDER], wrapAdapterStripPurge(deveco.adapter))
     ctx.llm.registerConfigurableProviders?.([
       { provider: DEVECO_PROVIDER, displayName: 'DevEco Code', settingsNs: 'deveco', settingsPath: [], declared: true },
     ])
@@ -216,7 +208,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
   try {
     doubaoRegistration = ctx.llm.registerAdapter(
       [DOUBAO_PROVIDER],
-      createDoubaoAdapter({ doubao, logger, onRoster: reannounceDoubao }),
+      wrapAdapterStripPurge(createDoubaoAdapter({ doubao, logger, onRoster: reannounceDoubao })),
     )
   } catch (error) {
     logger.warn?.(`get-it-for-free: 豆包模型未注册（${error?.message ?? error}）`)
@@ -238,7 +230,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
     capy = createCapy({ logger, onTopology: emitTopology })
     ctx.effect(() => () => { void capy.dispose() }, 'get-it-for-free: capy channel')
     try {
-      ctx.llm.registerAdapter([CAPY_PROVIDER], capy.adapter)
+      ctx.llm.registerAdapter([CAPY_PROVIDER], wrapAdapterStripPurge(capy.adapter))
       ctx.llm.registerConfigurableProviders?.([
         { provider: CAPY_PROVIDER, displayName: CAPY_DISPLAY_NAME, settingsNs: 'capy', settingsPath: [], declared: true },
       ])
@@ -280,7 +272,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
     deepseekWeb = createDeepSeekWeb({ onTopology: emitTopology })
     ctx.effect(() => () => { void deepseekWeb.dispose() }, 'get-it-for-free: deepseek-web channel')
     try {
-      ctx.llm.registerAdapter([DEEPSEEK_WEB_PROVIDER], deepseekWeb.adapter)
+      ctx.llm.registerAdapter([DEEPSEEK_WEB_PROVIDER], wrapAdapterStripPurge(deepseekWeb.adapter))
       ctx.llm.registerConfigurableProviders?.([
         { provider: DEEPSEEK_WEB_PROVIDER, displayName: DEEPSEEK_WEB_DISPLAY_NAME, settingsNs: 'deepseek-web', settingsPath: [], declared: true },
       ])
@@ -326,9 +318,7 @@ export function mountOptionalChannels({ ctx, logger, settings, emitTopology, loa
     search,
     doubao,
     refreshCliLane: async () => {
-      for (const route of [CLI_ROUTE, ANTIGRAVITY_ROUTE]) {
-        try { await ctx.llm?.listModels?.(route) } catch { /* 选择器下次自己会问 */ }
-      }
+      try { await ctx.llm?.listModels?.(CLI_ROUTE) } catch { /* 选择器下次自己会问 */ }
     },
   }
 }

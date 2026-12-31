@@ -103,7 +103,7 @@ export async function handleSettingsRoutes(ctx) {
     const current = deps.settings.get()
     const next = sanitizeSettings({
       ...current,
-      ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'notifyOs', 'autoReloadWatch', 'riskAccepted', 'cliLaneEnabled', 'antigravityEnabled']),
+      ...pick(patch, ['enabled', 'exposeRegionModels', 'probeIntervalMinutes', 'defaultMaxTokens', 'notifyOs', 'autoReloadWatch', 'riskAccepted', 'cliLaneEnabled']),
       ...visibility,
     }, current)
     if (patch.hiddenChannels !== undefined) {
@@ -165,7 +165,7 @@ export async function handleSettingsRoutes(ctx) {
       return true
     }
     if (Object.keys(visibility).length > 0) deps.onVisibilityChanged?.()
-    if (patch.cliLaneEnabled !== undefined || patch.antigravityEnabled !== undefined) await deps.refreshCliLane?.()
+    if (patch.cliLaneEnabled !== undefined) await deps.refreshCliLane?.()
     await deps.syncForward()
     await deps.syncRelay()
     await deps.syncEgress()

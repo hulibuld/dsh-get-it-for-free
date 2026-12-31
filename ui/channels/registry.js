@@ -10,13 +10,11 @@ const CHANNEL_PROVIDERS = [
   { id: 'minimax', name: 'MiniMax Code', org: 'MiniMax', accent: '#E4007F', login: 'browser' },
   { id: 'zcode', name: 'ZCode', org: '智谱', accent: '#3B6EF6', login: 'browser' },
   { id: 'loomy', name: 'Loomy', org: '讯飞 · 微信扫码', accent: '#1182E4', login: 'browser' },
-  { id: 'cline', name: 'Cline', org: 'Cline · app.cline.bot', accent: '#0EA5A5', login: 'browser' },
-  { id: 'gemini', name: 'Gemini', org: 'Google · Antigravity', accent: '#4285F4', login: 'browser' },
+  { id: 'cline', name: 'Cline', org: 'Cline · app.cline.bot', accent: '#0EA5A5', login: 'browser', noteKey: 'chan.cline.note' },
 ]
 const FIXED_CARDS = [
   { id: 'mimo', name: 'MiMo', org: '小米 · 桌面端额度', accent: '#FF6900' },
   { id: 'cli-lane', name: 'CodeBuddy CLI', org: '腾讯 · 官方客户端通道', accent: '#0A7AFF' },
-  { id: 'antigravity', name: 'Antigravity CLI', org: 'Google · 官方客户端通道', accent: '#4285F4' },
   { id: 'doubao', name: '豆包', org: '字节 · 网页版额度', accent: '#2C6BFF' },
   { id: 'qwenwork', name: '千问办公', org: '阿里 · QwenWork', accent: '#615CED' },
   { id: 'meoo-web', name: '秒悟', org: '秒悟 · meoo.com', accent: '#12B886' },
@@ -39,7 +37,6 @@ const CHANNEL_CREDITS = {
   raccoon: { claim: true, status: true },
   minimax: { claim: true, status: true },
   zcode: { claim: true, status: true, unit: 'tokens' },
-  gemini: {},
   qwenwork: { status: true },
   'meoo-web': { status: true },
   // deveco 不列在这里：上游没有余额/额度查询接口，列进来只会让卡片显示「未返回余额数据」

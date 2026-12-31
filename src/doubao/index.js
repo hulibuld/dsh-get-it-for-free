@@ -4,7 +4,7 @@ import {
   DoubaoError,
   ERROR,
   chat,
-  claimCheckin,
+  replaceCookieValue,
   fetchAccountInfo,
   fetchCampaignDetail,
   fetchLaunch,
@@ -22,7 +22,7 @@ const QUOTA_TTL_MS = 5 * 60_000
 const MODELS_TTL_MS = 10 * 60_000
 const PROBE_TIMEOUT_MS = 20_000
 const DEFAULT_GROUP = 'pc_incentive_task_mvp_v3'
-const CONFIRM_DELAYS = [0, 2_000, 4_000]
+
 
 let lastBrowserProfile = ''
 
@@ -298,44 +298,11 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
         const hint = reward ? `（${reward}）` : ''
         return { status: 'available', message: `可签：${task.title}${hint}`, task: task.code, steps }
       }
-      let receipt = null
-      try {
-        receipt = await claimCheckin(account.cookieHeader, detail.group, { timeoutMs: PROBE_TIMEOUT_MS })
-        steps.push({ step: 'claim', checkedIn: receipt.checkedIn })
-      } catch (error) {
-        const detailCode = error instanceof DoubaoError ? error.code : ''
-        if (detailCode === ERROR.RUNTIME_UNAVAILABLE) {
-// 抓包实测 22 组参数（scene/biz_params/AgwCommonParam/referer/桌面端 aid）全部同码，
-          const message = '签到接口只认豆包电脑客户端：web 会话调 /alice/ug/campaign/landing/checkin 恒返回 710010702（已实测 22 组参数），请在电脑客户端里点一次签到'
-          await rememberCheckin(account, { at: Date.now(), status: 'needs-manual', task: task.code, message })
-          return { status: 'needs-manual', message, task: task.code, steps }
-        }
-        throw error
-      }
-      if (receipt.checkedInToday) {
-        const result = { status: 'claimed', message: '签到成功', task: task.code, steps }
-        await rememberCheckin(account, { at: Date.now(), status: 'claimed', task: task.code })
-        return result
-      }
-      for (const delay of CONFIRM_DELAYS) {
-        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
-        const again = await fetchCampaignDetail(account.cookieHeader, detail.group, { timeoutMs: PROBE_TIMEOUT_MS })
-        const row = again.tasks.find(item => item.code === task.code)
-        steps.push({ step: 'confirm', after: delay, checkedInToday: row?.checkedInToday })
-        if (row?.checkedInToday === true) {
-          const result = { status: 'claimed', message: '签到成功', task: task.code, steps }
-          await rememberCheckin(account, { at: Date.now(), status: 'claimed', task: task.code })
-          return result
-        }
-      }
-      const result = {
-        status: 'confirming',
-        message: '领取请求已提交，但详情还没刷新；过一会再看，重跑不会重复发奖',
-        task: task.code,
-        steps,
-      }
-      await rememberCheckin(account, { at: Date.now(), status: 'confirming', task: task.code })
-      return result
+      // 默认只读检查 /alice/ug/campaign/v3/detail：网页端调 /alice/ug/campaign/landing/checkin
+      // 恒报 710010702 且可能消耗当天桌面端签到机会，不再盲发写请求。
+      const message = '豆包网页端无法安全触发签到（调 /alice/ug/campaign/landing/checkin 恒报 710010702 且可能消耗当天桌面端签到机会），已以只读模式确认今日待签，请在豆包电脑客户端里点一次签到'
+      await rememberCheckin(account, { at: Date.now(), status: 'needs-manual', task: task.code, message })
+      return { status: 'needs-manual', message, task: task.code, steps }
     } catch (error) {
       const detail = shortError(error)
       await rememberCheckin(account, { at: Date.now(), status: 'error', message: detail.message })
@@ -499,12 +466,54 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     const rows = await modelsSnapshot()
     return rows.length === 0
   }
+  const RISK_COOLDOWN_STEPS_MS = [60_000, 300_000, 900_000, 3_600_000]
+  const riskCooldowns = new Map()
+  function markRiskCooldown(accountId) {
+    if (!accountId) return 0
+    const prev = riskCooldowns.get(accountId)
+    const strikes = Math.min((prev?.strikes ?? 0) + 1, RISK_COOLDOWN_STEPS_MS.length)
+    const waitMs = RISK_COOLDOWN_STEPS_MS[strikes - 1]
+    const until = Date.now() + waitMs
+    riskCooldowns.set(accountId, { strikes, until })
+    return waitMs
+  }
+  function clearRiskCooldown(accountId) {
+    if (accountId) riskCooldowns.delete(accountId)
+  }
+  function cooldownRemainingMs(accountId) {
+    const entry = riskCooldowns.get(accountId)
+    if (!entry) return 0
+    const left = entry.until - Date.now()
+    if (left <= 0) return 0
+    return left
+  }
+  async function updateMsToken(accountId, msToken) {
+    if (!accountId || !msToken) return
+    try {
+      const store = await load()
+      let changed = false
+      const accounts = store.accounts.map(row => {
+        if (row.id !== accountId) return row
+        const nextHeader = replaceCookieValue(row.cookieHeader, 'msToken', msToken)
+        if (nextHeader === row.cookieHeader) return row
+        changed = true
+        return { ...row, cookieHeader: nextHeader }
+      })
+      if (changed) await save({ ...store, accounts })
+    } catch { /* 静默忽略落盘失败，不影响主链路 */ }
+  }
   let cursor = 0
   async function pickAccount() {
     const store = await load()
     const rows = store.accounts.filter(account => account.enabled !== false && hasSession(account.cookieHeader))
     if (rows.length === 0) return null
-    const account = rows[cursor % rows.length]
+    const ready = rows.filter(account => cooldownRemainingMs(account.id) === 0)
+    if (ready.length === 0) {
+      const soonest = Math.min(...rows.map(account => cooldownRemainingMs(account.id)))
+      const sec = Math.max(1, Math.ceil(soonest / 1000))
+      throw new DoubaoError(ERROR.RISK_CONTROL, `豆包所有可用账号均在风控冷却中（剩余约 ${sec} 秒），请稍后重试或到 www.doubao.com 完成验证`)
+    }
+    const account = ready[cursor % ready.length]
     cursor += 1
     return await healAccount(account)
   }
@@ -584,6 +593,9 @@ export function createDoubao({ home, logger, env = process.env, onChange } = {})
     modelsSnapshot,
     needsRoster,
     pickAccount,
+    markRiskCooldown,
+    clearRiskCooldown,
+    updateMsToken,
     healAccount,
     importFromBrowser,
     login: loginBridge,

@@ -186,14 +186,46 @@ export function buildInferBody(params) {
 // 提示时为 `[]`——**不是** 1.0.6 的字符串 `""`（真实契约变化之一）。
     system: [],
     messages: params.messages,
-// 工具定义必须透传：若丢弃，模型收不到规范 schema，会自行编造
-    tools: Array.isArray(params.tools) ? params.tools : [],
+// 工具定义必须透传：兼容 flat 与 wrapped 格式
+    tools: normalizeToolsForWire(params.tools),
 // `enable_thinking` 固定 true：千问办公网关强制思考，关不掉（2026-11-08
     parameters: { enable_thinking: true, max_tokens: maxOutput, context_length: maxInput },
 // ── §3.13 business（**503 根因字段**）
     business: buildInferBusiness(),
   };
   return JSON.stringify(body);
+}
+
+function normalizeToolsForWire(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  const out = [];
+  for (const raw of tools) {
+    if (raw === null || typeof raw !== 'object') continue;
+    if (raw.type === 'function' && raw.function !== null && typeof raw.function === 'object') {
+      const name = typeof raw.function.name === 'string' ? raw.function.name.trim() : '';
+      if (name === '') continue;
+      out.push({
+        type: 'function',
+        function: {
+          name,
+          ...(typeof raw.function.description === 'string' ? { description: raw.function.description } : {}),
+          parameters: raw.function.parameters ?? raw.function.input_schema ?? { type: 'object', properties: {} },
+        },
+      });
+      continue;
+    }
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    if (name === '') continue;
+    out.push({
+      type: 'function',
+      function: {
+        name,
+        ...(typeof raw.description === 'string' ? { description: raw.description } : {}),
+        parameters: raw.parameters ?? raw.input_schema ?? { type: 'object', properties: {} },
+      },
+    });
+  }
+  return out;
 }
 
 // 并不是同一份，因此**不能**把 `dg()` 的判定结果当作「千问办公的真实取值」。

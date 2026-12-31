@@ -12,6 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const tmpHome = mkdtempSync(path.join(tmpdir(), 't77-'))
 process.env.HOME = tmpHome
+// t77 asserts legacy llm_utils_chat plaintext JSON/SSE recovery; agent-v5 is covered in test/trae-v5.test.mjs
+process.env.DSH_TRAE_V5 = '0'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const packPath = realpathSync(path.join(root, 'vendor/channel-pack/pack.js'))

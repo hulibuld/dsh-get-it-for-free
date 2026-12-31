@@ -65,12 +65,15 @@ async function fetchUpstreamWithRetry(session, bodyJson, modelKey, log, opts = {
       });
     } catch (error) {
       lastError = error;
-      // header 超时（默认 180s）不重试，避免单次请求拖到 9 分钟。
-      const isTimeout = /timeout|aborted/i.test(safeMessage(error));
+      const rawCode = String(error?.code ?? error?.cause?.code ?? '');
+      const rawMsg = safeMessage(error);
+      const isTransientNet = /^(?:NGHTTP2_|UND_ERR_|ECONNRESET|EPIPE|ETIMEDOUT)/i.test(rawCode) || /NGHTTP2_|UND_ERR_|ECONNRESET/i.test(rawMsg);
+      const isHeaderOrCallerAbort = headerAbort.signal.aborted === true || opts.signal?.aborted === true;
+      const isTimeout = isHeaderOrCallerAbort || (!isTransientNet && /timeout|aborted/i.test(rawMsg));
       if (attempt < UPSTREAM_MAX_ATTEMPTS && !isTimeout) {
         log.warn?.(
           `dsh-qwenwork-connect: upstream network error (attempt ${attempt}/${UPSTREAM_MAX_ATTEMPTS})`,
-          safeMessage(error),
+          rawMsg,
         );
         await delay(retryBaseDelayMs * attempt);
         continue;
@@ -482,9 +485,12 @@ async function* runQwenWorkChatStream(body, opts = {}) {
     if (callerSignal !== undefined && callerSignal !== null) {
       callerSignal.removeEventListener('abort', onCallerAbort);
     }
-    trace('upstream-fail', { ms: Date.now() - reqT0, error: safeMessage(error) });
-    log.warn?.('dsh-qwenwork-connect: upstream request failed', safeMessage(error));
-    throw makeChatError(502, safeMessage(error), 'api_error');
+    const rawCode = String(error?.code ?? error?.cause?.code ?? '');
+    const msg = safeMessage(error);
+    const isTransport = /^(?:NGHTTP2_|UND_ERR_|ECONNRESET|EPIPE|ENOTFOUND|ECONNREFUSED)/i.test(rawCode) || /NGHTTP2_|UND_ERR_|ECONNRESET|fetch failed/i.test(msg);
+    trace('upstream-fail', { ms: Date.now() - reqT0, error: msg });
+    log.warn?.('dsh-qwenwork-connect: upstream request failed', msg);
+    throw makeChatError(502, msg, 'api_error', { code: isTransport ? 'TRANSPORT' : 'SERVER' });
   }
 
   if (!upstream.ok) {

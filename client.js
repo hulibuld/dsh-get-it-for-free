@@ -119,13 +119,11 @@ var CHANNEL_PROVIDERS = [
   { id: "minimax", name: "MiniMax Code", org: "MiniMax", accent: "#E4007F", login: "browser" },
   { id: "zcode", name: "ZCode", org: "智谱", accent: "#3B6EF6", login: "browser" },
   { id: "loomy", name: "Loomy", org: "讯飞 · 微信扫码", accent: "#1182E4", login: "browser" },
-  { id: "cline", name: "Cline", org: "Cline · app.cline.bot", accent: "#0EA5A5", login: "browser" },
-  { id: "gemini", name: "Gemini", org: "Google · Antigravity", accent: "#4285F4", login: "browser" }
+  { id: "cline", name: "Cline", org: "Cline · app.cline.bot", accent: "#0EA5A5", login: "browser", noteKey: "chan.cline.note" }
 ];
 var FIXED_CARDS = [
   { id: "mimo", name: "MiMo", org: "小米 · 桌面端额度", accent: "#FF6900" },
   { id: "cli-lane", name: "CodeBuddy CLI", org: "腾讯 · 官方客户端通道", accent: "#0A7AFF" },
-  { id: "antigravity", name: "Antigravity CLI", org: "Google · 官方客户端通道", accent: "#4285F4" },
   { id: "doubao", name: "豆包", org: "字节 · 网页版额度", accent: "#2C6BFF" },
   { id: "qwenwork", name: "千问办公", org: "阿里 · QwenWork", accent: "#615CED" },
   { id: "meoo-web", name: "秒悟", org: "秒悟 · meoo.com", accent: "#12B886" },
@@ -148,7 +146,6 @@ var CHANNEL_CREDITS = {
   raccoon: { claim: true, status: true },
   minimax: { claim: true, status: true },
   zcode: { claim: true, status: true, unit: "tokens" },
-  gemini: {},
   qwenwork: { status: true },
   "meoo-web": { status: true }
   // deveco 不列在这里：上游没有余额/额度查询接口，列进来只会让卡片显示「未返回余额数据」
@@ -481,6 +478,7 @@ var DICT = {
     "chan.act.inuse": "当前",
     "chan.fold.accounts": "账号",
     "chan.fold.models": "模型",
+    "chan.cline.note": "【停服预警】Cline 已于 2026-12-16 并入 Replit，官方账号、余额与 ClinePass 服务将于 2027-01-15 正式关停。请在此日期前尽快用完或迁移余额，并准备切换至其他渠道。",
     "chan.doubao.note": "豆包只有「工作」Tab 下的「云电脑」能选模型（DeepSeek V4.1 Flash 等 9 个）；普通「对话」Tab 既不能选模型也没有思考。云电脑的思考在服务端发生但上游网页接口不下发思考块，所以这里看不到深度思考过程——是渠道限制，不是插件把内容丢了。",
     "chan.deveco.note": "DevEco Code 是华为 CodeGenie 提供的模型通道（GLM-5.3、GLM-5.1、DeepSeek V4.1 Flash 等）。点「登录」会打开华为授权页，回跳后自动接上；账号需为中国区。这条通道没有余额或额度查询接口，所以不显示剩余额度。文本模型收到带图请求时，这一轮会临时改走视觉旁路模型。",
     "chan.capy.note": "Capy 网页端广告零价模型通道（仅限 US/CA/GB/AU/NZ/IE 出口）。自动识别你本机代理 / TUN / 插件全局出口，无需在插件内重复配置节点。",
@@ -691,6 +689,7 @@ var DICT = {
     "chan.act.inuse": "In use",
     "chan.fold.accounts": "Accounts",
     "chan.fold.models": "Models",
+    "chan.cline.note": "[Shutdown Notice] Cline joined Replit on 2026-12-16; Cline accounts, credits, and ClinePass will shut down on 2027-01-15. Use or migrate any remaining credits and switch to other channels before then.",
     "chan.doubao.note": "In Doubao only the “云电脑” item under the 工作 tab lets you pick a model (DeepSeek V4.1 Flash and 8 more); the plain 对话 tab has neither model choice nor thinking. Even on 云电脑 the thinking happens server-side and the web endpoint never streams the thinking blocks, so deep-thinking text is not visible here — that is a channel limit, not content dropped by this plugin.",
     "chan.deveco.note": "DevEco Code is Huawei CodeGenie model access (GLM-5.3, GLM-5.1, DeepSeek V4.1 Flash and more). Press “Log in” to open Huawei authorization; the account must be registered in China. This channel has no balance or quota endpoint, so no remaining-credit figure is shown. Text-only models reroute a turn with images to a vision fallback model.",
     "chan.capy.note": "Capy ad-supported zero-price web models (US/CA/GB/AU/NZ/IE egress only). Auto-detects your local proxy, TUN/VPN, or plugin global egress with zero setup.",
@@ -3215,15 +3214,21 @@ function ChannelCard(props) {
             { className: "ofm_acctacts" },
             row.dead === true ? btn("ofm_minibtn", {
               disabled,
-              onClick: /* @__PURE__ */ __name(() => accountAction("relogin:" + row.id, async () => {
-                setNotice(t("chan.login.window"));
-                const value = await rpc("login.window", { accountId: row.id, clear: true }, 36e4);
-                if (value?.ok !== true) throw new Error(String(value?.error ?? "登录窗没完成"));
-                onChanged();
-                await loadAccounts();
-                void loadModels();
-                void loadCredits();
-              }), "onClick")
+              onClick: /* @__PURE__ */ __name(() => {
+                if (channel.login !== "window") {
+                  void startLogin();
+                  return;
+                }
+                void accountAction("relogin:" + row.id, async () => {
+                  setNotice(t("chan.login.window"));
+                  const value = await rpc("login.window", { accountId: row.id, clear: true }, 36e4);
+                  if (value?.ok !== true) throw new Error(String(value?.error ?? "登录窗没完成"));
+                  onChanged();
+                  await loadAccounts();
+                  void loadModels();
+                  void loadCredits();
+                });
+              }, "onClick")
             }, t("chan.acct.relogin")) : null,
             btn("ofm_minibtn", {
               disabled,
@@ -3538,7 +3543,7 @@ function MiMoCard(props) {
   const signedIn = state?.signedIn === true;
   const quota = state?.quota ?? null;
   const percent = typeof quota?.percent === "number" ? Math.round(quota.percent) : null;
-  const reset = typeof quota?.resetDate === "string" && quota.resetDate !== "" ? quota.resetDate : typeof quota?.resetAt === "number" && Number.isFinite(quota.resetAt) ? new Date(quota.resetAt).toLocaleDateString() : "";
+  const reset = typeof quota?.resetDate === "string" && quota.resetDate !== "" ? quota.resetDate : typeof quota?.resetAt === "number" && Number.isFinite(quota.resetAt) && quota.resetAt > 0 ? new Date(quota.resetAt < 1e12 ? quota.resetAt * 1e3 : quota.resetAt).toLocaleDateString() : "";
   const models = Array.isArray(state?.models) ? state.models.length : 0;
   return h(
     "div",
@@ -3606,16 +3611,6 @@ var CLI_SPECS = {
     flag: "cliLaneEnabled",
     accountNote: /* @__PURE__ */ __name((names) => names.length === 0 ? "现在用本机 codebuddy 登录的那个账号。" : `正在用 ${names.length} 个腾讯账号：${names.join("、")}。每个账号各自一份额度，请求会在它们之间轮着走；模型选择器里只列模型本身，不显示账号。`, "accountNote"),
     missing: "想在 DSH 里用官方客户端通道，先在终端里装好并登录 codebuddy（npm 包 @tencent-ai/codebuddy-code）。装好后这条通道会自己出现在模型选择器里，和现有渠道并存。"
-  },
-  antigravity: {
-    id: "antigravity",
-    title: "Antigravity CLI",
-    org: "Google · 官方客户端通道",
-    status: "/antigravity/status",
-    selfTest: "/antigravity/self-test",
-    flag: "antigravityEnabled",
-    accountNote: /* @__PURE__ */ __name(() => "用的是 agy 自己缓存的 Google 登录态；换账号在终端里重新跑一次 agy 登录即可。", "accountNote"),
-    missing: "想在 DSH 里用反重力，先在终端里装好并登录 agy（官方安装脚本见 antigravity.google/cli）。装好后这条通道会自己出现在模型选择器里。"
   }
 };
 function CliLaneCard(props) {
@@ -4098,7 +4093,6 @@ function ChannelsPage(props) {
     ready ? h("div", { className: "ofm_chanwrap" }, [
       hidden.includes("mimo") ? null : h(MiMoCard, { key: "mimo", t, onRemove }),
       hidden.includes("cli-lane") ? null : h(CliLaneCard, { key: "cli-lane", spec: CLI_SPECS.codebuddy, t, onRemove }),
-      hidden.includes("antigravity") ? null : h(CliLaneCard, { key: "antigravity", spec: CLI_SPECS.antigravity, t, onRemove }),
       h(GatewayCard, { key: "gateway", t, rpc: available ? rpc : null }),
       hidden.includes("doubao") ? null : renderCard(DOUBAO_CHANNEL, doubaoStatus, doubaoRpc),
       ...filledProviders.map((channel) => renderCard(channel, statuses?.[channel.id], available ? rpc : null)),

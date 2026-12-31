@@ -90,9 +90,29 @@ export function buildQuery(cookieHeader = '', extra = {}) {
   return params.toString()
 }
 
-function msTokenOf(cookieHeader) {
+export function msTokenOf(cookieHeader) {
   const match = /(?:^|;\s*)msToken=([^;]+)/.exec(cookieHeader)
   return match ? match[1] : ''
+}
+
+export function extractSetCookieMsToken(headers) {
+  if (!headers) return ''
+  const raw = typeof headers.getSetCookie === 'function'
+    ? headers.getSetCookie()
+    : (typeof headers.get === 'function' && headers.get('set-cookie') ? [headers.get('set-cookie')] : [])
+  for (const item of raw) {
+    const match = /(?:^|[,;\s])msToken=([^;,\s]+)/.exec(String(item ?? ''))
+    if (match && match[1]) return match[1]
+  }
+  return ''
+}
+
+export function replaceCookieValue(cookieHeader, name, value) {
+  const clean = String(value ?? '').trim()
+  if (clean === '') return cookieHeader
+  const re = new RegExp(`(^|;\\s*)${name}=[^;]*`)
+  if (re.test(cookieHeader)) return cookieHeader.replace(re, `$1${name}=${clean}`)
+  return cookieHeader === '' ? `${name}=${clean}` : `${cookieHeader}; ${name}=${clean}`
 }
 
 export function buildHeaders(cookieHeader) {
@@ -562,14 +582,33 @@ export function collectText(node, out, state) {
     return
   }
   const record = node
+  if (record.patch_object === 50 && record.patch_value && typeof record.patch_value === 'object') {
+    const usage = record.patch_value.context_window_usage ?? record.patch_value
+    if (usage && typeof usage === 'object' && state) {
+      const input = Number(usage.input_tokens ?? usage.prompt_tokens ?? usage.used_tokens ?? 0)
+      const output = Number(usage.output_tokens ?? usage.completion_tokens ?? 0)
+      if (input > 0 || output > 0) state.usage = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output }
+    }
+  }
   if (record.block_type === THINKING_BLOCK_TYPE && typeof record.block_id === 'string') state.thinkingIds.add(record.block_id)
-  if (record.block_type === THINKING_BLOCK_TYPE) return
+  if (record.block_type === THINKING_BLOCK_TYPE) {
+    if (Array.isArray(state?.reasoning)) {
+      const tb = record.content?.text_block ?? record.text_block
+      const thinkText = typeof tb?.text === 'string' ? tb.text : (typeof record.text === 'string' ? record.text : '')
+      if (thinkText !== '') state.reasoning.push(thinkText)
+    }
+    return
+  }
   const textBlock = record.text_block
   if (textBlock !== null && typeof textBlock === 'object' && typeof textBlock.text === 'string' && textBlock.text !== '') {
     out.push(textBlock.text)
   }
   if (typeof record.text === 'string' && record.text !== '' && record.content_block === undefined && record.message === undefined) {
-    if (!(typeof record.id === 'string' && state.thinkingIds.has(record.id))) out.push(record.text)
+    if (typeof record.id === 'string' && state.thinkingIds.has(record.id)) {
+      if (Array.isArray(state?.reasoning)) state.reasoning.push(record.text)
+    } else {
+      out.push(record.text)
+    }
   }
   for (const [key, value] of Object.entries(record)) {
     if (key === 'text_block' || key === 'content_block' || key === 'message') {

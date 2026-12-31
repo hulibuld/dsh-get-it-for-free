@@ -600,12 +600,18 @@ function ChannelCard(props) {
               balanceNode,
               h('span', { className: 'ofm_acctacts' },
                 row.dead === true ? btn('ofm_minibtn', {
-                  disabled, onClick: () => accountAction('relogin:' + row.id, async () => {
-                    setNotice(t('chan.login.window'))
-                    const value = await rpc('login.window', { accountId: row.id, clear: true }, 360_000)
-                    if (value?.ok !== true) throw new Error(String(value?.error ?? '登录窗没完成'))
-                    onChanged(); await loadAccounts(); void loadModels(); void loadCredits()
-                  }),
+                  disabled, onClick: () => {
+                    if (channel.login !== 'window') {
+                      void startLogin()
+                      return
+                    }
+                    void accountAction('relogin:' + row.id, async () => {
+                      setNotice(t('chan.login.window'))
+                      const value = await rpc('login.window', { accountId: row.id, clear: true }, 360_000)
+                      if (value?.ok !== true) throw new Error(String(value?.error ?? '登录窗没完成'))
+                      onChanged(); await loadAccounts(); void loadModels(); void loadCredits()
+                    })
+                  },
                 }, t('chan.acct.relogin')) : null,
                 btn('ofm_minibtn', {
                   disabled, onClick: () => accountAction('test:' + row.id, async () => {

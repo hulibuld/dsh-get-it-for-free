@@ -143,6 +143,8 @@ export function parseOwnCredential(text) {
     passToken,
     cUserId: typeof c.cUserId === 'string' ? c.cUserId : '',
     userId: typeof c.userId === 'string' ? c.userId : '',
+    region: typeof c.region === 'string' && c.region.trim().length > 0 ? c.region.trim().toLowerCase() : undefined,
+    serverUrl: typeof c.serverUrl === 'string' && c.serverUrl.trim().length > 0 ? c.serverUrl.trim() : undefined,
     savedAtMs: typeof c.savedAtMs === 'number' ? c.savedAtMs : undefined,
   }
 }

@@ -87,6 +87,9 @@ export function createCatalogStore(seed = FALLBACK_QWENWORK_MODELS) {
     isFallback: () => models === seed,
     shouldRefresh: (force = false) => force || Date.now() - fetchedAt >= CATALOG_TTL_MS,
     refresh({ credential, endpoint, fetchImpl }) {
+      if (credential === undefined || credential === null || typeof credential.token !== 'string' || credential.token.trim() === '') {
+        return Promise.resolve(models);
+      }
       if (inflight !== null) return inflight;
       const run = (async () => {
         const session = await createSignerSession({

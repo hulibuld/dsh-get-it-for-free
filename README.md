@@ -13,7 +13,7 @@ pnpm add dsh-get-it-for-free
 
 然后在 profile 的 `dsh.profile.bundles` 里加上名字，重启 DSH，界面部分刷新页面。`cordis.patch.yml` 由 bundle 层自动合并，不用手改。
 
-要 Node `^22.19.0 || >=24.0.0`，DSH `0.3.0-rc.1` 及以上。
+要 Node `^22.19.0 || >=24.0.0`，DSH `0.3.0-rc.1` 或 `0.4.0-rc.1` 系列。
 
 从 3.8.1 起用 `engines.dsh` 声明版本要求，所以 DSH 0.3 系列直接认；0.2 及更早的 DSH 装不上这一版，需要留在 3.8.0。
 
@@ -22,6 +22,8 @@ pnpm add dsh-get-it-for-free
 3.8.3 这一版修了几处会中断会话的毛病：CodeArts 续期加了跨进程锁，豆包只列对话类模型，热重载后取凭据改从最新的插件实例取，DevEco Code 每个会话固定 Chat-Id。
 
 3.9.0 加了三条免费车道：Capy 网页端广告免费模型、DeepSeek 网页版登录通道，以及内置免费搜索（DuckDuckGo / Bing / SearXNG，可回退到 DeepSeek 网页版联网搜索）。设置页顶部把「模型渠道」和「搜索渠道」拆成两页。
+
+这一轮移除了 Gemini（Antigravity）内置与 CLI 两条车道；TRAE 改用 agent-v5 加密通道并在失败时回落旧接口；适配器入口统一剥离宿主注入的附加提示词段，避免上游服务端风控误判。
 
 ## 支持的渠道
 
@@ -37,7 +39,6 @@ pnpm add dsh-get-it-for-free
 | Cline | 浏览器授权 | 提供免费模型档，无每日签到 |
 | ZCode（智谱） | 浏览器授权 | — |
 | Loomy（讯飞） | 微信扫码 | 模型带倍率，只消耗临时积分池 |
-| Gemini（Antigravity） | 浏览器授权 | 内置渠道包通道，无每日签到；本机另有独立的 Antigravity CLI 通道 |
 | MiMo（小米） | 桌面端已登录即可 | 复用桌面端 cookie，额度按天重置 |
 | 豆包工作（字节） | 粘 cookie 或自动抓 | 活动制签到，免费号可能没有签到任务；只列对话类模型，「工作任务」通道的模型（含 `person-*`）不进选择器 |
 | 千问办公（QwenWork） | 设备码 / 浏览器授权（PKCE） | 支持多账号池、远端模型目录（拉取失败保留缓存）、思考强度档位（`low`/`medium`/`high`，映射到输出上限）、单模型开关、降智测试与账号测试；无每日签到接口 |
@@ -46,7 +47,6 @@ pnpm add dsh-get-it-for-free
 | Capy | 浏览器窗口抓取（走当前出口）/ 粘贴 Cookie | 只列网页端零价广告模型；发请求前核验本机出口为美 / 加 / 英 / 澳 / 新 / 爱尔兰，不合格时提示切节点重测 |
 | DeepSeek 网页版 | 浏览器窗口抓取（自动捕获登录态） | 网页登录免费通道，快速（V3）/ 深度思考（R1）两档；同一登录态可兼作免费联网搜索源 |
 | CodeBuddy CLI（可选） | 本机已登录的 `codebuddy` CLI | 调用本机命令行进程，与 HTTP 通道并存；未安装时隐藏 |
-| Antigravity CLI（可选） | 本机已登录的 `agy` CLI | 调用本机命令行进程，与 `CodeBuddy CLI` 共用 `src/cli-lane.js`；未安装时隐藏 |
 
 另有 EAC 车道，走宿主侧的 co-paid 凭据，没凭据就不出现。
 
@@ -150,16 +150,6 @@ DeepSeek 网页版走 `chat.deepseek.com` 的登录态，复用 `src/sdk/cdp-cap
 
 这条路上做过的事：大上下文不再被截断（返回先落临时文件再读回，接管道时进程退出太早，超过 64KB 必然半截）；总时限从 4 分钟放宽到 15 分钟，判据改成沉默，连续 5 分钟没输出才判卡死；改成流式输出，边想边显示，正文仍以结构化结果为准；第一个字节单独计时，三分钟没任何输出直接失败并说明原因；失败给出具体原因（登录失效、模型不可用、服务端 5xx、轮次用尽、网络），瞬时故障自动重试一次，原始输出追加写进本机日志。设置页卡片上有「自检一次」，跑一个最小请求。
 
-## Antigravity CLI
-
-Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程、喂一份结构化请求、收回结构化答案，所以两条通道共用一份实现（`src/cli-lane.js`），厂商差异收在 `src/cli-vendors.js` 的一张表里。
-
-区别在三处，都是 `agy` 自己的规矩：提示从 `-p` 传（不走标准输入）；没有 `--system-prompt`，所以协议说明拼在提示正文最前面；登录态在 `~/.gemini/antigravity-cli`，不需要外部令牌。
-
-它会把上游状态当正文发回来 —— 「⚠ Verification Required」「⚠ API error ... RESOURCE_EXHAUSTED」这些不是答案，通道认得出来并转成可行动的报错，不会把这句话当回复交给宿主。额度用完、账号要验证、没有授权（#3501）各给各的说明。
-
-依赖官方无头模式：`agy -p <提示> --output-format stream-json` 每行一个事件（`init` / `step_update` / `result`），`step_update` 里的 `text_delta` 是增量正文，终态 `result` 带着 `response` 与 `usage`。没装 `agy` 时这组不出现。
-
 ## 本机 API 网关
 
 渠道包内置一个 OpenAI 兼容入口：`base_url` 是 `http://127.0.0.1:8326/v1`，`api_key` 一把，第一次打开「本机 API 网关」卡自动生成（`~/.dsh/openai-gateway/api-key`，权限 0600）。`/v1/models`、`/v1/chat/completions`、`/v1/responses` 三条路由都在，开关关着时不监听 8326，key 照样能看能复制。卡上有「复制 base_url + Key」和「自检」，可验证端口连通性与错 key 拦截。
@@ -170,7 +160,7 @@ Google 官方 `agy` 命令行。和上面那条同一个机制：本机起进程
 
 | 路径 | 职责 |
 | --- | --- |
-| `index.js` | 纯装配入口（433 行）：挂载插件服务、可选通道、定时任务与 API 路由 |
+| `index.js` | 纯装配入口：挂载插件服务、可选通道、定时任务与 API 路由 |
 | `src/sdk/` | 公共底座（5 个模块）：`store.js`（原子落盘与路径解析）、`sse.js`（SSE 帧解析）、`http-client.js`（超时与 JSON/HTTP 请求）、`cdp-capture.js`（浏览器定位、CDP 连接、Cookie 提取与进程关闭，供 `src/doubao/login.js`、`src/meoo-web/login.js`、`src/capy/login.js`、`src/deepseek-web/login.js` 复用）、`redact.js`（日志与错误脱敏） |
 | `src/routes/` | 按领域拆分的 14 个路由模块：`index.js`、`helpers.js`、`settings.js`、`channels.js`、`models.js`、`doubao.js`、`deveco.js`、`capy.js`、`deepseek-web.js`、`search.js`、`qwenwork.js`、`meoo-web.js`、`gateway.js`、`token-saver.js` |
 | `src/capy/` | Capy 渠道：出口核验与代理选择（`proxy.js`）、登录（`login.js`）、会话换票（`session.js`）、零价模型目录（`catalog.js`）、线程推理与工具协议（`turn.js`）、DSH 适配器（`provider.js`） |

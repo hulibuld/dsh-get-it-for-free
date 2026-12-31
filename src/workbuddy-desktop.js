@@ -206,8 +206,8 @@ let identityCache
  */
 export function workbuddyClientIdentity(home = os.homedir(), platform = process.platform) {
   if (identityCache !== undefined) return identityCache
-  let appVersion = '5.5.2'
-  let cliVersion = '5.5.2'
+  let appVersion = '5.13.4'
+  let cliVersion = '2.185.0'
   try {
     const dir = path.join(home, '.workbuddy-ai', 'cache')
     for (const name of fs.readdirSync(dir)) {

@@ -160,8 +160,8 @@ function writeState(next) {
   } catch { /* 写不了就算了，开关只影响这一台机器 */ }
 }
 
-// 秒悟**没有签到接口**（2026-11-25 实测 8 条候选全回 200 + SPA fallback）。
 const MEEO_WEB_USER_ME = 'https://meoo.com/api/v1/user/me'
+const MEEO_WEB_ENTITLEMENT_INIT = 'https://meoo.com/api/mc/entitlement/init'
 
 export async function dailyLogin() {
   const at = new Date().toISOString()
@@ -169,46 +169,63 @@ export async function dailyLogin() {
   const secret = resolveSecret()
   if (secret === null) return miss('没有秒悟网页凭据：先在卡片上登录一次，或贴一个 Cookie')
   if (secret.kind !== 'cookie') return miss('每日登录要用网页 Cookie（token 打 /me 拿不到发放结果）')
-  let response
+  const reqHeaders = {
+    cookie: secret.value,
+    accept: 'application/json',
+    origin: 'https://meoo.com',
+    referer: 'https://meoo.com/',
+    'user-agent': MEEO_WEB_USER_AGENT,
+  }
+  const fetchJson = async url => {
+    const res = await fetch(url, { headers: reqHeaders })
+    const bodyText = await res.text().catch(() => '')
+    let parsed
+    try { parsed = JSON.parse(bodyText) } catch { parsed = undefined }
+    return { res, bodyText, parsed }
+  }
+  let init = null
   try {
-    response = await fetch(MEEO_WEB_USER_ME, {
-      headers: {
-        cookie: secret.value,
-        accept: 'application/json',
-        origin: 'https://meoo.com',
-        referer: 'https://meoo.com/',
-        'user-agent': MEEO_WEB_USER_AGENT,
-      },
-    })
-  } catch (error) {
-    return miss(`秒悟打不通：${String(error?.message ?? error).slice(0, 160)}`)
+    const initResp = await fetchJson(MEEO_WEB_ENTITLEMENT_INIT)
+    if (initResp.res.status === 401) return miss('登录态失效（HTTP 401），重新贴一次 Cookie 或重开登录窗')
+    const candidate = initResp.parsed?.data?.entitlementInit ?? initResp.parsed?.data ?? initResp.parsed
+    if (initResp.res.ok && candidate && typeof candidate === 'object' && ('dailyLoginGranted' in candidate || 'dailyLoginSkipReason' in candidate)) {
+      init = candidate
+    }
+  } catch { /* 回退到 /api/v1/user/me */ }
+  if (init === null) {
+    let meResp
+    try {
+      meResp = await fetchJson(MEEO_WEB_USER_ME)
+    } catch (error) {
+      return miss(`秒悟打不通：${String(error?.message ?? error).slice(0, 160)}`)
+    }
+    if (meResp.res.status === 401) return miss('登录态失效（HTTP 401），重新贴一次 Cookie 或重开登录窗')
+    if (meResp.res.ok !== true) return miss(`秒悟接口 HTTP ${meResp.res.status}${meResp.bodyText.trim() === '' ? '' : `：${meResp.bodyText.slice(0, 120)}`}`)
+    if (meResp.parsed === undefined) return miss('秒悟返回的不是接口数据（可能命中 WAF 或 SPA 网页）')
+    if (meResp.parsed?.data === null || meResp.parsed?.data === undefined) {
+      return miss('秒悟没认出这份登录态（/api/v1/user/me 回的是未登录）')
+    }
+    init = meResp.parsed?.data?.entitlementInit ?? null
   }
-  if (response.status === 401) return miss('登录态失效（HTTP 401），重新贴一次 Cookie 或重开登录窗')
-  const text = await response.text().catch(() => '')
-  let payload
-  try { payload = JSON.parse(text) } catch { payload = undefined }
-  if (response.ok !== true) return miss(`秒悟接口 HTTP ${response.status}${text.trim() === '' ? '' : `：${text.slice(0, 120)}`}`)
-  if (payload === undefined) return miss('秒悟返回的不是接口数据（多半又给了 SPA 网页），登录态可能已经没了')
-  if (payload?.data === null || payload?.data === undefined) {
-    return miss('秒悟没认出这份登录态（/api/v1/user/me 回的是未登录）')
-  }
-  const init = payload?.data?.entitlementInit
-  if (init === null || init === undefined || typeof init !== 'object' || Object.keys(init).length === 0) {
+  if (init === null || typeof init !== 'object' || Object.keys(init).length === 0) {
     return miss('这次没拿到 entitlementInit（服务端没说发没发）')
   }
   const granted = init.dailyLoginGranted === true
   const skipReason = String(init.dailyLoginSkipReason ?? '')
+  const alreadyGranted = granted !== true && skipReason === 'ALREADY_GRANTED_TODAY'
+  if (!granted && !alreadyGranted) {
+    return miss(`今日登录积分未确认发放（dailyLoginGranted=${String(init.dailyLoginGranted)}，skipReason=${skipReason || 'unknown'}）`)
+  }
   const result = {
     ok: true,
     granted,
     amount: init.dailyLoginGrantAmount ?? null,
     balance: init.dailyLoginBalanceAfter ?? null,
     skipReason,
-    alreadyGranted: granted !== true && skipReason === 'ALREADY_GRANTED_TODAY',
+    alreadyGranted,
     at,
     error: '',
   }
-// 手动领（卡片按钮）与自动领走的是同一个函数，落盘也在这里做 —— 否则手动领完
   writeState({
     lastDailyLogin: { day: dailyDateKey(), result: granted ? 'granted' : 'alreadyGranted', at },
   })
@@ -429,10 +446,15 @@ export function createMeooWeb(options = {}) {
     if (agentCatalog.length > 0 && Date.now() - agentCatalogAt < CATALOG_TTL_MS) return agentCatalog
     try {
       const client = createAgentClient({ apiKey })
-      const caps = await client.capabilities(await resolveAgentProject(apiKey))
+      let caps
+      try {
+        caps = await client.globalCapabilities()
+      } catch {
+        caps = await client.capabilities(await resolveAgentProject(apiKey))
+      }
       const rows = Array.isArray(caps?.models) ? caps.models : []
       agentCatalog = rows
-        .filter(row => typeof row?.id === 'string' && row.id !== '')
+        .filter(row => typeof row?.id === 'string' && row.id !== '' && (row.availability === undefined || row.availability === 'available'))
         .map(row => ({ id: row.id, name: typeof row?.name === 'string' && row.name !== '' ? row.name : row.id }))
       agentCatalogAt = Date.now()
     } catch (error) {
@@ -915,7 +937,7 @@ export function createMeooWeb(options = {}) {
     const prompt = flattenPrompt(options?.messages)
     if (prompt === '') throw new Error('秒悟开放平台：这一轮没有可发送的正文')
     const client = createAgentClient({ apiKey })
-    const projectId = await resolveAgentProject(apiKey)
+    let projectId = await resolveAgentProject(apiKey)
     const channel = createChannel()
     const controller = new AbortController()
     let runId = ''
@@ -934,13 +956,29 @@ export function createMeooWeb(options = {}) {
       let frames = 0
       let credits = ''
       try {
-        const run = await client.createRun(projectId, {
+        const runPayload = {
           message: prompt,
           model: chosen,
           speed_tier: 'fast',
           disable_cloud: true,
           yolo: true,
-        })
+        }
+        let run
+        try {
+          run = await client.createRun(projectId, runPayload)
+        } catch (runErr) {
+          const msg = String(runErr?.message ?? runErr)
+          if (/403|project_frozen|404|not_found/i.test(msg)) {
+            agentProjectId = ''
+            writeState({ agentProjectId: '' })
+            projectId = await listAgentProjects(apiKey)
+            agentProjectId = projectId
+            writeState({ agentProjectId: projectId })
+            run = await client.createRun(projectId, runPayload)
+          } else {
+            throw runErr
+          }
+        }
         runId = String(run?.run_id ?? '')
         if (runId === '') throw new Error('秒悟开放平台：启动一轮没有回 run_id')
         const response = await client.events(projectId, runId, controller.signal)

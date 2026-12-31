@@ -581,7 +581,13 @@ export class MeooWebSession {
       throw new NeedLoginError(`秒悟网页拒绝了这份凭据（HTTP ${response.status} NEED_LOGIN），请重新贴一次 Cookie`)
     }
     if (contentType.includes('text/html') || trimmed.startsWith('<')) {
-      throw new NeedLoginError('秒悟返回的是网页而不是接口数据（登录态多半已经没了），请重新贴一次 Cookie')
+      const trace = response.headers?.get?.('x-meoo-trace-id') ?? response.headers?.get?.('eagleeye-traceid') ?? ''
+      const looksWaf = /waf|punish|rgv587|x5sec|captcha|access\s+denied|forbidden|blocked|eagleeye|aliyun/i.test(trimmed)
+      const looksLogin = /login|signin|passport|oauth|login_oneday/i.test(trimmed)
+      if (looksWaf || !looksLogin) {
+        throw new Error(`秒悟返回了 WAF/拦截网页而非 JSON（HTTP ${response.status}，content-type=${contentType || 'html'}${trace ? `，trace=${trace}` : ''}），不会误判为账号失效`)
+      }
+      throw new NeedLoginError('秒悟返回的是登录跳转页而不是接口数据（登录态已失效），请重新贴一次 Cookie')
     }
     if (response.ok !== true) {
       throw new Error(`秒悟接口 HTTP ${response.status}${trimmed === '' ? '' : `：${trimmed.slice(0, 160)}`}`)

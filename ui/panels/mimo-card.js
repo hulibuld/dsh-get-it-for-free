@@ -15,8 +15,8 @@ function MiMoCard(props) {
   const percent = typeof quota?.percent === 'number' ? Math.round(quota.percent) : null
   const reset = typeof quota?.resetDate === 'string' && quota.resetDate !== ''
     ? quota.resetDate
-    : typeof quota?.resetAt === 'number' && Number.isFinite(quota.resetAt)
-      ? new Date(quota.resetAt).toLocaleDateString()
+    : typeof quota?.resetAt === 'number' && Number.isFinite(quota.resetAt) && quota.resetAt > 0
+      ? new Date(quota.resetAt < 1e12 ? quota.resetAt * 1000 : quota.resetAt).toLocaleDateString()
       : ''
   const models = Array.isArray(state?.models) ? state.models.length : 0
   return h('div', {

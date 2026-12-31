@@ -5,7 +5,7 @@ import { createCapyCatalog } from './catalog.js'
 import { createCapyLoginController } from './login.js'
 import { createCapyProxyManager } from './proxy.js'
 import { createCapySession } from './session.js'
-import { createConcurrencyQueue, runCapyTurn } from './turn.js'
+import { createConcurrencyQueue, isCapyVisionModel, runCapyTurn } from './turn.js'
 
 export { CAPY_DISPLAY_NAME, CAPY_PROVIDER }
 
@@ -83,7 +83,7 @@ export function createCapy({ env = process.env, logger = console, onTopology = (
       provider,
       id,
       name: found?.name ?? id,
-      inputModalities: ['text'],
+      inputModalities: isCapyVisionModel(id) ? ['text', 'image'] : ['text'],
       context: { contextWindow: found?.contextWindow ?? 128_000 },
       defaultMaxTokens: found?.maxOutputTokens ?? 8_192,
     }
@@ -220,7 +220,7 @@ export function createCapy({ env = process.env, logger = console, onTopology = (
           id: m.id,
           name: m.name,
           description: `Capy · 广告免费模型 (${proxy.currentCountry() || 'US'})`,
-          inputModalities: ['text'],
+          inputModalities: isCapyVisionModel(m.id) ? ['text', 'image'] : ['text'],
           context: { contextWindow: m.contextWindow },
         }))
     },

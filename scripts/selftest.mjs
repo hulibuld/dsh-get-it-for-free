@@ -197,7 +197,7 @@ console.log('\n2e) client.js 真渲染与 useEffect 挂载冒烟测试')
       else if (u.includes('/meooweb/credits')) body = { accounts: [] };
       else if (u.includes('/meta')) body = { version: '3.8.3', reloadedAt: 0 };
       else if (u.includes('/mimo/status')) body = { signedIn: false, reason: 'not logged in' };
-      else if (u.includes('/cli-lane/status') || u.includes('/antigravity/status')) body = { enabled: false, installed: false };
+      else if (u.includes('/cli-lane/status')) body = { enabled: false, installed: false };
       else if (u.includes('/rpc')) body = { ok: true, reply: { ok: true, value: { autoCheckin: { enabled: false }, accounts: [], models: [{ id: 'm1', name: 'M1', disabled: false }], enabled: false, running: false, statuses: {} } } };
       return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
     };

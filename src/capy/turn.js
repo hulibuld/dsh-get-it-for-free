@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { CAPY_LIMITS, CAPY_TIMEOUTS } from './config.js'
+import { CAPY_LIMITS, CAPY_ORIGIN, CAPY_TIMEOUTS } from './config.js'
 
 export const TOOL_PROTOCOL_VERSION = 'dsh-capy-tool-v1'
 
@@ -59,7 +59,40 @@ export function createConcurrencyQueue(maxConcurrency = CAPY_LIMITS.maxConcurren
   return run
 }
 
-export function extractTextContent(content) {
+const CAPY_VISION_MODELS = new Set(['deepseek/deepseek-v4.1-flash-1214-ads'])
+
+export function isCapyVisionModel(modelId) {
+  return CAPY_VISION_MODELS.has(String(modelId ?? '').trim())
+}
+
+export function normalizeCapyReasoningMode(modelId, reasoningMode) {
+  const mode = String(reasoningMode ?? '').trim().toLowerCase()
+  if (!mode) return undefined
+  if (String(modelId ?? '').endsWith('-ads')) {
+    if (mode === 'medium') return 'high'
+    if (mode === 'xhigh') return 'max'
+  }
+  return mode
+}
+
+const ADS_REFUSAL_RE = /Ads pay for this free model|ads_required|ads_not_loaded/i
+const REGION_REFUSAL_RE = /only available in (?:the )?(?:US|United States|Canada|UK|United Kingdom|Australia|New Zealand|Ireland)|not available in your (?:region|country)/i
+
+function checkAdOrRegionRefusal(text, jamId) {
+  const s = String(text ?? '')
+  if (ADS_REFUSAL_RE.test(s)) {
+    const err = new Error(`Capy 免费模型需要加载广告确认（ads_required），请在浏览器打开 ${CAPY_ORIGIN}/thread/${jamId} 完成广告加载后再重试`)
+    err.code = 'CAPY_ADS_REQUIRED'
+    throw err
+  }
+  if (REGION_REFUSAL_RE.test(s)) {
+    const err = new Error(`Capy 拒绝了当前出口地区（仅限 US/CA/GB/AU/NZ/IE），请切换六国代理节点后重试（线程：${CAPY_ORIGIN}/thread/${jamId}）`)
+    err.code = 'CAPY_REGION_REFUSED'
+    throw err
+  }
+}
+
+export function extractTextContent(content, { allowImages = false } = {}) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   const parts = []
@@ -67,9 +100,13 @@ export function extractTextContent(content) {
     if (typeof part === 'string') parts.push(part)
     else if (part?.type === 'text' && typeof part.text === 'string') parts.push(part.text)
     else if (part?.type === 'image' || part?.type === 'image_url') {
-      const err = new Error('Capy 免费文本渠道不支持图片输入')
-      err.statusCode = 400
-      throw err
+      if (allowImages) {
+        parts.push('[image]')
+      } else {
+        const err = new Error('Capy 免费文本渠道不支持图片输入')
+        err.statusCode = 400
+        throw err
+      }
     }
   }
   return parts.join('\n')
@@ -122,12 +159,12 @@ export function parseAndValidateToolCalls(rawText, { requestId, nonce, allowedNa
   return valid
 }
 
-export function buildSinglePrompt({ system, messages, toolBlock = '', maxChars = CAPY_LIMITS.maxPromptChars }) {
+export function buildSinglePrompt({ system, messages, toolBlock = '', maxChars = CAPY_LIMITS.maxPromptChars, allowImages = false }) {
   const sysText = system ? `[System]\n${system}\n\n` : ''
   const toolSuffix = toolBlock ? `\n\n${toolBlock}` : ''
   const rendered = (Array.isArray(messages) ? messages : []).map(m => {
     const role = String(m?.role ?? 'user')
-    const text = extractTextContent(m?.content)
+    const text = extractTextContent(m?.content, { allowImages })
     return `[${role}]\n${text}`
   })
   const kept = []
@@ -180,7 +217,8 @@ export async function runCapyTurn({
   const requestId = randomUUID()
   const nonce = randomUUID().slice(0, 12)
   const toolBlock = buildToolProtocolPrompt(tools, { requestId, nonce })
-  const prompt = buildSinglePrompt({ system, messages, toolBlock })
+  const prompt = buildSinglePrompt({ system, messages, toolBlock, allowImages: isCapyVisionModel(modelId) })
+  const mappedReasoning = normalizeCapyReasoningMode(modelId, reasoningMode)
 
   const basePath = `/app/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(projectId)}/jams`
   const createRes = await session.appFetch(basePath, {
@@ -192,15 +230,19 @@ export async function runCapyTurn({
       title: 'DSH Turn',
       message: prompt,
       model: { modelId },
-      ...(reasoningMode ? { reasoningMode } : {}),
+      ...(mappedReasoning ? { reasoningMode: mappedReasoning } : {}),
     }),
     signal,
   })
   if (!createRes.ok) {
+    const detail = await createRes.text().catch(() => '')
+    checkAdOrRegionRefusal(detail, jamId)
     const err = new Error(`创建 Capy 线程失败 (${createRes.status})`)
     err.statusCode = createRes.status
     throw err
   }
+  const createBodyText = await createRes.text?.().catch(() => '') ?? ''
+  if (createBodyText) checkAdOrRegionRefusal(createBodyText, jamId)
 
   let emittedLen = 0
   let finalText = ''
@@ -227,18 +269,25 @@ export async function runCapyTurn({
         throw new Error(`模型不一致：请求 ${modelId}，返回 ${returnedModel}`)
       }
 
-      const evRes = await session.appFetch(`${basePath}/${encodeURIComponent(jamId)}/events`, { method: 'GET', signal })
-      if (!evRes.ok) {
-        const err = new Error(`拉取 Capy 事件失败 (${evRes.status})`)
-        err.statusCode = evRes.status
-        throw err
+      const events = []
+      let cursor = ''
+      for (let page = 0; page < 50; page += 1) {
+        const q = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
+        const evRes = await session.appFetch(`${basePath}/${encodeURIComponent(jamId)}/events${q}`, { method: 'GET', signal })
+        if (!evRes.ok) {
+          const err = new Error(`拉取 Capy 事件失败 (${evRes.status})`)
+          err.statusCode = evRes.status
+          throw err
+        }
+        const evPayload = await evRes.json()
+        const batch = Array.isArray(evPayload) ? evPayload : (Array.isArray(evPayload?.events) ? evPayload.events : [])
+        events.push(...batch)
+        const nextCursor = String(evPayload?.nextCursor ?? evPayload?.cursor ?? '')
+        if (!nextCursor || nextCursor === cursor) break
+        cursor = nextCursor
       }
-      const evPayload = await evRes.json()
-      if (evPayload?.cursor || evPayload?.nextCursor) {
-        throw new Error('Capy 事件分页未完整（存在未消费 cursor），拒绝半截输出')
-      }
-      const events = Array.isArray(evPayload) ? evPayload : (Array.isArray(evPayload?.events) ? evPayload.events : [])
       const parsed = extractAssistantTextFromEvents(events)
+      if (parsed.text) checkAdOrRegionRefusal(parsed.text, jamId)
       if (parsed.usage) usage = parsed.usage
       if (parsed.text.length > emittedLen) {
         const delta = parsed.text.slice(emittedLen)
@@ -246,8 +295,13 @@ export async function runCapyTurn({
         finalText = parsed.text
         if (tools.length === 0) onDelta?.(delta)
       }
-      if (jam?.status === 'idle' || jam?.status === 'completed' || jam?.status === 'failed') {
-        if (jam.status === 'failed') throw new Error(String(jam.error ?? 'Capy 推理失败'))
+      const runState = jam?.runStatus ?? jam?.status
+      if (runState === 'idle' || runState === 'completed' || runState === 'failed' || jam?.status === 'idle' || jam?.status === 'completed' || jam?.status === 'failed') {
+        if (runState === 'failed' || jam?.status === 'failed') {
+          const errMsg = String(jam?.error ?? 'Capy 推理失败')
+          checkAdOrRegionRefusal(errMsg, jamId)
+          throw new Error(errMsg)
+        }
         completed = true
         break
       }

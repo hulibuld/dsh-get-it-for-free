@@ -38,6 +38,8 @@ import { CAVEMAN_LEVELS, PONYTAIL_LEVELS } from './src/token-saver/prompts.js'
 import { connectionAdmissionView, presentedToken, rejectionFor } from './src/trust.js'
 import { unlockSealedLane } from './src/vault.js'
 
+import { wrapAdapterStripPurge } from './src/purge-strip.js'
+
 export { fromOpenAiMessages } from './src/core/completion.js'
 export { buildStats }
 export { version, createApiRoutes }
@@ -93,7 +95,7 @@ export function apply(ctx, config) {
   })
   const { state, adapter, refreshCatalog, refreshAvailability, watchEgress, publicModelRows } = modelRuntime
   const routes = () => Object.keys(state().membership)
-  const registration = ctx.llm.registerAdapter([ROUTE_MAIN, ROUTE_REGION], adapter)
+  const registration = ctx.llm.registerAdapter([ROUTE_MAIN, ROUTE_REGION], wrapAdapterStripPurge(adapter))
   ctx.llm.registerConfigurableProviders?.([
     { provider: ROUTE_MAIN, displayName: ROUTE_LABELS[ROUTE_MAIN], settingsNs: ctx.fiber?.entry?.options?.id ?? name, settingsPath: [] },
   ])
@@ -217,11 +219,12 @@ export function apply(ctx, config) {
       channelPackModule = pack
       channelPackRuntime = pack.apply(scoped, {
         disableOpencode: true,
+        disableGemini: true,
         outlet: { active: egressActive, fetch: egressFetch, fetchSigned: (input, init, send) => egressFetch(input, init, send) },
       }) ?? null
       if (stopped) { channelPackRuntime = null; return }
       channelPack = { state: 'ready', error: '' }
-      logger.info?.('get-it-for-free: free-channel pack mounted (CodeArts, CodeBuddy, and 11 more)')
+      logger.info?.('get-it-for-free: free-channel pack mounted (CodeArts, CodeBuddy, and 10 more)')
     }).catch(error => {
       if (stopped) return
       channelPack = { state: 'failed', error: String(error?.message ?? error).slice(0, 300) }

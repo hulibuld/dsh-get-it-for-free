@@ -2,7 +2,7 @@ import { h, useState, useEffect, useCallback } from '../react.js'
 import { api, post } from '../rpc.js'
 import { showToast, Switch } from '../dom.js'
 
-// 两家 CLI 通道共用这一张卡片：它只负责「探测 / 自检 / 开关」，厂商差异在 spec 里。
+// CLI 通道卡片：负责「探测 / 自检 / 开关」，厂商参数在 spec 里。
 const CLI_SPECS = {
   codebuddy: {
     id: 'cli-lane',
@@ -15,16 +15,6 @@ const CLI_SPECS = {
       ? '现在用本机 codebuddy 登录的那个账号。'
       : `正在用 ${names.length} 个腾讯账号：${names.join('、')}。每个账号各自一份额度，请求会在它们之间轮着走；模型选择器里只列模型本身，不显示账号。`,
     missing: '想在 DSH 里用官方客户端通道，先在终端里装好并登录 codebuddy（npm 包 @tencent-ai/codebuddy-code）。装好后这条通道会自己出现在模型选择器里，和现有渠道并存。',
-  },
-  antigravity: {
-    id: 'antigravity',
-    title: 'Antigravity CLI',
-    org: 'Google · 官方客户端通道',
-    status: '/antigravity/status',
-    selfTest: '/antigravity/self-test',
-    flag: 'antigravityEnabled',
-    accountNote: () => '用的是 agy 自己缓存的 Google 登录态；换账号在终端里重新跑一次 agy 登录即可。',
-    missing: '想在 DSH 里用反重力，先在终端里装好并登录 agy（官方安装脚本见 antigravity.google/cli）。装好后这条通道会自己出现在模型选择器里。',
   },
 }
 function CliLaneCard(props) {

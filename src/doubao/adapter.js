@@ -5,6 +5,8 @@ import {
   buildHeaders,
   buildQuery,
   collectText,
+  extractSetCookieMsToken,
+  msTokenOf,
   parseFrames,
 } from './client.js'
 import { createChannel } from '../channel.js'
@@ -16,10 +18,11 @@ export const DOUBAO_DISPLAY_NAME = '豆包工作'
 const CHAT_PATH = '/chat/completion'
 const DEFAULT_MAX_TOKENS = 8192
 
-// 710022004 的 error_msg 字面就是 `rate limited`（scripts/_db-heal2.mjs 实测：
+// 710022004 属于风控拦截（shark_admin verify/semantic_reasoning），禁止立即重试风暴，改走单账号阶梯冷却。
 const RETRY_MAX = 3
 const RETRY_DELAYS_MS = [1500, 4000, 9000]
-const RETRYABLE_CODES = new Set([ERROR.RISK_CONTROL, 'TM.00001041'])
+const RETRYABLE_CODES = new Set(['TM.00001041'])
+const BODY_UTF8_BUDGET = 245_000
 // 豆包目录里 header 为 default_mode '3' 的条目都归「工作任务」通道（含全部 person-* 第三方模型）；
 // 对话形态能用的只有 default_mode '1' 的「快速」「专家」。这里是缓存还没刷新时的兜底判据。
 const KNOWN_TASK_ONLY_IDS = new Set(['9', 'seed-lite-7b', '5'])
@@ -210,7 +213,7 @@ function contentText(content) {
 function explain(error) {
   if (error instanceof DoubaoError) {
     if (error.code === ERROR.SESSION_EXPIRED) return new Error('豆包登录态已失效：请在「Get It For Free」的豆包卡里重新扫码登录')
-    if (error.code === ERROR.RISK_CONTROL) return new Error('豆包不认这份登录态（710022004）：在浏览器里打开 www.doubao.com 刷新一次（保持登录），再重发这条消息')
+    if (error.code === ERROR.RISK_CONTROL) return new Error('豆包触发风控验证（710022004 · shark_admin verify/semantic_reasoning）：已对该账号启动阶梯冷却（60s/5m/15m/1h），请在浏览器打开 www.doubao.com 完成人机/登录态验证后再重试')
     if (error.code === ERROR.INVALID_PARAM) {
       return new Error('豆包拒收了这次请求（710020202）：拍平后的输入超过了网页版字符硬顶。新开一轮对话再试，或先清掉过长的历史')
     }
@@ -339,9 +342,11 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
       throw new Error('豆包工作还没有登录账号：在设置的豆包卡里点「添加账号」扫码登录')
     }
     const signal = options?.signal
-    const prompt = flattenMessages(options?.messages)
+    let budget = PROMPT_CHAR_BUDGET
+    let prompt = flattenMessages(options?.messages, budget)
     if (prompt === '') throw new Error('这一轮没有可发送的内容')
-    const url = `https://www.doubao.com${CHAT_PATH}?${buildQuery(account.cookieHeader)}`
+    const msToken = msTokenOf(account.cookieHeader)
+    const url = `https://www.doubao.com${CHAT_PATH}?${buildQuery(account.cookieHeader, msToken === '' ? {} : { msToken })}`
     const headers = {
       ...buildHeaders(account.cookieHeader),
       Accept: 'text/event-stream',
@@ -357,16 +362,26 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
         '请在模型选择器改选对话类模型（豆包「快速」「专家」等）后再发；必须在任务模式下做的事，去豆包官方客户端里跑',
       )
     }
-    const body = JSON.stringify(buildChatBody(prompt, {
+    let body = JSON.stringify(buildChatBody(prompt, {
       modelId,
       taskMode: false,
       reasoningLevel: reasoningLevelOf(entry, options?.reasoningEffort),
     }))
+    while (Buffer.byteLength(body, 'utf8') > BODY_UTF8_BUDGET && budget > 4_000) {
+      const ratio = BODY_UTF8_BUDGET / Buffer.byteLength(body, 'utf8')
+      budget = Math.max(4_000, Math.floor(budget * Math.min(0.85, ratio * 0.9)))
+      prompt = flattenMessages(options?.messages, budget)
+      body = JSON.stringify(buildChatBody(prompt, {
+        modelId,
+        taskMode: false,
+        reasoningLevel: reasoningLevelOf(entry, options?.reasoningEffort),
+      }))
+    }
     if (typeof globalThis.fetch !== 'function') {
       throw new Error('豆包通道需要宿主提供全局 fetch；这个运行环境没有')
     }
     const channel = createChannel()
-    const state = { thinkingIds: new Set() }
+    const state = { thinkingIds: new Set(), reasoning: [], usage: null }
     const push = delta => {
       channel.push(JSON.stringify({
         id: 'doubao',
@@ -375,15 +390,25 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
         choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
       }))
     }
+    const pushReasoning = delta => {
+      channel.push(JSON.stringify({
+        id: 'doubao',
+        object: 'chat.completion.chunk',
+        model: modelId,
+        choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }],
+      }))
+    }
 
 // （scripts/_db-heal2.mjs 实测，同一份 cookie 隔几秒连发必被拦，250ms 就回）
-    async function runOnce(emit) {
+    async function runOnce(emit, emitReasoning) {
       let response
       try {
         response = await fetch(url, { method: 'POST', headers, body, signal })
       } catch (error) {
         throw explain(error)
       }
+      const rotatedMsToken = extractSetCookieMsToken(response.headers)
+      if (rotatedMsToken !== '') void doubao.updateMsToken?.(account.id, rotatedMsToken)
       if (response.status === 401) {
         throw new Error('豆包登录态已失效：请在豆包的卡里重新扫码登录')
       }
@@ -398,6 +423,20 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
       const decoder = new TextDecoder()
       let buffer = ''
       let ended = false
+      let replyEndBrief = ''
+      const drainReasoning = () => {
+        while (state.reasoning.length > 0) {
+          const thought = state.reasoning.shift()
+          if (thought !== '') emitReasoning(thought)
+        }
+      }
+      const readReplyEndBrief = data => {
+        try {
+          const payload = JSON.parse(data)
+          const brief = payload?.msg_finish_attr?.brief
+          if (typeof brief === 'string' && brief.trim() !== '') replyEndBrief = brief
+        } catch { /* 忽略 */ }
+      }
       try {
         while (!ended) {
           const { done, value } = await reader.read()
@@ -420,45 +459,61 @@ export function createDoubaoAdapter({ doubao, logger = console, onRoster = null 
               throw failure
             }
             if (frame.event === 'SSE_REPLY_END') {
+              readReplyEndBrief(frame.data)
               ended = true
               break
             }
             for (const piece of textOf(frame, state)) if (piece !== '') emit(piece)
+            drainReasoning()
           }
         }
         buffer += decoder.decode()
         if (!ended) {
           const parsed = parseFrames(`${buffer}\n\n`)
           for (const frame of parsed.frames) {
-            if (frame.event === 'SSE_REPLY_END') { ended = true; break }
+            if (frame.event === 'SSE_REPLY_END') {
+              readReplyEndBrief(frame.data)
+              ended = true
+              break
+            }
             for (const piece of textOf(frame, state)) if (piece !== '') emit(piece)
+            drainReasoning()
           }
         }
       } finally {
         void reader.cancel().catch(() => { /* 已经关了 */ })
       }
+      return { ended, replyEndBrief }
     }
     void (async () => {
       let emitted = 0
       const emit = piece => { emitted += 1; push(piece) }
+      const emitReasoning = piece => { pushReasoning(piece) }
       try {
+        let result = { ended: false, replyEndBrief: '' }
         for (let attempt = 1; ; attempt += 1) {
           try {
-            await runOnce(emit)
+            result = await runOnce(emit, emitReasoning)
             break
           } catch (error) {
             const code = error instanceof DoubaoError ? error.code : ''
+            if (code === ERROR.RISK_CONTROL) doubao.markRiskCooldown?.(account.id)
             const retry = attempt < RETRY_MAX && emitted === 0 && RETRYABLE_CODES.has(code)
             if (!retry) throw error
             await sleep(RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)])
           }
         }
-// 上游没有 usage，也不给结束原因：补一个正常的 stop，让宿主的块协议收尾。
+        if (emitted === 0 && result.replyEndBrief !== '') emit(result.replyEndBrief)
+        if (emitted === 0 && !result.ended) {
+          throw new Error('豆包流式连接在返回内容前提前中断（未收到 SSE_REPLY_END）')
+        }
+        doubao.clearRiskCooldown?.(account.id)
         channel.push(JSON.stringify({
           id: 'doubao',
           object: 'chat.completion.chunk',
           model: modelId,
           choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          ...(state.usage ? { usage: state.usage } : {}),
         }))
         channel.push(undefined)
       } catch (error) {

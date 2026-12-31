@@ -66,10 +66,8 @@ export function createCapyCatalog({ session, proxy } = {}) {
       lastError = models.length === 0 ? '当前账号暂无可用的广告零价模型' : ''
       return { ok: true, models, error: lastError }
     } catch (error) {
-      models = []
-      fetchedAt = 0
       lastError = String(error?.message ?? error)
-      return { ok: false, models: [], error: lastError }
+      return { ok: false, models, error: lastError }
     }
   }
 

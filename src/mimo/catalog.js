@@ -122,9 +122,15 @@ export function findModelArray(parsed) {
   return undefined
 }
 
+const RETIRED_MIMO_MODEL_RE = /^mimo-v2\.5(?:[.-]|$)/i
+
+export function isRetiredModel(id) {
+  return typeof id === 'string' && RETIRED_MIMO_MODEL_RE.test(id.trim())
+}
+
 export function normalizeGatewayModel(entry) {
   const id = idOf(entry)
-  if (id === undefined) return undefined
+  if (id === undefined || isRetiredModel(id)) return undefined
   const source = entry !== null && typeof entry === 'object' ? entry : {}
   const builtin = BUILTIN_BY_ID.get(id)
   const num = (...keys) => {
@@ -163,6 +169,8 @@ export function normalizeGatewayModel(entry) {
 }
 
 export function isChatModel(entry) {
+  const id = idOf(entry)
+  if (id !== undefined && isRetiredModel(id)) return false
   if (entry === null || typeof entry !== 'object') return typeof entry === 'string'
   const modelType = entry.modelType
   if (typeof modelType === 'string' && modelType.length > 0) {
@@ -179,7 +187,10 @@ export class MiMoCatalog {
   #models
   #source
   constructor(models = FALLBACK_MIMO_MODELS, source = 'builtin') {
-    this.#models = [...models]
+    const initial = Array.isArray(models)
+      ? models.filter(e => e !== undefined && !isRetiredModel(e?.id))
+      : []
+    this.#models = initial.length > 0 ? [...initial] : [...FALLBACK_MIMO_MODELS]
     this.#source = source
   }
   current() {
@@ -191,18 +202,20 @@ export class MiMoCatalog {
   has(id) {
     return this.#models.some(entry => entry.id === id)
   }
+  find(id) {
+    return this.#models.find(entry => entry.id === id)
+  }
   adoptGatewayModels(entries) {
-    const usable = Array.isArray(entries) ? entries.filter(e => e !== undefined) : []
-    if (usable.length === 0) return false
-    this.#models = [...usable]
-    this.#source = 'gateway'
-    return true
+    return this.#adopt(entries, 'gateway')
   }
   adoptDesktopModels(entries) {
     return this.#adopt(entries, 'desktop')
   }
   #adopt(entries, source) {
-    const usable = Array.isArray(entries) ? entries.filter(e => e !== undefined) : []
+    const usable = Array.isArray(entries)
+      ? entries.filter(e => e !== undefined && !isRetiredModel(e?.id))
+      : []
+    // Preserve last valid catalog on empty/failed refresh rather than overwriting with stale/empty entries.
     if (usable.length === 0) return false
     this.#models = [...usable]
     this.#source = source
@@ -210,7 +223,7 @@ export class MiMoCatalog {
   }
   async refreshFromGateway(
     session,
-    { signal, paths = GATEWAY_MODEL_PATHS, baseUrl = MIMO_SERVER } = {},
+    { signal, paths = GATEWAY_MODEL_PATHS, baseUrl = session?.serverUrl ?? MIMO_SERVER } = {},
   ) {
     if (session === undefined || session === null) return false
     for (const path of paths) {

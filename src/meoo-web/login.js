@@ -22,7 +22,7 @@ const PROFILE_DIR_NAME = 'meoo-profiles'
 
 export const STAGING_PROFILE = '_staging'
 
-const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
 
 const POLL_MS = 1_500
 const PORT_TIMEOUT_MS = 20_000
@@ -112,7 +112,8 @@ export async function collectViaBrowser(profileDir, options = {}) {
       if (child !== null && child.exitCode !== null) break
       const cookies = await readAllCookies(client, { preferStorage: true })
       const header = cookieHeaderFor(cookies, domain)
-      if (hasCookies(header, options?.requireCookies)) {
+      const required = Array.isArray(options?.requireCookies) && options.requireCookies.length > 0 ? options.requireCookies : ['oneday_sid', 'login_oneday_ticket']
+      if (hasCookies(header, required)) {
         return { cookieHeader: header, browser, cookies: cookies.length }
       }
       await sleep(POLL_MS)

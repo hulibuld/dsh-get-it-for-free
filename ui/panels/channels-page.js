@@ -253,7 +253,6 @@ function ChannelsPage(props) {
     ready ? h('div', { className: 'ofm_chanwrap' }, [
       hidden.includes('mimo') ? null : h(MiMoCard, { key: 'mimo', t, onRemove }),
       hidden.includes('cli-lane') ? null : h(CliLaneCard, { key: 'cli-lane', spec: CLI_SPECS.codebuddy, t, onRemove }),
-      hidden.includes('antigravity') ? null : h(CliLaneCard, { key: 'antigravity', spec: CLI_SPECS.antigravity, t, onRemove }),
       h(GatewayCard, { key: 'gateway', t, rpc: available ? rpc : null }),
       hidden.includes('doubao') ? null : renderCard(DOUBAO_CHANNEL, doubaoStatus, doubaoRpc),
       ...filledProviders.map(channel => renderCard(channel, statuses?.[channel.id], available ? rpc : null)),
